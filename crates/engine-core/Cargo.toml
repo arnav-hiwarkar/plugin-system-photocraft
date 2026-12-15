@@ -13,10 +13,10 @@ plugin-gpu = ["dep:craft-pixel-gpu"]
 failpoints = []
 
 [dependencies]
-craft-plugin-review = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "6264b19dc78d0d1d315c96730fcc25a78d263e6b" }
+craft-plugin-review = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "f17af5ed435ed665a7d17ddbf578b5bf66b5143f" }
 # Portrait Retouch, the bundled reference plugin: the kit's retouch algorithm and brush presets, at the review crate's rev.
-craft-plugin-lab = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "6264b19dc78d0d1d315c96730fcc25a78d263e6b", default-features = false, features = ["portrait"] }
-craft-brush-pack = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "6264b19dc78d0d1d315c96730fcc25a78d263e6b" }
+craft-plugin-lab = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "f17af5ed435ed665a7d17ddbf578b5bf66b5143f", default-features = false, features = ["portrait"] }
+craft-brush-pack = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "f17af5ed435ed665a7d17ddbf578b5bf66b5143f" }
 craft-tracked = { workspace = true }
 # `#[derive(PlainData)]` for the session areas held in `Tracked`.
 craft-ui-macros = { workspace = true }
@@ -69,7 +69,7 @@ unicode-normalization = "0.1"
 chrono = { workspace = true, features = ["wasmbind"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-craft-pixel-gpu = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "6264b19dc78d0d1d315c96730fcc25a78d263e6b", optional = true }
+craft-pixel-gpu = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "f17af5ed435ed665a7d17ddbf578b5bf66b5143f", optional = true }
 tempfile = "3"
 # Quick Export's assets folder is named after the user's Documents folder as the platform says it (a
 # Windows known folder moved off the profile, the XDG documents directory). Already in the lock file.
