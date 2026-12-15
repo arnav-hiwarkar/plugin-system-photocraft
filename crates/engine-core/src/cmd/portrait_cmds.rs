@@ -338,7 +338,7 @@ pub struct Job {
 impl Job {
     #[must_use]
     pub fn with_gpu_preview(mut self) -> Self {
-        self.gpu_requested = matches!(&self.operation, Operation::Color(pass, None) if pass.field.is_some());
+        self.gpu_requested = matches!(&self.operation, Operation::Color(pass, grade) if pass.field.is_some() || grade.is_some());
         self
     }
 
@@ -697,7 +697,9 @@ impl Session {
 
 impl Enabled {
     pub fn offers_gpu_preview(&self) -> bool {
-        cfg!(all(feature = "plugin-gpu", not(target_arch = "wasm32"))) && matches!(self.offer.settings, Settings::Portrait { .. }) && self.offer.field.is_some()
+        cfg!(all(feature = "plugin-gpu", not(target_arch = "wasm32")))
+            && (matches!(self.offer.settings, Settings::Grade { .. })
+                || (matches!(self.offer.settings, Settings::Portrait { .. }) && self.offer.field.is_some()))
     }
 
     pub fn controls(&self, s: &Session) -> Result<Settings> {

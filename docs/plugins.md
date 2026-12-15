@@ -26,9 +26,9 @@ Recipe API 1.3 can add up to eight package sliders. For example, Prism maps shad
 Recipe API 1.1 can add a portable brush pack and a bounded vector field. The field changes color after the detail and tone controls, before coverage. On desktop, the worker reads immutable layer and selection snapshots in bands. It checks for cancellation between bands, dabs and output rows. The worker stages native tiles privately. Apply adopts that surface after rechecking the target. Actions recording excludes this single-use edit. The web build processes a preview synchronously. Direct calls to `filter.plugins.portraitRetouch` cannot grant consent or repeat an edit. A native host can use `Session::review_portrait` after importing bytes, present the offer, and call `Review::enable` on explicit consent. `Enabled::preview` also accepts `strokes` (lists of `[x, y, pressure]` points in document pixels) and a `brush` name from `Enabled::brushes`. Strokes are clipped to any selection. `Enabled::apply` consumes the preview and grant.
 
 
-### Preview a Portrait field on the GPU
+### Preview a Portrait field or Grade on the GPU
 
-Desktop builds with the optional `plugin-gpu` feature show **Try GPU for field preview** after you enable a Portrait package with a color field. It starts unchecked. Choose **Preview** after changing it. **Last preview** reports CPU, GPU field or CPU fallback for the displayed result. Apply uses that staged result. Importing another package clears the choice.
+Desktop builds with the optional `plugin-gpu` feature show **Try GPU for preview** after you enable Grade or a Portrait package with a color field. It starts unchecked. Choose **Preview** after changing it. **Last preview** reports CPU, GPU or CPU fallback for the displayed result. Apply uses that staged result. Importing another package clears the choice.
 
 Native hosts can check `Enabled::offers_gpu_preview()` and opt in per job with `job.with_gpu_preview().render()`. Read `Preview::backend` after acceptance. Package settings and command parameters cannot opt in.
 

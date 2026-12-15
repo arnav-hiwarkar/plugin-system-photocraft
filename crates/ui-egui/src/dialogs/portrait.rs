@@ -222,7 +222,7 @@ impl Portrait {
                 }
             }
             if self.enabled.as_ref().is_some_and(Enabled::offers_gpu_preview) {
-                self.dirty |= ui.checkbox(&mut self.gpu, tl!("Try GPU for field preview")).changed();
+                self.dirty |= ui.checkbox(&mut self.gpu, tl!("Try GPU for preview")).changed();
             }
             if ui.button(tl!("Preview")).clicked() {
                 self.action = Some(Action::Preview);
@@ -232,8 +232,8 @@ impl Portrait {
                 if let Some(backend) = self.backend {
                     ui.label(match backend {
                         PreviewBackend::Cpu => tl!("Last preview · CPU"),
-                        PreviewBackend::Gpu => tl!("Last preview · GPU field"),
-                        PreviewBackend::CpuFallback => tl!("Last preview · CPU fallback"),
+                        PreviewBackend::Gpu => tl!("Last preview · GPU"),
+                        PreviewBackend::CpuFallback => tl!("Last preview · GPU requested, rendered on CPU"),
                     });
                 }
                 self.paint_mask(ui);
