@@ -1010,7 +1010,7 @@ impl Session {
     }
 
     pub fn review_portrait(&self) -> std::result::Result<Review, String> {
-        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV8)?;
+        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV9)?;
         let target = target(self, [None; 2], offer.required.optics).map_err(|e| e.to_string())?;
         let space = target.profile.as_ref().map(|p| p.primaries(target.format.sample)).transpose().map_err(|e| e.to_string())?;
         if matches!(offer.settings, Settings::Mend { .. }) {
