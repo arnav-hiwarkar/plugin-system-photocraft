@@ -6,6 +6,7 @@ mod documents;
 mod execute;
 mod history;
 mod layers;
+mod plugin_review;
 
 pub use documents::move_item;
 pub use history::fix_selection;
