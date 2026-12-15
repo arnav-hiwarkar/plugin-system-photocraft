@@ -11,6 +11,7 @@ enum Action {
     Choose,
     Bundle,
     Grade,
+    Mend,
     Enable,
     Preview,
 }
@@ -30,6 +31,9 @@ struct Portrait {
     brushes: Vec<String>,
     values: Vec<f32>,
     grade: Option<f32>,
+    repair: Option<(usize, f32, f32)>,
+    closeup: Option<egui::TextureHandle>,
+    inspect: bool,
     brush: usize,
     pressure: f32,
     drawing: bool,
@@ -65,6 +69,9 @@ impl Portrait {
                 if ui.button(tl!("Import bundled Portrait")).clicked() {
                     self.action = Some(Action::Bundle);
                 }
+                if ui.button(tl!("Import bundled Mend")).clicked() {
+                    self.action = Some(Action::Mend);
+                }
                 if ui.button(tl!("Import bundled Grade")).clicked() {
                     self.action = Some(Action::Grade);
                 }
@@ -76,13 +83,15 @@ impl Portrait {
                 ui.label(format!("SHA-256  {}", offer.status.digest));
                 ui.label(review.label.as_str());
                 ui.label(tl!(offer.permission));
-                if matches!(offer.settings, Settings::Grade { .. }) {
+                if matches!(offer.settings, Settings::Mend { .. }) {
+                    ui.label(tl!("Select damage plus clean surroundings. Only the painted area is repaired."));
+                } else if matches!(offer.settings, Settings::Grade { .. }) {
                     ui.label(tl!("Applies a color table to the selected pixels. Preserves opacity."));
                 } else if offer.required.field_v1 {
                     ui.label(tl!("Applies a custom color field inside the mask."));
                 }
                 if offer.required.mask_paint {
-                    ui.label(tl!("Includes a brush pack for painting coverage."));
+                    ui.label(tl!("Uses a brush mask for painted coverage."));
                 }
                 if offer.required.pressure {
                     ui.label(tl!("Uses pen pressure while you paint the preview mask."));
@@ -116,7 +125,14 @@ impl Portrait {
                     }
                 });
             }
-            if let Some(strength) = &mut self.grade {
+            if let Some((reach, texture, strength)) = &mut self.repair {
+                self.dirty |= ui.add(egui::Slider::new(reach, 1..=128).text(tl!("Donor reach")).suffix(" px")).changed();
+                self.dirty |= ui.add(egui::Slider::new(texture, 0.0..=1.0).text(tl!("Texture"))).changed();
+                self.dirty |= ui.add(egui::Slider::new(strength, 0.0..=1.0).text(tl!("Repair strength"))).changed();
+                if self.preview.is_none() {
+                    ui.label(tl!("Preview the source, paint the damage and preview again."));
+                }
+            } else if let Some(strength) = &mut self.grade {
                 self.dirty |= ui.add(egui::Slider::new(strength, 0.0..=1.0).text(tl!("Grade strength"))).changed();
             } else {
                 let radius = ui.add(egui::Slider::new(&mut self.radius, 1..=8).text(tl!("Radius")).suffix(" px"));
@@ -162,7 +178,22 @@ impl Portrait {
                 }
             }
         });
-        ui.label(tl!("Paint on the preview to limit the effect to your strokes."));
+        if self.repair.is_some() {
+            ui.label(tl!("Paint only the damage. Leave clean pixels around it."));
+        } else {
+            ui.label(tl!("Paint on the preview to limit the effect to your strokes."));
+        }
+        if !self.dirty
+            && let Some(closeup) = &self.closeup
+        {
+            ui.checkbox(&mut self.inspect, tl!("Compare the last stroke up close"));
+            if self.inspect {
+                ui.label(tl!("Before (left) and after (right)"));
+                ui.add(egui::Image::from_texture(closeup).fit_to_exact_size(closeup.size_vec2() * 2.0));
+                self.drawing = false;
+                return;
+            }
+        }
         let Some(texture) = self.preview.as_ref() else { return };
         let response = ui.add(
             egui::Image::from_texture(texture)
@@ -214,13 +245,17 @@ impl Portrait {
     }
 
     fn ready(&self) -> bool {
-        self.preview.is_some() && !self.dirty && self.running.is_none()
+        self.preview.is_some() && (self.repair.is_none() || !self.strokes.is_empty()) && !self.dirty && self.running.is_none()
     }
 
     fn completed(&mut self, session: &photocraft_engine::Session, ctx: &egui::Context, preview: Preview) -> Result<(), String> {
-        let enabled = self.enabled.as_mut().ok_or("Enable Portrait first.")?;
+        let enabled = self.enabled.as_mut().ok_or("Enable the package first.")?;
         let result = enabled.accept(session, preview).map_err(|e| e.to_string())?;
         self.extent = result.extent();
+        self.closeup = result.closeup.as_ref().map(|(size, pixels)| {
+            let image = egui::ColorImage::from_rgba_unmultiplied(*size, pixels);
+            ctx.load_texture("Plugin comparison", image, egui::TextureOptions::NEAREST)
+        });
         let image = egui::ColorImage::from_rgba_unmultiplied(result.size, &result.rgba);
         self.preview = Some(ctx.load_texture("Portrait Retouch", image, egui::TextureOptions::LINEAR));
         self.dirty = false;
@@ -232,10 +267,11 @@ impl Portrait {
         match action {
             #[cfg(not(target_arch = "wasm32"))]
             Action::Choose => return Ok(()),
+            Action::Mend => self.imported(session.import_bundled_mend()),
             Action::Grade => self.imported(session.import_bundled_grade()),
             Action::Bundle => self.imported(session.import_bundled_portrait()),
             Action::Enable => {
-                let review = self.review.take().ok_or("Import a Portrait or Grade package first.")?;
+                let review = self.review.take().ok_or("Import a Portrait, Mend or Grade package first.")?;
                 if session.active().is_none_or(|d| d.doc.selection.is_none()) {
                     return Err(tl!("Select an area and import again.").into());
                 }
@@ -244,18 +280,24 @@ impl Portrait {
                     Settings::Portrait { radius, detail_gain, tone_gain } => {
                         (self.radius, self.detail, self.tone) = (radius, detail_gain * 100.0, tone_gain * 100.0);
                     }
+                    Settings::Mend { reach, texture, strength } => self.repair = Some((reach, texture, strength)),
                     Settings::Grade { strength, .. } => self.grade = Some(strength),
-                    _ => return Err(tl!("Choose a Portrait or Grade package.").into()),
+                    _ => return Err(tl!("Choose a Portrait, Mend or Grade package.").into()),
                 }
                 self.values = enabled.package_controls().iter().map(|c| c.default).collect();
                 self.brushes = enabled.brushes().map(str::to_owned).collect();
                 self.enabled = Some(enabled);
             }
             Action::Preview => {
-                let enabled = self.enabled.as_mut().ok_or("Enable Portrait first.")?;
-                let params = match self.grade {
-                    Some(strength) => json!({"strength":strength,"strokes":self.strokes,"brush":self.brushes.get(self.brush)}),
-                    None => json!({"radius":self.radius,"detail":self.detail,"tone":self.tone,"strokes":self.strokes,"brush":self.brushes.get(self.brush)}),
+                let enabled = self.enabled.as_mut().ok_or("Enable the package first.")?;
+                let params = match (self.repair, self.grade) {
+                    (Some((reach, texture, strength)), _) => {
+                        json!({"reach":reach,"texture":texture,"strength":strength,"strokes":self.strokes,"brush":self.brushes.get(self.brush)})
+                    }
+                    (_, Some(strength)) => json!({"strength":strength,"strokes":self.strokes,"brush":self.brushes.get(self.brush)}),
+                    (None, None) => {
+                        json!({"radius":self.radius,"detail":self.detail,"tone":self.tone,"strokes":self.strokes,"brush":self.brushes.get(self.brush)})
+                    }
                 };
                 let job = enabled.start_with(session, &params, &self.values).map_err(|e| e.to_string())?;
                 let wake = ctx.clone();
@@ -279,7 +321,7 @@ impl StackDialog for Portrait {
             ui.disable();
         }
         let mut ready = self.ready();
-        let shown = FormDialog::new(tl!("Portrait Retouch or Color Grade").to_string(), Bind::bound(&mut ready))
+        let shown = FormDialog::new(tl!("Plugin Package").to_string(), Bind::bound(&mut ready))
             .alt_resets(false)
             .ok_label(tl!("Apply").to_string())
             .ok_enabled(self.ready())
@@ -305,7 +347,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if let Some(result) = app.framework.dialogs.take::<Portrait>() {
         if let DialogResult::Ok(enabled) = result {
             if automated {
-                crate::notices::error(app, tl!("Apply Portrait Retouch yourself in the editor window.").to_string());
+                crate::notices::error(app, tl!("Apply the package yourself in the editor window.").to_string());
             } else if let Err(e) = enabled.apply(&mut app.session) {
                 crate::notices::error(app, e.to_string());
             }
@@ -333,7 +375,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     let Some(action) = dialog.action.take() else { return };
     if automated {
-        dialog.error = Some(tl!("Review and enable Portrait Retouch yourself in the editor window.").to_string());
+        dialog.error = Some(tl!("Review and enable the package yourself in the editor window.").to_string());
         return;
     }
     ctx.request_repaint();

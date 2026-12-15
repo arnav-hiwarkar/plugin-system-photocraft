@@ -1,10 +1,13 @@
 use craft_brush_pack::{EXAMPLE_PACK, Pack, StrokePoint};
-use craft_plugin_lab::portrait::Pass;
+use craft_plugin_lab::{
+    mend::{Mend, Sample},
+    portrait::Pass,
+};
 use craft_plugin_review::{Cancellation, Capabilities, Grant, Offer, recipe::Grade, reference::Reference};
 pub use craft_plugin_review::{Control, PreviewTask, Settings};
 use photocraft_color::{ColorMode, SampleType};
-use photocraft_doc::{DocId, LayerContent, LayerId};
-use photocraft_geom::Rect;
+use photocraft_doc::{BlendMode, DocId, Layer, LayerContent, LayerId, PixelFormat};
+use photocraft_geom::{Rect, TILE_SIZE, TileCoord};
 use photocraft_raster::Surface;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -56,9 +59,12 @@ fn point(v: &Value) -> Option<StrokePoint> {
 }
 
 fn request(p: &Value, settings: Settings) -> Result<Request> {
+    if !matches!(settings, Settings::Mend { .. }) && (p.get("reach").is_some() || p.get("texture").is_some()) {
+        return Err(bad("reach and texture require Mend"));
+    }
     let (radius, detail_gain, tone_gain) = match settings {
         Settings::Portrait { radius, detail_gain, tone_gain } if p.get("strength").is_none() => (radius, detail_gain, tone_gain),
-        Settings::Grade { .. } if ["detail", "tone", "radius"].iter().all(|key| p.get(*key).is_none()) => (1, 1.0, 1.0),
+        Settings::Grade { .. } | Settings::Mend { .. } if ["detail", "tone", "radius"].iter().all(|key| p.get(*key).is_none()) => (1, 1.0, 1.0),
         _ => return Err(refuse("use the controls for the reviewed package")),
     };
     let detail = number(p, "detail", f64::from(detail_gain) * 100.0, 0.0, 200.0)? as f32 / 100.0;
@@ -100,13 +106,13 @@ fn enabled(s: &Session) -> std::result::Result<(), String> {
         return Err("drop the floating selection before retouching".into());
     }
     if d.doc.quick_mask.is_some() {
-        return Err("leave Quick Mask first: what you painted there becomes the selection Portrait Retouch uses".into());
+        return Err("leave Quick Mask first: what you painted there becomes the selection this package uses".into());
     }
     if d.channel_view.target != crate::channel_cmds::ChannelTarget::Composite || crate::mask_view_cmds::current(d).is_some() {
-        return Err("Portrait Retouch edits layer pixels, not a mask or channel".into());
+        return Err("Select the composite pixel layer for plugins".into());
     }
     if d.doc.mode != ColorMode::Rgb || d.doc.depth != SampleType::U8 {
-        return Err(format!("Portrait Retouch works on 8-bit RGB images (this one is {:?} {:?})", d.doc.mode, d.doc.depth));
+        return Err(format!("This plugin works on 8-bit RGB images (this one is {:?} {:?})", d.doc.mode, d.doc.depth));
     }
     let l = crate::active_layer_of(s)?;
     if !matches!(l.content, LayerContent::Raster(_)) {
@@ -170,12 +176,77 @@ pub struct Enabled {
     custom: Vec<Control>,
 }
 
+enum Operation {
+    Color(Pass, Option<Grade>),
+    Repair(Mend),
+}
+
+enum Replacement {
+    Pixels(Vec<[u8; 3]>),
+    Repair(Surface),
+}
+
+fn repair_target(s: &Session, id: LayerId) -> Result<()> {
+    let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+    let Some(index) = doc.layers.iter().position(|layer| layer.id == id) else {
+        return Err(refuse("Mend needs a layer outside groups and frames"));
+    };
+    let layer = &doc.layers[index];
+    if doc.selection.is_none()
+        || !layer.visible
+        || layer.clipped
+        || doc.layers.get(index + 1).is_some_and(|above| above.clipped)
+        || layer.mask.is_some()
+        || layer.vector_mask.is_some()
+        || layer.frame.is_some()
+        || layer.video.is_some()
+        || layer.blend != BlendMode::Normal
+        || layer.opacity != 1.0
+        || layer.fill_opacity != 1.0
+        || layer.excluded_channels != 0
+        || layer.blend_if != Default::default()
+        || layer.advanced != Default::default()
+        || (layer.effects.enabled && !layer.effects.items.is_empty())
+    {
+        return Err(refuse("Mend needs a selection on a visible, unmasked Normal pixel layer at full opacity, without clipping or layer styles"));
+    }
+    Ok(())
+}
+
+fn repair_surface(area: Rect, samples: &[Sample], cancellation: &Cancellation) -> std::result::Result<Surface, String> {
+    let mut surface = Surface::new(PixelFormat::RGBA8);
+    let coord = |sample: &Sample| TileCoord::containing(area.x0 + i32::from(sample.x), area.y0 + i32::from(sample.y));
+    let mut tiles = 0;
+    for group in samples.chunk_by(|a, b| coord(a) == coord(b)) {
+        if cancellation.is_cancelled() {
+            return Err("Preview cancelled.".into());
+        }
+        let key = coord(&group[0]);
+        if surface.tile(key).is_none() {
+            tiles += 1;
+            if tiles > 384 {
+                return Err("The repair spans too many tiles. Paint a smaller area.".into());
+            }
+        }
+        let tile = surface.try_tile_mut(key).map_err(|e| format!("Cannot prepare the Mend layer. {e}"))?;
+        let mut bytes = tile.bytes_mut();
+        let rect = key.rect();
+        for sample in group {
+            let x = area.x0 + i32::from(sample.x) - rect.x0;
+            let y = area.y0 + i32::from(sample.y) - rect.y0;
+            let at = 4 * (y * TILE_SIZE + x) as usize;
+            bytes[at..at + 4].copy_from_slice(&sample.rgba);
+        }
+    }
+    surface.region_health(area)?;
+    Ok(surface)
+}
+
 pub struct Job {
     layer: LayerId,
     bounds: Rect,
     params: Value,
-    pass: Pass,
-    grade: Option<Grade>,
+    operation: Operation,
     surface: Surface,
     selection: Option<Surface>,
     brush: craft_brush_pack::Brush,
@@ -186,7 +257,7 @@ pub struct Job {
 
 impl Job {
     pub fn render(self) -> std::result::Result<Preview, String> {
-        let Self { layer, bounds, params, pass, grade, surface, selection, brush, strokes, cancellation, request } = self;
+        let Self { layer, bounds, params, operation, surface, selection, brush, strokes, cancellation, request } = self;
         let cancelled = || cancellation.is_cancelled();
         if cancelled() {
             return Err("Preview cancelled.".into());
@@ -205,7 +276,10 @@ impl Job {
             return Err("The selection is outside the image.".into());
         }
         let (w, h) = (area.width() as usize, area.height() as usize);
-        pass.admit(w, h)?;
+        match &operation {
+            Operation::Color(pass, _) => pass.admit(w, h)?,
+            Operation::Repair(mend) => mend.admit(w, h)?,
+        }
         let paint = if strokes.is_empty() {
             None
         } else {
@@ -242,9 +316,61 @@ impl Job {
         }
         surface.region_health(area)?;
         photocraft_raster::spill::check_since(scratch)?;
-        let output = pass.render_color(w, &pixels, &coverage, paint.as_ref(), grade.as_ref(), cancelled)?;
-        Ok(Preview { layer, area, params, request, touched: output.touched, rgb: output.rgb, size: output.size, rgba: output.thumbnail })
+        let mut closeup = None;
+        let (touched, replacement, size, rgba) = match operation {
+            Operation::Color(pass, grade) => {
+                let output = pass.render_color(w, &pixels, &coverage, paint.as_ref(), grade.as_ref(), cancelled)?;
+                (output.touched, Replacement::Pixels(output.rgb), output.size, output.thumbnail)
+            }
+            Operation::Repair(mend) => {
+                let patch = mend.render(w, &pixels, &coverage, paint.as_ref(), cancelled)?;
+                if let Some(point) = strokes.last().and_then(|stroke| stroke.last()) {
+                    closeup = comparison(area, &pixels, &coverage, &patch.samples, *point);
+                }
+                drop((pixels, coverage, paint));
+                let repair = repair_surface(area, &patch.samples, &cancellation)?;
+                photocraft_raster::spill::check_since(scratch)?;
+                (patch.samples.len(), Replacement::Repair(repair), patch.size, patch.thumbnail)
+            }
+        };
+        Ok(Preview { layer, area, params, request, touched, replacement, size, rgba, closeup })
     }
+}
+
+fn comparison(area: Rect, pixels: &[[u8; 4]], mask: &[u8], samples: &[Sample], focus: StrokePoint) -> Option<([usize; 2], Vec<u8>)> {
+    let width = area.width() as usize;
+    let height = area.height() as usize;
+    let (w, h) = (width.min(92), height.min(92));
+    let x = (focus.x - area.x0 as f32) as usize;
+    let y = (focus.y - area.y0 as f32) as usize;
+    let mark = samples.iter().min_by_key(|s| x.abs_diff(s.x as usize) + y.abs_diff(s.y as usize))?;
+    let left = (mark.x as usize).saturating_sub(w / 2).min(width - w);
+    let top = (mark.y as usize).saturating_sub(h / 2).min(height - h);
+    let mut result = vec![0u8; w * h * 8];
+    for row in 0..h {
+        for col in 0..w {
+            let i = (top + row) * width + left + col;
+            if mask[i] == 0 {
+                continue;
+            }
+            let at = 4 * (row * 2 * w + col);
+            result[at..at + 4].copy_from_slice(&pixels[i]);
+            result[at + 4 * w..at + 4 * w + 4].copy_from_slice(&pixels[i]);
+        }
+    }
+    let first = samples.partition_point(|s| (s.y as usize) < top);
+    for sample in samples[first..].iter().take_while(|s| (s.y as usize) < top + h) {
+        let col = sample.x as usize;
+        if !(left..left + w).contains(&col) {
+            continue;
+        }
+        let at = 4 * ((sample.y as usize - top) * 2 * w + w + col - left);
+        let alpha = u16::from(sample.rgba[3]);
+        for (channel, &value) in result[at..at + 3].iter_mut().zip(&sample.rgba) {
+            *channel = ((u16::from(*channel) * (255 - alpha) + u16::from(value) * alpha + 127) / 255) as u8;
+        }
+    }
+    Some(([2 * w, h], result))
 }
 
 pub struct Preview {
@@ -252,10 +378,11 @@ pub struct Preview {
     layer: LayerId,
     area: Rect,
     touched: usize,
-    rgb: Vec<[u8; 3]>,
+    replacement: Replacement,
     params: Value,
     pub size: [usize; 2],
     pub rgba: Vec<u8>,
+    pub closeup: Option<([usize; 2], Vec<u8>)>,
 }
 
 impl Preview {
@@ -278,9 +405,9 @@ impl Review {
         }
         let grant = s.plugin_review.enable(&self.offer, current).map_err(refuse)?;
         let brushes = match self.offer.settings {
-            Settings::Portrait { .. } => grant.portrait(&s.plugin_review, &self.target).map_err(refuse)?.brushes,
+            Settings::Portrait { .. } | Settings::Mend { .. } => grant.portrait(&s.plugin_review, &self.target).map_err(refuse)?.brushes,
             Settings::Grade { .. } => None,
-            _ => return Err(refuse("choose a Portrait or Grade package")),
+            _ => return Err(refuse("choose a Portrait, Mend or Grade package")),
         };
         let pack = match brushes {
             Some(pack) => pack,
@@ -291,6 +418,11 @@ impl Review {
 }
 
 impl Session {
+    pub fn import_bundled_mend(&mut self) -> std::result::Result<Review, String> {
+        self.plugin_review.import(Reference::Mend.bundled())?;
+        self.review_portrait()
+    }
+
     pub fn import_bundled_grade(&mut self) -> std::result::Result<Review, String> {
         self.plugin_review.import(Reference::Grade.bundled())?;
         self.review_portrait()
@@ -308,8 +440,11 @@ impl Session {
     }
 
     pub fn review_portrait(&self) -> std::result::Result<Review, String> {
-        let offer = self.plugin_review.offer_one_of(&[Reference::Portrait, Reference::Grade], Capabilities::ALL)?;
+        let offer = self.plugin_review.offer_one_of(&[Reference::Portrait, Reference::Grade, Reference::Mend], Capabilities::ALL)?;
         let target = target(self).map_err(|e| e.to_string())?;
+        if matches!(offer.settings, Settings::Mend { .. }) {
+            repair_target(self, target.layer).map_err(|e| e.to_string())?;
+        }
         let d = self.active().ok_or("no document open")?;
         let label = format!("{} · {} · revision {}", d.doc.name, crate::active_layer_of(self)?.name, d.revision);
         Ok(Review { offer, target, label })
@@ -352,8 +487,9 @@ impl Enabled {
     pub fn start_with(&mut self, s: &Session, p: &Value, values: &[f32]) -> Result<Job> {
         self.preview = None;
         self.pending = None;
-        if p.as_object().is_none_or(|fields| fields.keys().any(|key| !matches!(key.as_str(), "detail" | "tone" | "radius" | "strength" | "strokes" | "brush")))
-        {
+        if p.as_object().is_none_or(|fields| {
+            fields.keys().any(|key| !matches!(key.as_str(), "detail" | "tone" | "radius" | "strength" | "reach" | "texture" | "strokes" | "brush"))
+        }) {
             return Err(bad("use only the package settings, brush and strokes for this selection"));
         }
         let current = target(s)?;
@@ -365,15 +501,23 @@ impl Enabled {
             Some(name) => self.pack.brush(name).map_err(brush_refusal)?,
             None => self.pack.brushes().first().ok_or_else(|| refuse("the pack contains no brushes"))?,
         };
-        let (field, grade) = match settings {
+        let color = |field, grade| Operation::Color(Pass { radius: req.radius, detail_gain: req.detail, tone_gain: req.tone, field }, grade);
+        let operation = match settings {
+            Settings::Mend { reach, texture, strength } => {
+                repair_target(s, layer)?;
+                let reach = number(p, "reach", reach as f64, 1.0, 128.0)?.round() as usize;
+                let texture = number(p, "texture", f64::from(texture), 0.0, 1.0)? as f32;
+                let strength = number(p, "strength", f64::from(strength), 0.0, 1.0)? as f32;
+                let field = self.grant.field_with(&s.plugin_review, &current, values).map_err(refuse)?;
+                Operation::Repair(Mend { reach, texture, strength, field })
+            }
             Settings::Grade { contrast, saturation, strength } => {
                 let strength = number(p, "strength", f64::from(strength), 0.0, 1.0)? as f32;
                 let table = self.grant.grade(&s.plugin_review, &current, values, Settings::Grade { contrast, saturation, strength }).map_err(refuse)?;
-                (None, Some(table))
+                color(None, Some(table))
             }
-            _ => (self.grant.field_with(&s.plugin_review, &current, values).map_err(refuse)?, None),
+            _ => color(self.grant.field_with(&s.plugin_review, &current, values).map_err(refuse)?, None),
         };
-        let pass = Pass { radius: req.radius, detail_gain: req.detail, tone_gain: req.tone, field };
 
         if doc.selection.is_none() && req.strokes.is_empty() {
             return Err(refuse("select the pixels first, or paint it in Quick Mask"));
@@ -393,8 +537,7 @@ impl Enabled {
             layer,
             bounds: doc.bounds(),
             params: p.clone(),
-            pass,
-            grade,
+            operation,
             surface: surf.clone(),
             selection: doc.selection.clone(),
             brush: brush.clone(),
@@ -416,19 +559,38 @@ impl Enabled {
 
 pub(crate) fn preflight(s: &Session) -> Result<()> {
     let current = target(s)?;
-    let Apply(grant, _) = s.portrait_apply.as_ref().ok_or_else(|| refuse("open Portrait Retouch, import a package and click Enable for this selection"))?;
+    let Apply(grant, _) = s.portrait_apply.as_ref().ok_or_else(|| refuse("open Plugin Package, import a package and click Enable for this selection"))?;
     grant.check(&s.plugin_review, &current).map_err(refuse)?;
     Ok(())
 }
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
-    let Apply(grant, Preview { layer, area, touched, rgb, params, .. }) =
-        s.portrait_apply.take().ok_or_else(|| refuse("enable and preview Portrait Retouch first"))?;
+    let Apply(grant, Preview { layer, area, touched, replacement, params, .. }) =
+        s.portrait_apply.take().ok_or_else(|| refuse("enable and preview the package first"))?;
     if p != &params {
         return Err(refuse("settings changed. Preview again"));
     }
     let current = target(s)?;
-    let label = if matches!(grant.check(&s.plugin_review, &current).map_err(refuse)?, Settings::Grade { .. }) { "Color Grade" } else { NAME };
+    let settings = grant.check(&s.plugin_review, &current).map_err(refuse)?;
+    let (label, rgb) = match (settings, replacement) {
+        (Settings::Mend { .. }, Replacement::Repair(surface)) => {
+            if touched == 0 {
+                return Err(refuse("paint a repair and preview it first"));
+            }
+            repair_target(s, layer)?;
+            surface.region_health(area).map_err(refuse)?;
+            grant.finish(&s.plugin_review, &current).map_err(refuse)?;
+            return s.edit("Mend", move |doc, active| {
+                let repair = Layer::new("Mend", LayerContent::Raster(surface));
+                let id = doc.insert_above(Some(layer), repair);
+                *active = Some(id);
+                Ok(json!({"layer":id.0,"source":layer.0,"maskedPixels":touched}))
+            });
+        }
+        (Settings::Portrait { .. }, Replacement::Pixels(rgb)) => (NAME, rgb),
+        (Settings::Grade { .. }, Replacement::Pixels(rgb)) => ("Color Grade", rgb),
+        _ => return Err(refuse("preview does not match the reviewed operation")),
+    };
     grant.finish(&s.plugin_review, &current).map_err(refuse)?;
     s.edit(label, move |doc, _| {
         let surf = doc.layer_mut(layer).and_then(|l| l.surface_mut()).ok_or(EngineError::NoLayer(layer))?;
@@ -449,10 +611,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
 pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec {
         id: ID,
-        label: "Portrait Retouch or Color Grade…",
+        label: "Plugin Package…",
         menu: &["Filter", "Plugins"],
         shortcut: None,
-        params: r##"{"detail":0..200=40,"tone":0..200=100,"radius":1..8=3,"strength":0..1?,"brush":string?,"strokes":json?}"##,
+        params: r##"{"detail":0..200=40,"tone":0..200=100,"radius":1..8=3,"strength":0..1?,"reach":1..128?,"texture":0..1?,"brush":string?,"strokes":json?}"##,
         enabled,
         run,
         journal: false,

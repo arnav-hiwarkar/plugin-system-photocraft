@@ -9,7 +9,7 @@ The engine accepts package bytes through `Session::import_plugin_for_review`. Us
 ## Portrait Retouch
 
 1. Select an area on an unlocked 8-bit RGB pixel layer. For a pressure-painted selection, paint in Quick Mask and exit it first.
-2. Open **Filter › Plugins › Portrait Retouch or Color Grade…**. On desktop, choose a Portrait `.craftplugin` file or select **Import bundled Portrait**. Both paths review the package and leave it Off.
+2. Open **Filter › Plugins › Plugin Package…**. On desktop, choose a Portrait `.craftplugin` file or select **Import bundled Portrait**. Both paths review the package and leave it Off.
 3. Review the ID, version, SHA-256 digest, requested permission, document and layer. Choose **Enable for this selection** to allow a private preview and one application.
 4. Adjust **Radius** (1–8 pixels), **Detail** and **Tone** (0–200%, with 100% neutral). The initial values come from the package. Choose **Preview** to see a scaled view of the layer within the selection bounds. Preview again after changing a control.
 5. To limit the result further, paint on the preview with the mouse or stylus. The brush button cycles through the package presets. One preset applies to all strokes. Use **Undo stroke** or **Clear strokes**, then **Preview** again. With no strokes the whole selection is used.
@@ -22,4 +22,13 @@ Recipe API 1.1 can add a portable brush pack and a bounded vector field. The fie
 
 ## Portable color grades
 
-On a selected RGB8 layer, open **Filter › Plugins › Portrait Retouch or Color Grade…**. Choose **Import bundled Grade** or open a Grade file such as Harbor. After enabling it, adjust the grade strength and package controls, preview, optionally paint and preview again. The editor applies a 17³ color table in the document's RGB encoding, with selection and brush coverage and the original alpha. Apply keeps the pixels as a single Color Grade edit.
+On a selected RGB8 layer, open **Filter › Plugins › Plugin Package…**. Choose **Import bundled Grade** or open a Grade file such as Harbor. After enabling it, adjust the grade strength and package controls, preview, optionally paint and preview again. The editor applies a 17³ color table in the document's RGB encoding, with selection and brush coverage and the original alpha. Apply keeps the pixels as a single Color Grade edit.
+
+## Mend
+
+Select the damage **plus clean surroundings** on an unlocked, visible top-level RGB8 layer at full opacity, in Normal mode. Use an unmasked layer without styles or clipping. Open **Filter › Plugins › Plugin Package…**, choose **Import bundled Mend** or the Dust package, read the permission and enable for this selection.
+
+1. Choose **Preview** to see the source. Paint only the dust or scratch. The search stops at gaps in the selection or opacity.
+2. Preview again. Inspect **Compare the last stroke up close** for the unedited and repaired samples. Turn it off to paint another stroke. The preview shows the selected layer in isolation.
+3. Adjust **Donor reach**, **Texture**, **Repair strength** or the package sliders. Preview after each change. Lack of nearby clean donors stops the whole repair. Undo or narrow the stroke if necessary.
+4. **Apply** inserts a sparse Mend layer above the source in one edit. Hide or remove it to reveal the original. **Cancel** discards staging. A source-only preview cannot create an empty layer.
