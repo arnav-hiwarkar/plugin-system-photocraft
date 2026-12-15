@@ -3,7 +3,7 @@ use craft_plugin_lab::{
     mend::{Mend, Sample},
     portrait::{Pass, Selection},
 };
-use craft_plugin_review::{Cancellation, Capabilities, Grant, Offer, recipe::Grade, reference::Reference};
+use craft_plugin_review::{BoundProgram, Cancellation, Capabilities, Grant, Offer, reference::Reference};
 pub use craft_plugin_review::{Control, PreviewTask, Settings};
 use photocraft_color::{ColorMode, SampleType};
 use photocraft_doc::{BlendMode, DocId, Layer, LayerContent, LayerId, PixelFormat};
@@ -179,7 +179,7 @@ pub struct Enabled {
 }
 
 enum Operation {
-    Color(Pass, Option<Grade>),
+    Color(Pass, Option<BoundProgram>),
     Repair(Mend),
 }
 
@@ -364,7 +364,8 @@ impl Job {
         let mut before = Vec::new();
         let mut closeup = None;
         let (touched, replacement, size, rgba) = match operation {
-            Operation::Color(pass, grade) => {
+            Operation::Color(pass, program) => {
+                let grade = program.as_ref().map(BoundProgram::grade).transpose()?;
                 let mut selection = match input.take() {
                     Some(cached) => cached,
                     None => Selection::from_rgba8(w, pixels, coverage)?,
@@ -590,8 +591,8 @@ impl Enabled {
             }
             Settings::Grade { contrast, saturation, strength } => {
                 let strength = number(p, "strength", f64::from(strength), 0.0, 1.0)? as f32;
-                let table = self.grant.grade(&s.plugin_review, &current, values, Settings::Grade { contrast, saturation, strength }).map_err(refuse)?;
-                color(None, Some(table))
+                let program = self.grant.program(&s.plugin_review, &current, values, Settings::Grade { contrast, saturation, strength }).map_err(refuse)?;
+                color(None, Some(program))
             }
             _ => color(self.grant.field_with(&s.plugin_review, &current, values).map_err(refuse)?, None),
         };
