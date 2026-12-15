@@ -1,4 +1,6 @@
+use crate::color_cmds::ColorExt;
 use craft_brush_pack::{EXAMPLE_PACK, Pack, StrokePoint};
+use craft_plugin_lab::optics::Primaries;
 use craft_plugin_lab::{
     mend::{Mend, Sample},
     portrait::{Output as ColorOutput, Pass, Selection},
@@ -142,7 +144,7 @@ fn stroke_bounds(strokes: &[Vec<StrokePoint>]) -> Rect {
 #[derive(Debug, PartialEq)]
 struct Target {
     doc: DocId,
-    optical_p3: Option<bool>,
+    profile: Option<OpticalProfile>,
     layer: LayerId,
     bounds: Rect,
     revision: u64,
@@ -162,7 +164,34 @@ fn plain_rgb(layer: &Layer) -> Result<&Surface> {
     Err(refuse("Choose a plain 8-bit RGB pixel layer."))
 }
 
-fn target(s: &Session, references: [Option<LayerId>; 2]) -> Result<Target> {
+#[derive(Debug, PartialEq)]
+enum OpticalProfile {
+    Embedded(Arc<Vec<u8>>),
+    Working(craft_cms::Builtin),
+}
+
+impl OpticalProfile {
+    fn primaries(&self) -> Result<Primaries> {
+        use craft_cms::Builtin;
+        let parsed;
+        let profile = match self {
+            Self::Embedded(bytes) => {
+                parsed = crate::color_cmds::profile_from_bytes(bytes).map_err(|_| refuse("The embedded RGB profile could not be read."))?;
+                parsed.as_ref()
+            }
+            Self::Working(space) => space.profile(),
+        };
+        if profile.same_colors(Builtin::Srgb.profile()) {
+            Ok(Primaries::Rec709)
+        } else if profile.same_colors(Builtin::DisplayP3.profile()) {
+            Ok(Primaries::DisplayP3)
+        } else {
+            Err(refuse("Use an sRGB or Display P3 document for optics."))
+        }
+    }
+}
+
+fn target(s: &Session, references: [Option<LayerId>; 2], optics: bool) -> Result<Target> {
     enabled(s).map_err(refuse)?;
     let d = s.active().ok_or(EngineError::NoDocument)?;
     let layer = crate::active_layer_of(s).map_err(refuse)?;
@@ -183,16 +212,20 @@ fn target(s: &Session, references: [Option<LayerId>; 2]) -> Result<Target> {
         let source = d.doc.layer(id).ok_or(EngineError::NoLayer(id))?;
         *slot = Some((id, plain_rgb(source)?.generation()));
     }
-    let profile = s.document_profile(&d.doc);
-    let optical_p3 = if profile.same_colors(craft_cms::Builtin::Srgb.profile()) {
-        Some(false)
-    } else if profile.same_colors(craft_cms::Builtin::DisplayP3.profile()) {
-        Some(true)
-    } else {
+    let profile = if !optics {
         None
+    } else if let Some(bytes) = &d.doc.icc_profile {
+        Some(OpticalProfile::Embedded(bytes.clone()))
+    } else {
+        let space = s
+            .color()
+            .working_space_spec(ColorMode::Rgb)
+            .and_then(craft_cms::Builtin::from_id)
+            .ok_or_else(|| refuse("For untagged optics, choose built-in sRGB or Display P3 as the RGB working space."))?;
+        Some(OpticalProfile::Working(space))
     };
     Ok(Target {
-        optical_p3,
+        profile,
         chosen,
         doc: d.doc.id,
         layer: layer.id,
@@ -205,6 +238,7 @@ fn target(s: &Session, references: [Option<LayerId>; 2]) -> Result<Target> {
 }
 
 pub struct Review {
+    space: Option<Primaries>,
     offer: Offer,
     target: Target,
     pub label: String,
@@ -213,6 +247,7 @@ pub struct Review {
 }
 
 pub struct Enabled {
+    space: Option<Primaries>,
     grant: Grant<Target>,
     references: [Option<LayerId>; 2],
     preview: Option<Preview>,
@@ -398,7 +433,7 @@ pub enum Parity {
 
 fn compare_rgb(gpu: &[[u8; 3]], cpu: &[[u8; 3]], detailed: bool, cancelled: impl Fn() -> bool) -> std::result::Result<Parity, String> {
     if gpu.len() != cpu.len() {
-        return Err("Preview sizes differ. Try CPU only.".into());
+        return Ok(Parity::Mismatch);
     }
     let mut differing = 0;
     let mut max_delta = 0;
@@ -460,7 +495,7 @@ struct Paint {
 }
 
 pub struct Job {
-    optical_p3: Option<bool>,
+    space: Option<Primaries>,
     budget: Option<craft_plugin_review::PortraitBudget>,
     mode: RenderMode,
     layer: LayerId,
@@ -504,7 +539,7 @@ impl Job {
 
     pub fn render(self) -> std::result::Result<Preview, String> {
         let Self {
-            optical_p3,
+            space,
             budget,
             layer,
             bounds,
@@ -665,36 +700,43 @@ impl Job {
                         Box::new(selection)
                     }
                 };
-                let mut output = if let Some(stack) = optics {
-                    use craft_plugin_lab::optics::Primaries;
-                    let space = if optical_p3.ok_or("Use an sRGB or Display P3 document for optics.")? { Primaries::DisplayP3 } else { Primaries::Rec709 };
-                    if mode != RenderMode::Cpu {
-                        backend = PreviewBackend::CpuFallback;
-                    }
-                    selection.render_optics_masked(stack, paint.as_ref(), space, cancelled)?
-                } else if mode != RenderMode::Cpu && w * h > 2_097_152 {
+                let optical = match optics {
+                    Some(stack) => Some((stack, space.ok_or("Review the document profile for optics.")?)),
+                    None => None,
+                };
+                let cpu_render = |selection: &mut Selection| match optical {
+                    Some((stack, space)) => selection.render_optics_masked(stack, paint.as_ref(), space, cancelled),
+                    None => selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled),
+                };
+                let mut output = if mode == RenderMode::Cpu {
+                    cpu_render(&mut selection)?
+                } else if w * h > 2_097_152 {
                     parity = Some(Parity::CpuOnlyForSize);
-                    selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled)?
-                } else if mode != RenderMode::Cpu {
+                    cpu_render(&mut selection)?
+                } else {
+                    backend = PreviewBackend::CpuFallback;
                     #[cfg(all(feature = "plugin-gpu", not(target_arch = "wasm32")))]
                     {
-                        let output = selection.render_using(&pass, paint.as_ref(), grade.as_ref(), Some(&craft_pixel_gpu::Gpu), cancelled)?;
-                        backend = if output.accelerated { PreviewBackend::Gpu } else { PreviewBackend::CpuFallback };
-                        output
+                        let gpu = &craft_pixel_gpu::Gpu;
+                        let attempt = match optical {
+                            Some((stack, space)) => selection.render_optics_using(stack, paint.as_ref(), space, Some(gpu), cancelled),
+                            None => selection.render_using(&pass, paint.as_ref(), grade.as_ref(), Some(gpu), cancelled),
+                        };
+                        match attempt {
+                            Ok(output) => output,
+                            Err(_) if cancelled() => return Err("Preview cancelled.".into()),
+                            Err(_) => cpu_render(&mut selection)?,
+                        }
                     }
                     #[cfg(any(not(feature = "plugin-gpu"), target_arch = "wasm32"))]
-                    {
-                        backend = PreviewBackend::CpuFallback;
-                        selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled)?
-                    }
-                } else {
-                    selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled)?
+                    cpu_render(&mut selection)?
                 };
                 if cancelled() {
                     return Err("Preview cancelled.".into());
                 }
                 if output.accelerated {
-                    let cpu = selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled)?;
+                    backend = PreviewBackend::Gpu;
+                    let cpu = cpu_render(&mut selection)?;
                     let comparison = compare_rgb(&output.rgb, &cpu.rgb, mode == RenderMode::Compare, cancelled)?;
                     if !matches!(comparison, Parity::Compared { differing: 0, .. }) {
                         output = cpu;
@@ -813,7 +855,7 @@ impl Preview {
     }
 }
 
-pub(crate) struct Apply(Grant<Target>, Preview, bool, [Option<LayerId>; 2]);
+pub(crate) struct Apply(Grant<Target>, Preview, bool, [Option<LayerId>; 2], bool);
 
 impl Review {
     pub fn package(&self) -> &Offer {
@@ -864,7 +906,7 @@ impl Review {
         if [self.offer.required.reference, self.offer.required.second_reference] != references.map(|id| id.is_some()) {
             return Err(refuse("Choose each requested reference layer before enabling."));
         }
-        let current = target(s, references)?;
+        let current = target(s, references, self.offer.required.optics)?;
         if current != self.target {
             return Err(refuse("the target changed. Import again to review the current selection"));
         }
@@ -878,7 +920,7 @@ impl Review {
             Some(pack) => pack,
             None => Pack::load(EXAMPLE_PACK, &HOST).map_err(brush_refusal)?,
         };
-        Ok(Enabled { grant, references, copy, preview: None, pending: None, pack, offer: self.offer })
+        Ok(Enabled { space: self.space, grant, references, copy, preview: None, pending: None, pack, offer: self.offer })
     }
 }
 
@@ -905,16 +947,21 @@ impl Session {
     }
 
     pub fn review_portrait(&self) -> std::result::Result<Review, String> {
-        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV7)?;
-        let target = target(self, [None; 2]).map_err(|e| e.to_string())?;
-        if offer.required.optics && target.optical_p3.is_none() {
-            return Err("Use an sRGB or Display P3 document for optics.".into());
-        }
+        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV8)?;
+        let target = target(self, [None; 2], offer.required.optics).map_err(|e| e.to_string())?;
+        let space = target.profile.as_ref().map(OpticalProfile::primaries).transpose().map_err(|e| e.to_string())?;
         if matches!(offer.settings, Settings::Mend { .. }) {
             flat_target(self, target.layer).map_err(|e| e.to_string())?;
         }
         let d = self.active().ok_or("no document open")?;
-        let label = format!("{} · {} (#{}) · revision {}", d.doc.name, crate::active_layer_of(self)?.name, target.layer.0, d.revision);
+        let mut label = format!("{} · {} (#{}) · revision {}", d.doc.name, crate::active_layer_of(self)?.name, target.layer.0, d.revision);
+        if let Some(space) = space {
+            label.push_str(match space {
+                Primaries::Rec709 => " · sRGB",
+                Primaries::DisplayP3 => " · Display P3",
+                _ => return Err("Unsupported optical profile.".into()),
+            });
+        }
         let mut references = Vec::new();
         if offer.required.reference {
             if !matches!(offer.settings, Settings::Portrait { .. }) {
@@ -934,20 +981,19 @@ impl Session {
         let copy_allowed = !offer.required.reference
             && matches!(offer.settings, Settings::Portrait { .. } | Settings::Grade { .. })
             && copy_target(self, target.layer).is_ok();
-        Ok(Review { offer, target, label, copy_allowed, references })
+        Ok(Review { space, offer, target, label, copy_allowed, references })
     }
 }
 
 impl Enabled {
     pub fn offers_gpu_preview(&self) -> bool {
         cfg!(all(feature = "plugin-gpu", not(target_arch = "wasm32")))
-            && !self.offer.required.optics
             && (matches!(self.offer.settings, Settings::Grade { .. })
                 || (matches!(self.offer.settings, Settings::Portrait { .. }) && self.offer.field.is_some()))
     }
 
     pub fn controls(&self, s: &Session) -> Result<Settings> {
-        let current = target(s, self.references).inspect_err(|_| self.grant.cancel())?;
+        let current = target(s, self.references, self.offer.required.optics).inspect_err(|_| self.grant.cancel())?;
         self.grant.check(&s.plugin_review, &current).map_err(refuse)
     }
 
@@ -992,7 +1038,7 @@ impl Enabled {
         }) {
             return Err(bad("use only the package settings, brush and strokes for this selection"));
         }
-        let current = target(s, self.references).inspect_err(|_| self.grant.cancel())?;
+        let current = target(s, self.references, self.offer.required.optics).inspect_err(|_| self.grant.cancel())?;
         let settings = self.grant.check(&s.plugin_review, &current).map_err(refuse)?;
         let req = request(p, settings)?;
         let layer = current.layer;
@@ -1074,7 +1120,7 @@ impl Enabled {
         let request = Arc::new(AtomicBool::new(false));
         self.pending = Some(request.clone());
         Ok(Job {
-            optical_p3: current.optical_p3,
+            space: self.space,
             budget: self.offer.portrait_budget(),
             mode: RenderMode::Cpu,
             layer,
@@ -1102,7 +1148,7 @@ impl Enabled {
         preview.frozen = None;
         preview.paint = None;
         let params = preview.params.clone();
-        s.portrait_apply = Some(Apply(self.grant, preview, self.copy, self.references));
+        s.portrait_apply = Some(Apply(self.grant, preview, self.copy, self.references, self.offer.required.optics));
         let result = s.execute(ID, params);
         s.portrait_apply = None;
         result
@@ -1110,19 +1156,19 @@ impl Enabled {
 }
 
 pub(crate) fn preflight(s: &Session) -> Result<()> {
-    let Apply(grant, _, _, references) =
+    let Apply(grant, _, _, references, optics) =
         s.portrait_apply.as_ref().ok_or_else(|| refuse("open Plugin Package, import a package and click Enable for this selection"))?;
-    grant.check(&s.plugin_review, &target(s, *references)?).map_err(refuse)?;
+    grant.check(&s.plugin_review, &target(s, *references, *optics)?).map_err(refuse)?;
     Ok(())
 }
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
-    let Apply(grant, Preview { layer, area, touched, changed, replacement, params, .. }, copy, references) =
+    let Apply(grant, Preview { layer, area, touched, changed, replacement, params, .. }, copy, references, optics) =
         s.portrait_apply.take().ok_or_else(|| refuse("enable and preview the package first"))?;
     if p != &params {
         return Err(refuse("settings changed. Preview again"));
     }
-    let current = target(s, references)?;
+    let current = target(s, references, optics)?;
     let settings = grant.check(&s.plugin_review, &current).map_err(refuse)?;
     let (label, staged) = match (settings, replacement) {
         (Settings::Mend { .. }, Replacement::Repair(surface)) => {
