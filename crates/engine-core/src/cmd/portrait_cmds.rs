@@ -13,7 +13,7 @@
 //! of the document (`filter_dialog::preview_document_for_target`) and OK applies it as one history
 //! step. What the kit can't take is refused with the reason instead of being approximated: other
 //! colour modes and depths, smart objects and other non-pixel layers, masks and channels as targets,
-//! and areas outside 2–512 pixels a side.
+//! and areas outside the kit's side and pixel limits.
 
 use craft_brush_pack::{EXAMPLE_PACK, Pack, StrokePoint};
 use craft_plugin_lab::portrait::{Refusal, Retouch};
@@ -67,7 +67,8 @@ fn number(p: &Value, key: &str, default: f64, lo: f64, hi: f64) -> Result<f64> {
 fn point(v: &Value) -> Option<StrokePoint> {
     let a = v.as_array().filter(|a| (2..=3).contains(&a.len()))?;
     let n = |i: usize, d: f64| a.get(i).map_or(Some(d), Value::as_f64).map(|x| x as f32);
-    Some(StrokePoint { x: n(0, f64::NAN)?, y: n(1, f64::NAN)?, pressure: n(2, 1.0)? })
+    let point = StrokePoint { x: n(0, f64::NAN)?, y: n(1, f64::NAN)?, pressure: n(2, 1.0)? };
+    (point.x.abs() <= 16_777_216.0 && point.y.abs() <= 16_777_216.0 && (0.0..=1.0).contains(&point.pressure)).then_some(point)
 }
 
 fn request(p: &Value) -> Result<Request> {
@@ -86,7 +87,12 @@ fn request(p: &Value) -> Result<Request> {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(list)) if list.len() <= MAX_STROKES => list
             .iter()
-            .map(|stroke| stroke.as_array().and_then(|pts| pts.iter().map(point).collect::<Option<Vec<_>>>()))
+            .map(|stroke| {
+                stroke
+                    .as_array()
+                    .filter(|pts| (1..=craft_brush_pack::MAX_POINTS).contains(&pts.len()))
+                    .and_then(|pts| pts.iter().map(point).collect::<Option<Vec<_>>>())
+            })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| bad("`strokes` must be a list of strokes, each a list of [x, y, pressure] points in document pixels"))?,
         Some(_) => return Err(bad(format!("`strokes` must be a list of at most {MAX_STROKES} strokes"))),
@@ -151,6 +157,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     }
     enabled(s).map_err(|e| EngineError::Disabled(ID.into(), e))?;
     let layer = crate::commands::layer_param(s, p)?;
+    if layer != crate::active_layer_of(s).map_err(refuse)?.id {
+        return Err(refuse("select the target pixel layer before retouching it"));
+    }
     let pack = Pack::load(EXAMPLE_PACK, &HOST).map_err(brush_refusal)?;
     let brush = pack.brush(&req.brush).map_err(brush_refusal)?.clone();
     s.edit(NAME, move |doc, _| {
@@ -172,6 +181,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(refuse(format!("it retouches areas of {MIN_SIDE}–{MAX_SIDE} pixels a side; this one is {w} × {h}. Select a smaller area")));
         }
         let (w, h) = (w as usize, h as usize);
+        if w * h > craft_brush_pack::MAX_MASK_PIXELS {
+            return Err(refuse(format!("the {w} × {h} area exceeds the plugin pixel limit. Select a smaller area")));
+        }
         // Coverage: the selection, the strokes, or the strokes clipped to the selection.
         let mut cover: Vec<u8> = match &selection {
             Some(sel) => sel.read_region(area).iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect(),
@@ -202,9 +214,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let rgb: Vec<[u8; 3]> = samples.chunks_exact(n).map(|px| [byte(px[0]), byte(px[1]), byte(px[2])]).collect();
         // Transparent pixels have no colour to retouch; real alpha is never written.
-        if format.alpha {
-            for (c, px) in cover.iter_mut().zip(samples.chunks_exact(n)) {
-                if px[3] <= 0.0 {
+        let alpha = format.alpha.then(|| samples.chunks_exact(n).map(|px| byte(px[3])).collect::<Vec<_>>());
+        if let Some(alpha) = &alpha {
+            for (c, &a) in cover.iter_mut().zip(alpha) {
+                if a == 0 {
                     *c = 0;
                 }
             }
@@ -213,7 +226,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         if touched == 0 {
             return Err(refuse("the mask covers no visible pixels"));
         }
-        let mut edit = Retouch::separate(w, &rgb, req.radius).map_err(kit_refusal)?;
+        let mut edit = Retouch::separate_with_alpha(w, &rgb, alpha.as_deref(), req.radius).map_err(kit_refusal)?;
         edit.set_mask(&cover).map_err(kit_refusal)?;
         edit.set_gains(req.detail, req.tone).map_err(kit_refusal)?;
         let out = edit.recompose();
