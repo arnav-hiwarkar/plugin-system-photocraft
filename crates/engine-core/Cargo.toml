@@ -12,10 +12,10 @@ workspace = true
 failpoints = []
 
 [dependencies]
-craft-plugin-review = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "e269bdbc07c5024867240101a04110a3ea85b213" }
+craft-plugin-review = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "4b4f440d70f8fcae3bc13374f64c9ee3de378f65" }
 # Portrait Retouch, the bundled reference plugin: the kit's retouch algorithm and brush presets, at the review crate's rev.
-craft-plugin-lab = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "e269bdbc07c5024867240101a04110a3ea85b213", default-features = false, features = ["portrait"] }
-craft-brush-pack = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "e269bdbc07c5024867240101a04110a3ea85b213" }
+craft-plugin-lab = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "4b4f440d70f8fcae3bc13374f64c9ee3de378f65", default-features = false, features = ["portrait"] }
+craft-brush-pack = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "4b4f440d70f8fcae3bc13374f64c9ee3de378f65" }
 craft-tracked = { workspace = true }
 # `#[derive(PlainData)]` for the session areas held in `Tracked`.
 craft-ui-macros = { workspace = true }
