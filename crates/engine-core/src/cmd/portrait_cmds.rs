@@ -1,24 +1,8 @@
-//! Filter › Plugins › Portrait Retouch (`filter.plugins.portraitRetouch`): the bundled reference
-//! plugin. It smooths or brings out skin detail and lifts or lowers tone inside a mask, leaving
-//! everything else exactly as it was.
-//!
-//! The algorithm is the Craft extension kit's (`craft_plugin_lab::portrait::Retouch`: a box
-//! low/high frequency split recomposed with per-pixel gains) and stroke masks are painted with the
-//! kit's procedural brush presets (`craft_brush_pack`). PhotoCraft only gathers the input: the
-//! selected pixels of one 8-bit RGB pixel layer and a mask from the selection, pressure strokes or
-//! both (strokes are clipped to the selection, as painting is). It is trusted, compiled-in code:
-//! nothing is imported or loaded at run time.
-//!
-//! It runs as a filter dialog command, so the dialog's Preview box runs it on a private scratch copy
-//! of the document (`filter_dialog::preview_document_for_target`) and OK applies it as one history
-//! step. What the kit can't take is refused with the reason instead of being approximated: other
-//! colour modes and depths, smart objects and other non-pixel layers, masks and channels as targets,
-//! and areas outside the kit's side and pixel limits.
-
 use craft_brush_pack::{EXAMPLE_PACK, Pack, StrokePoint};
 use craft_plugin_lab::portrait::{Refusal, Retouch};
+use craft_plugin_review::{Grant, Offer, Settings, reference::Reference};
 use photocraft_color::{ColorMode, SampleType};
-use photocraft_doc::LayerContent;
+use photocraft_doc::{DocId, LayerContent, LayerId};
 use photocraft_geom::Rect;
 use serde_json::{Value, json};
 
@@ -71,16 +55,19 @@ fn point(v: &Value) -> Option<StrokePoint> {
     (point.x.abs() <= 16_777_216.0 && point.y.abs() <= 16_777_216.0 && (0.0..=1.0).contains(&point.pressure)).then_some(point)
 }
 
-fn request(p: &Value) -> Result<Request> {
+fn request(p: &Value, settings: Settings) -> Result<Request> {
     if !p.is_object() {
         return Err(bad("params must be a JSON object"));
     }
-    let detail = number(p, "detail", 40.0, 0.0, 200.0)? as f32 / 100.0;
-    let tone = number(p, "tone", 100.0, 0.0, 200.0)? as f32 / 100.0;
-    let radius = number(p, "radius", 3.0, 1.0, 8.0)?.round() as usize;
+    let Settings::Portrait { radius, detail_gain, tone_gain } = settings else {
+        return Err(refuse("choose a Portrait package"));
+    };
+    let detail = number(p, "detail", f64::from(detail_gain) * 100.0, 0.0, 200.0)? as f32 / 100.0;
+    let tone = number(p, "tone", f64::from(tone_gain) * 100.0, 0.0, 200.0)? as f32 / 100.0;
+    let radius = number(p, "radius", radius as f64, 1.0, 8.0)?.round() as usize;
     let brush = match p.get("brush") {
         None | Some(Value::Null) => "soft-airbrush".to_string(),
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(s)) if s.len() <= 64 => s.clone(),
         Some(_) => return Err(bad("`brush` must be a preset name")),
     };
     let strokes = match p.get("strokes") {
@@ -119,10 +106,13 @@ fn brush_refusal(e: craft_brush_pack::Refusal) -> EngineError {
 /// Menu state: one 8-bit RGB pixel layer whose pixels may change, edited through its composite.
 fn enabled(s: &Session) -> std::result::Result<(), String> {
     let d = s.active().ok_or("no document open")?;
+    if crate::float_cmds::floating(d).is_some() {
+        return Err("drop the floating selection before retouching".into());
+    }
     if d.doc.quick_mask.is_some() {
         return Err("leave Quick Mask first: what you painted there becomes the selection Portrait Retouch uses".into());
     }
-    if crate::channel_cmds::edits_channel(s) {
+    if d.channel_view.target != crate::channel_cmds::ChannelTarget::Composite || crate::mask_view_cmds::current(d).is_some() {
         return Err("Portrait Retouch edits layer pixels, not a mask or channel".into());
     }
     if d.doc.mode != ColorMode::Rgb || d.doc.depth != SampleType::U8 {
@@ -150,24 +140,115 @@ fn stroke_bounds(strokes: &[Vec<StrokePoint>]) -> Rect {
     r.unwrap_or(Rect::new(0, 0, 0, 0))
 }
 
-fn run(s: &mut Session, p: &Value) -> Result<Value> {
-    let req = request(p)?;
-    if p.get("target").is_some_and(|t| !t.is_null()) {
-        return Err(refuse("it edits layer pixels, not a mask or channel"));
+#[derive(Debug, PartialEq)]
+struct Target {
+    doc: DocId,
+    layer: LayerId,
+    bounds: Rect,
+    revision: u64,
+    active_changes: u64,
+    pixels: u64,
+    selection: Option<u64>,
+}
+
+fn target(s: &Session) -> Result<Target> {
+    enabled(s).map_err(refuse)?;
+    let d = s.active().ok_or(EngineError::NoDocument)?;
+    let layer = crate::active_layer_of(s).map_err(refuse)?;
+    Ok(Target {
+        doc: d.doc.id,
+        layer: layer.id,
+        bounds: d.doc.bounds(),
+        revision: d.revision,
+        active_changes: s.active_layer_changes(),
+        pixels: layer.surface().ok_or_else(|| refuse("select a pixel layer"))?.generation(),
+        selection: d.doc.selection.as_ref().map(|mask| mask.generation()),
+    })
+}
+
+pub struct Review {
+    offer: Offer,
+    target: Target,
+    pub label: String,
+}
+
+pub struct Enabled {
+    grant: Grant<Target>,
+    preview: Option<Preview>,
+}
+
+pub struct Preview {
+    layer: LayerId,
+    area: Rect,
+    touched: usize,
+    rgb: Vec<[u8; 3]>,
+    params: Value,
+    pub size: [usize; 2],
+    pub rgba: Vec<u8>,
+}
+
+pub(crate) struct Apply(Grant<Target>, Preview);
+
+impl Review {
+    pub fn package(&self) -> &Offer {
+        &self.offer
     }
-    enabled(s).map_err(|e| EngineError::Disabled(ID.into(), e))?;
-    let layer = crate::commands::layer_param(s, p)?;
-    if layer != crate::active_layer_of(s).map_err(refuse)?.id {
-        return Err(refuse("select the target pixel layer before retouching it"));
-    }
-    let pack = Pack::load(EXAMPLE_PACK, &HOST).map_err(brush_refusal)?;
-    let brush = pack.brush(&req.brush).map_err(brush_refusal)?.clone();
-    s.edit(NAME, move |doc, _| {
-        if doc.mode != ColorMode::Rgb || doc.depth != SampleType::U8 {
-            return Err(refuse("it works on 8-bit RGB images"));
+
+    pub fn enable(self, s: &Session) -> Result<Enabled> {
+        let current = target(s)?;
+        if current != self.target {
+            return Err(refuse("the target changed. Import again to review the current selection"));
         }
-        let selection = doc.selection.clone();
-        let wanted = match &selection {
+        s.plugin_review.enable(&self.offer, current).map(|grant| Enabled { grant, preview: None }).map_err(refuse)
+    }
+}
+
+impl Session {
+    pub fn import_bundled_portrait(&mut self) -> std::result::Result<Review, String> {
+        self.plugin_review.import(Reference::Portrait.bundled())?;
+        self.review_portrait()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn import_portrait_file(&mut self, path: &std::path::Path) -> std::result::Result<Review, String> {
+        self.plugin_review.import_file(path)?;
+        self.review_portrait()
+    }
+
+    pub fn review_portrait(&self) -> std::result::Result<Review, String> {
+        let offer = self.plugin_review.offer(Reference::Portrait)?;
+        let target = target(self).map_err(|e| e.to_string())?;
+        let d = self.active().ok_or("no document open")?;
+        let label = format!("{} · {} · revision {}", d.doc.name, crate::active_layer_of(self)?.name, d.revision);
+        Ok(Review { offer, target, label })
+    }
+}
+
+impl Enabled {
+    pub fn controls(&self, s: &Session) -> Result<(usize, f32, f32)> {
+        let settings = self.grant.check(&s.plugin_review, &target(s)?).map_err(refuse)?;
+        let Settings::Portrait { radius, detail_gain, tone_gain } = settings else {
+            return Err(refuse("choose a Portrait package"));
+        };
+        Ok((radius, detail_gain * 100.0, tone_gain * 100.0))
+    }
+
+    pub fn preview(&mut self, s: &Session, p: &Value) -> Result<&Preview> {
+        self.preview = None;
+        if p.as_object().is_none_or(|fields| fields.keys().any(|key| !matches!(key.as_str(), "detail" | "tone" | "radius" | "strokes" | "brush"))) {
+            return Err(bad("use only detail, tone, radius, brush and strokes for this selection"));
+        }
+        let current = target(s)?;
+        let settings = self.grant.check(&s.plugin_review, &current).map_err(refuse)?;
+        let req = request(p, settings)?;
+        let layer = current.layer;
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        let scratch = photocraft_raster::spill::read_error_generation();
+        let pack = Pack::load(EXAMPLE_PACK, &HOST).map_err(brush_refusal)?;
+        let brush = pack.brush(&req.brush).map_err(brush_refusal)?.clone();
+
+        let selection = doc.selection.as_ref();
+        let wanted = match selection {
             Some(sel) => sel.content_bounds(),
             None if !req.strokes.is_empty() => stroke_bounds(&req.strokes),
             None => return Err(refuse("select the skin to retouch first, or paint it in Quick Mask")),
@@ -185,8 +266,13 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(refuse(format!("the {w} × {h} area exceeds the plugin pixel limit. Select a smaller area")));
         }
         // Coverage: the selection, the strokes, or the strokes clipped to the selection.
-        let mut cover: Vec<u8> = match &selection {
-            Some(sel) => sel.read_region(area).iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect(),
+        let mut cover: Vec<u8> = match selection {
+            Some(sel) => sel
+                .try_read_region(area)
+                .map_err(|_| refuse("not enough memory to read the selection"))?
+                .iter()
+                .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+                .collect(),
             None => vec![255; w * h],
         };
         if !req.strokes.is_empty() {
@@ -200,21 +286,20 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 *c = ((u16::from(*c) * u16::from(*m) + 127) / 255) as u8;
             }
         }
-        let l = doc.layer_mut(layer).ok_or(EngineError::NoLayer(layer))?;
-        let name = l.name.clone();
-        let LayerContent::Raster(surf) = &mut l.content else {
+        let l = doc.layer(layer).ok_or(EngineError::NoLayer(layer))?;
+        let name = &l.name;
+        let LayerContent::Raster(surf) = &l.content else {
             return Err(refuse(format!("\"{name}\" is not a pixel layer: rasterize it first")));
         };
         let format = surf.format();
         if format.mode != ColorMode::Rgb || format.sample != SampleType::U8 {
             return Err(refuse(format!("\"{name}\" does not hold 8-bit RGB pixels")));
         }
-        let n = format.channels();
-        let mut samples = surf.read_region(area);
-        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let rgb: Vec<[u8; 3]> = samples.chunks_exact(n).map(|px| [byte(px[0]), byte(px[1]), byte(px[2])]).collect();
-        // Transparent pixels have no colour to retouch; real alpha is never written.
-        let alpha = format.alpha.then(|| samples.chunks_exact(n).map(|px| byte(px[3])).collect::<Vec<_>>());
+        let mut rgba = vec![[0; 4]; w * h];
+        surf.read_rgba8_into(area, &mut rgba);
+        let rgb: Vec<_> = rgba.iter().map(|p| [p[0], p[1], p[2]]).collect();
+        let alpha = format.alpha.then(|| rgba.iter().map(|p| p[3]).collect::<Vec<_>>());
+        drop(rgba);
         if let Some(alpha) = &alpha {
             for (c, &a) in cover.iter_mut().zip(alpha) {
                 if a == 0 {
@@ -227,17 +312,65 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(refuse("the mask covers no visible pixels"));
         }
         let mut edit = Retouch::separate_with_alpha(w, &rgb, alpha.as_deref(), req.radius).map_err(kit_refusal)?;
+        drop(rgb);
         edit.set_mask(&cover).map_err(kit_refusal)?;
         edit.set_gains(req.detail, req.tone).map_err(kit_refusal)?;
+        drop(cover);
         let out = edit.recompose();
-        for ((px, new), old) in samples.chunks_exact_mut(n).zip(&out).zip(&rgb) {
-            for c in 0..3 {
-                if new[c] != old[c] {
-                    px[c] = f32::from(new[c]) / 255.0;
-                }
+        photocraft_raster::spill::check_since(scratch).map_err(refuse)?;
+        let step = w.max(h).div_ceil(384);
+        let size = [w.div_ceil(step), h.div_ceil(step)];
+        let mut rgba = Vec::with_capacity(size[0] * size[1] * 4);
+        for y in (0..h).step_by(step) {
+            for x in (0..w).step_by(step) {
+                let i = y * w + x;
+                rgba.extend_from_slice(&out[i]);
+                rgba.push(alpha.as_ref().map_or(255, |a| a[i]));
             }
         }
-        surf.write_region(area, &samples);
+        self.grant.check(&s.plugin_review, &target(s)?).map_err(refuse)?;
+        Ok(self.preview.insert(Preview { layer, area, touched, rgb: out, params: p.clone(), size, rgba }))
+    }
+
+    pub fn apply(self, s: &mut Session) -> Result<Value> {
+        let preview = self.preview.ok_or_else(|| refuse("preview the current settings first"))?;
+        let params = preview.params.clone();
+        s.portrait_apply = Some(Apply(self.grant, preview));
+        let result = s.execute(ID, params);
+        s.portrait_apply = None;
+        result
+    }
+}
+
+pub(crate) fn preflight(s: &Session) -> Result<()> {
+    let current = target(s)?;
+    let Apply(grant, _) = s.portrait_apply.as_ref().ok_or_else(|| refuse("open Portrait Retouch, import a package and click Enable for this selection"))?;
+    grant.check(&s.plugin_review, &current).map_err(refuse)?;
+    Ok(())
+}
+
+fn run(s: &mut Session, p: &Value) -> Result<Value> {
+    let Apply(grant, Preview { layer, area, touched, rgb, params, .. }) =
+        s.portrait_apply.take().ok_or_else(|| refuse("enable and preview Portrait Retouch first"))?;
+    if p != &params {
+        return Err(refuse("settings changed. Preview again"));
+    }
+    grant.finish(&s.plugin_review, &target(s)?).map_err(refuse)?;
+    s.edit(NAME, move |doc, _| {
+        let surf = doc.layer_mut(layer).and_then(|l| l.surface_mut()).ok_or(EngineError::NoLayer(layer))?;
+        let n = surf.format().channels();
+        let w = area.width() as usize;
+        for (i, rows) in rgb.chunks(w * 64).enumerate() {
+            let y = area.y0 + (i * 64) as i32;
+            let rect = Rect::new(area.x0, y, area.x1, y + (rows.len() / w) as i32);
+            let mut samples = surf.try_read_region(rect).map_err(|_| refuse("not enough memory to apply the preview"))?;
+            for (px, color) in samples.chunks_exact_mut(n).zip(rows) {
+                for c in 0..3 {
+                    px[c] = f32::from(color[c]) / 255.0;
+                }
+            }
+            surf.try_write_region(rect, &samples).map_err(|_| refuse("not enough memory to write the preview"))?;
+        }
         Ok(json!({ "layer": layer.0, "area": [area.x0, area.y0, area.x1, area.y1], "maskedPixels": touched }))
     })
 }
@@ -281,6 +414,12 @@ mod tests {
         s
     }
 
+    fn retouch(s: &mut Session, p: Value) -> Result<Value> {
+        let mut enabled = s.import_bundled_portrait().map_err(refuse)?.enable(s)?;
+        enabled.preview(s, &p)?;
+        enabled.apply(s)
+    }
+
     fn pixels(s: &Session) -> Vec<f32> {
         let d = s.active().unwrap();
         d.doc.layer(d.active_layer.unwrap()).unwrap().surface().unwrap().read_region(Rect::new(0, 0, W, H))
@@ -303,7 +442,7 @@ mod tests {
         let before = pixels(&s);
         let inside = Rect::new(10, 8, 30, 22);
         s.execute("select.rect", json!({"x": inside.x0, "y": inside.y0, "width": inside.width(), "height": inside.height()})).unwrap();
-        s.execute(ID, json!({"detail": 10})).unwrap();
+        retouch(&mut s, json!({"detail": 10})).unwrap();
         let after = pixels(&s);
         assert!(roughness(&after, inside) < roughness(&before, inside));
         for y in 0..H {
@@ -322,22 +461,43 @@ mod tests {
     fn pressure_strokes_mask_without_a_selection() {
         let mut s = session(8);
         let before = pixels(&s);
-        s.execute(ID, json!({"detail": 0, "brush": "hard-liner", "strokes": [[[5, 15, 1.0], [35, 15, 1.0]]]})).unwrap();
+        retouch(&mut s, json!({"detail": 0, "brush": "hard-liner", "strokes": [[[5, 15, 1.0], [35, 15, 1.0]]]})).unwrap();
         let after = pixels(&s);
         assert!(roughness(&after, Rect::new(5, 14, 35, 17)) < roughness(&before, Rect::new(5, 14, 35, 17)));
         assert_eq!(after[..3 * W as usize * 5], before[..3 * W as usize * 5], "rows far from the stroke stay");
     }
 
     #[test]
+    fn selection_undo_and_reimport_retire_private_previews() {
+        let mut s = session(8);
+        s.execute("select.all", json!({})).unwrap();
+        let before = pixels(&s);
+        assert!(s.execute(ID, json!({})).is_err());
+        for reimport in [false, true] {
+            let mut enabled = s.import_bundled_portrait().unwrap().enable(&s).unwrap();
+            enabled.preview(&s, &json!({})).unwrap();
+            assert_eq!(pixels(&s), before);
+            if reimport {
+                s.import_bundled_portrait().unwrap();
+            } else {
+                s.execute("select.rect", json!({"x":1,"y":1,"width":10,"height":10})).unwrap();
+                s.execute("edit.undo", json!({})).unwrap();
+            }
+            assert!(enabled.apply(&mut s).is_err());
+            assert_eq!(pixels(&s), before);
+        }
+    }
+
+    #[test]
     fn unsupported_inputs_are_refused_with_a_reason() {
         let mut s = session(8);
-        let err = s.execute(ID, json!({})).unwrap_err().to_string();
+        let err = retouch(&mut s, json!({})).unwrap_err().to_string();
         assert!(err.contains("select"), "{err}");
-        let err = s.execute(ID, json!({"strokes": [[[5, 5, 1.0]]], "brush": "sponge"})).unwrap_err().to_string();
+        let err = retouch(&mut s, json!({"strokes": [[[5, 5, 1.0]]], "brush": "sponge"})).unwrap_err().to_string();
         assert!(err.contains("sponge"), "{err}");
         let mut s = session(16);
         s.execute("select.all", json!({})).unwrap();
-        let err = s.execute(ID, json!({})).unwrap_err().to_string();
+        let err = retouch(&mut s, json!({})).unwrap_err().to_string();
         assert!(err.contains("8-bit RGB"), "{err}");
     }
 }

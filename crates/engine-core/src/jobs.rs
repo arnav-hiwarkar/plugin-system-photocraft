@@ -1928,6 +1928,9 @@ impl Session {
         // The offer belongs to this one dispatch. Early errors drop it locally, including
         // authorization, validation, floating-selection and admission failures.
         let live_commit = self.live_commit.take();
+        if id == crate::portrait_cmds::ID {
+            crate::portrait_cmds::preflight(self)?;
+        }
         self.sync_scratch_state();
         self.sync_mask_overlays();
         // A refused Exact conversion or Fill must also undo its automatic floating-selection drop:
