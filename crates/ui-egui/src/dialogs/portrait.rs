@@ -1,7 +1,7 @@
 use craft::ui::contract::Bind;
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
-use photocraft_engine::portrait_cmds::{Enabled, Review};
+use photocraft_engine::portrait_cmds::{Enabled, Preview, Review};
 use serde_json::json;
 
 use crate::PhotocraftApp;
@@ -24,6 +24,14 @@ struct Portrait {
     tone: f32,
     preview: Option<egui::TextureHandle>,
     error: Option<String>,
+    running: Option<std::sync::mpsc::Receiver<Result<Preview, String>>>,
+    extent: [f32; 4],
+    brushes: Vec<String>,
+    brush: usize,
+    pressure: f32,
+    drawing: bool,
+    strokes: Vec<Vec<[f32; 3]>>,
+    dirty: bool,
 }
 
 pub(super) fn open(app: &mut PhotocraftApp) -> Result<DialogId, String> {
@@ -62,28 +70,128 @@ impl Portrait {
                 ui.label(format!("SHA-256  {}", offer.status.digest));
                 ui.label(review.label.as_str());
                 ui.label(tl!(offer.permission));
+                if offer.required.field_v1 {
+                    ui.label(tl!("Applies a custom color field inside the mask."));
+                }
+                if offer.required.mask_paint {
+                    ui.label(tl!("Includes a brush pack for painting coverage."));
+                }
                 if ui.button(tl!("Enable for this selection")).clicked() {
                     self.action = Some(Action::Enable);
                 }
             }
         } else {
             ui.label(tl!("Enabled for this selection only"));
+            if self.running.is_some() {
+                ui.label(tl!("Rendering a private preview… Cancel to discard it."));
+                ui.spinner();
+                return;
+            }
             let radius = ui.add(egui::Slider::new(&mut self.radius, 1..=8).text(tl!("Radius")).suffix(" px"));
             let detail = ui.add(egui::Slider::new(&mut self.detail, 0.0..=200.0).text(tl!("Detail")).suffix("%"));
             let tone = ui.add(egui::Slider::new(&mut self.tone, 0.0..=200.0).text(tl!("Tone")).suffix("%"));
             if radius.changed() || detail.changed() || tone.changed() {
-                self.preview = None;
+                self.dirty = true;
             }
             if ui.button(tl!("Preview")).clicked() {
                 self.action = Some(Action::Preview);
+                self.dirty = true;
             }
-            if let Some(texture) = &self.preview {
-                ui.add(egui::Image::from_texture(texture).max_size(egui::vec2(380.0, 260.0)).alt_text(tl!("Retouched layer inside the selection bounds")));
+            if self.preview.is_some() {
+                self.paint_mask(ui);
+                if self.dirty {
+                    ui.label(tl!("Preview again to see the new settings and brush mask."));
+                }
             }
         }
         if let Some(error) = &self.error {
             ui.label(error.as_str());
         }
+    }
+
+    fn paint_mask(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tl!("Brush"));
+            if let Some(name) = self.brushes.get(self.brush)
+                && ui.button(name.as_str()).on_hover_text(tl!("Next preset for all strokes")).clicked()
+            {
+                self.brush = (self.brush + 1) % self.brushes.len();
+                self.dirty |= !self.strokes.is_empty();
+            }
+            if !self.strokes.is_empty() {
+                if ui.button(tl!("Undo stroke")).clicked() {
+                    self.strokes.pop();
+                    self.dirty = true;
+                }
+                if ui.button(tl!("Clear strokes")).clicked() {
+                    self.strokes.clear();
+                    self.dirty = true;
+                }
+            }
+        });
+        ui.label(tl!("Paint on the preview to limit the effect to your strokes."));
+        let Some(texture) = self.preview.as_ref() else { return };
+        let response = ui.add(
+            egui::Image::from_texture(texture)
+                .max_size(egui::vec2(380.0, 244.0))
+                .sense(egui::Sense::click_and_drag())
+                .alt_text(tl!("Retouched layer. Paint here to mask the effect.")),
+        );
+        let rect = response.rect;
+        let [left, top, width, height] = self.extent;
+        let position = response.interact_pointer_pos().filter(|p| rect.contains(*p));
+        if response.is_pointer_button_down_on()
+            && let Some(point) = position
+        {
+            if !self.drawing {
+                if self.strokes.len() >= 64 {
+                    self.error = Some(tl!("At most 64 strokes. Undo or clear strokes to continue.").into());
+                    return;
+                }
+                self.strokes.push(Vec::new());
+                self.drawing = true;
+            }
+            let x = left + (point.x - rect.left()) * width / rect.width();
+            let y = top + (point.y - rect.top()) * height / rect.height();
+            if let Some(stroke) = self.strokes.last_mut()
+                && stroke.last().is_none_or(|p| (p[0] - x).abs() + (p[1] - y).abs() >= 0.5)
+            {
+                if stroke.len() < 256 {
+                    stroke.push([x, y, self.pressure.clamp(0.0, 1.0)]);
+                    self.dirty = true;
+                } else {
+                    self.error = Some(tl!("Stroke limit reached. Lift and start another stroke.").into());
+                }
+            }
+        } else {
+            self.drawing = false;
+        }
+        if self.dirty {
+            let to_screen = |p: &[f32; 3]| rect.min + egui::vec2((p[0] - left) * rect.width() / width, (p[1] - top) * rect.height() / height);
+            let color = ui.visuals().selection.stroke.color;
+            for stroke in &self.strokes {
+                if let Some(p) = stroke.first() {
+                    ui.painter().circle_filled(to_screen(p), 2.0, color);
+                }
+                for pair in stroke.windows(2) {
+                    ui.painter().line_segment([to_screen(&pair[0]), to_screen(&pair[1])], egui::Stroke::new(1.5, color));
+                }
+            }
+        }
+    }
+
+    fn ready(&self) -> bool {
+        self.preview.is_some() && !self.dirty && self.running.is_none()
+    }
+
+    fn completed(&mut self, session: &photocraft_engine::Session, ctx: &egui::Context, preview: Preview) -> Result<(), String> {
+        let enabled = self.enabled.as_mut().ok_or("Enable Portrait first.")?;
+        let result = enabled.accept(session, preview).map_err(|e| e.to_string())?;
+        self.extent = result.extent();
+        let image = egui::ColorImage::from_rgba_unmultiplied(result.size, &result.rgba);
+        self.preview = Some(ctx.load_texture("Portrait Retouch", image, egui::TextureOptions::LINEAR));
+        self.dirty = false;
+        Ok(())
     }
 
     fn update(&mut self, session: &mut photocraft_engine::Session, ctx: &egui::Context, action: Action) -> Result<(), String> {
@@ -99,15 +207,28 @@ impl Portrait {
                 }
                 let enabled = review.enable(session).map_err(|e| e.to_string())?;
                 (self.radius, self.detail, self.tone) = enabled.controls(session).map_err(|e| e.to_string())?;
+                self.brushes = enabled.brushes().map(str::to_owned).collect();
                 self.enabled = Some(enabled);
             }
             Action::Preview => {
-                self.preview = None;
                 let enabled = self.enabled.as_mut().ok_or("Enable Portrait first.")?;
-                let params = json!({"radius":self.radius,"detail":self.detail,"tone":self.tone});
-                let result = enabled.preview(session, &params).map_err(|e| e.to_string())?;
-                let image = egui::ColorImage::from_rgba_unmultiplied(result.size, &result.rgba);
-                self.preview = Some(ctx.load_texture("Portrait Retouch", image, egui::TextureOptions::LINEAR));
+                let params = json!({"radius":self.radius,"detail":self.detail,"tone":self.tone,"strokes":self.strokes,"brush":self.brushes.get(self.brush)});
+                let job = enabled.start(session, &params).map_err(|e| e.to_string())?;
+                #[cfg(target_arch = "wasm32")]
+                self.completed(session, ctx, job.render()?)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                    let wake = ctx.clone();
+                    std::thread::Builder::new()
+                        .name("portrait-preview".into())
+                        .spawn(move || {
+                            let _ = tx.send(job.render());
+                            wake.request_repaint();
+                        })
+                        .map_err(|e| e.to_string())?;
+                    self.running = Some(rx);
+                }
             }
         }
         Ok(())
@@ -122,18 +243,18 @@ impl StackDialog for Portrait {
     }
 
     fn show(&mut self, ui: &mut egui::Ui, _stack: &DialogStack) -> Option<DialogResult<Enabled>> {
-        let mut ready = self.preview.is_some();
+        let mut ready = self.ready();
         let shown = FormDialog::new(tl!("Portrait Retouch").to_string(), Bind::bound(&mut ready))
             .alt_resets(false)
             .ok_label(tl!("Apply").to_string())
-            .ok_enabled(self.preview.is_some())
+            .ok_enabled(self.ready())
             .ok_reason(tl!("Preview the current settings first.").to_string())
             .show(ui, |ui, _, ready| {
                 self.body(ui);
-                *ready = self.preview.is_some();
+                *ready = self.ready();
                 *ready
             });
-        if shown.accepted.is_some() && self.preview.is_some() {
+        if shown.accepted.is_some() && self.ready() {
             return self.enabled.take().map(DialogResult::Ok);
         }
         shown.closed.map(|_| DialogResult::Cancel)
@@ -155,6 +276,20 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         && let Err(e) = enabled.controls(&app.session)
     {
         dialog.imported(Err(e.to_string()));
+        ctx.request_repaint();
+        return;
+    }
+    dialog.pressure = app.stylus.pressure();
+    if let Some(rx) = &dialog.running {
+        let outcome = match rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(tl!("The preview worker stopped. Preview again.").into()),
+        };
+        dialog.running = None;
+        if let Err(e) = outcome.and_then(|preview| dialog.completed(&app.session, ctx, preview)) {
+            dialog.error = Some(e);
+        }
         ctx.request_repaint();
         return;
     }

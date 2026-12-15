@@ -1,10 +1,11 @@
 use craft_brush_pack::{EXAMPLE_PACK, Pack, StrokePoint};
-use craft_plugin_lab::portrait::{Refusal, Retouch};
-use craft_plugin_review::{Grant, Offer, Settings, reference::Reference};
+use craft_plugin_lab::portrait::Pass;
+use craft_plugin_review::{Cancellation, Capabilities, Grant, Offer, Settings, reference::Reference};
 use photocraft_color::{ColorMode, SampleType};
 use photocraft_doc::{DocId, LayerContent, LayerId};
 use photocraft_geom::Rect;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 use crate::commands::CommandSpec;
 use crate::{EngineError, Result, Session};
@@ -34,7 +35,7 @@ struct Request {
     detail: f32,
     tone: f32,
     radius: usize,
-    brush: String,
+    brush: Option<String>,
     strokes: Vec<Vec<StrokePoint>>,
 }
 
@@ -63,8 +64,8 @@ fn request(p: &Value, settings: Settings) -> Result<Request> {
     let tone = number(p, "tone", f64::from(tone_gain) * 100.0, 0.0, 200.0)? as f32 / 100.0;
     let radius = number(p, "radius", radius as f64, 1.0, 8.0)?.round() as usize;
     let brush = match p.get("brush") {
-        None | Some(Value::Null) => "soft-airbrush".to_string(),
-        Some(Value::String(s)) if s.len() <= 64 => s.clone(),
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.chars().count() <= 48 => Some(s.clone()),
         Some(_) => return Err(bad("`brush` must be a preset name")),
     };
     let strokes = match p.get("strokes") {
@@ -84,18 +85,9 @@ fn request(p: &Value, settings: Settings) -> Result<Request> {
     Ok(Request { detail, tone, radius, brush, strokes })
 }
 
-fn kit_refusal(e: Refusal) -> EngineError {
-    match e {
-        Refusal::Layout => refuse(format!("the area must be {MIN_SIDE}–{MAX_SIDE} pixels on each side")),
-        Refusal::Radius => bad("`radius` must be 1..8"),
-        Refusal::Gain => bad("`detail` and `tone` must be 0..200"),
-        Refusal::Mask => refuse("the mask does not match the area"),
-    }
-}
-
 fn brush_refusal(e: craft_brush_pack::Refusal) -> EngineError {
     match e {
-        craft_brush_pack::Refusal::NoSuchBrush(name) => bad(format!("unknown brush preset {name:?} (soft-airbrush or hard-liner)")),
+        craft_brush_pack::Refusal::NoSuchBrush(name) => bad(format!("unknown brush preset {name:?}")),
         other => refuse(format!("the brush stroke was refused: {other:?}")),
     }
 }
@@ -172,9 +164,32 @@ pub struct Review {
 pub struct Enabled {
     grant: Grant<Target>,
     preview: Option<Preview>,
+    pending: Option<Arc<()>>,
+    pack: Pack,
+    field: Option<craft_plugin_review::recipe::Field>,
+}
+
+pub struct Job {
+    layer: LayerId,
+    area: Rect,
+    params: Value,
+    pass: Pass,
+    pixels: Vec<[u8; 4]>,
+    coverage: Vec<u8>,
+    cancellation: Cancellation,
+    request: Arc<()>,
+}
+
+impl Job {
+    pub fn render(self) -> std::result::Result<Preview, String> {
+        let Self { layer, area, params, pass, pixels, coverage, cancellation, request } = self;
+        let output = pass.render(area.width() as usize, &pixels, &coverage, || cancellation.is_cancelled())?;
+        Ok(Preview { layer, area, params, request, touched: output.touched, rgb: output.rgb, size: output.size, rgba: output.thumbnail })
+    }
 }
 
 pub struct Preview {
+    request: Arc<()>,
     layer: LayerId,
     area: Rect,
     touched: usize,
@@ -182,6 +197,12 @@ pub struct Preview {
     params: Value,
     pub size: [usize; 2],
     pub rgba: Vec<u8>,
+}
+
+impl Preview {
+    pub fn extent(&self) -> [f32; 4] {
+        [self.area.x0 as f32, self.area.y0 as f32, self.area.width() as f32, self.area.height() as f32]
+    }
 }
 
 pub(crate) struct Apply(Grant<Target>, Preview);
@@ -196,7 +217,13 @@ impl Review {
         if current != self.target {
             return Err(refuse("the target changed. Import again to review the current selection"));
         }
-        s.plugin_review.enable(&self.offer, current).map(|grant| Enabled { grant, preview: None }).map_err(refuse)
+        let grant = s.plugin_review.enable(&self.offer, current).map_err(refuse)?;
+        let resources = grant.portrait(&s.plugin_review, &self.target).map_err(refuse)?;
+        let pack = match resources.brushes {
+            Some(pack) => pack,
+            None => Pack::load(EXAMPLE_PACK, &HOST).map_err(brush_refusal)?,
+        };
+        Ok(Enabled { grant, preview: None, pending: None, pack, field: resources.field.cloned() })
     }
 }
 
@@ -213,7 +240,7 @@ impl Session {
     }
 
     pub fn review_portrait(&self) -> std::result::Result<Review, String> {
-        let offer = self.plugin_review.offer(Reference::Portrait)?;
+        let offer = self.plugin_review.offer_with(Reference::Portrait, Capabilities { field_v1: true, mask_paint: true, pressure: true })?;
         let target = target(self).map_err(|e| e.to_string())?;
         let d = self.active().ok_or("no document open")?;
         let label = format!("{} · {} · revision {}", d.doc.name, crate::active_layer_of(self)?.name, d.revision);
@@ -230,8 +257,27 @@ impl Enabled {
         Ok((radius, detail_gain * 100.0, tone_gain * 100.0))
     }
 
+    pub fn brushes(&self) -> impl Iterator<Item = &str> {
+        self.pack.brushes().iter().map(|b| b.name())
+    }
+
     pub fn preview(&mut self, s: &Session, p: &Value) -> Result<&Preview> {
+        let rendered = self.start(s, p)?.render().map_err(refuse)?;
+        self.accept(s, rendered)
+    }
+
+    pub fn accept(&mut self, s: &Session, rendered: Preview) -> Result<&Preview> {
+        if !self.pending.as_ref().is_some_and(|p| Arc::ptr_eq(p, &rendered.request)) {
+            return Err(refuse("preview request changed. Preview again"));
+        }
+        self.pending = None;
+        self.grant.check(&s.plugin_review, &target(s)?).map_err(refuse)?;
+        Ok(self.preview.insert(rendered))
+    }
+
+    pub fn start(&mut self, s: &Session, p: &Value) -> Result<Job> {
         self.preview = None;
+        self.pending = None;
         if p.as_object().is_none_or(|fields| fields.keys().any(|key| !matches!(key.as_str(), "detail" | "tone" | "radius" | "strokes" | "brush"))) {
             return Err(bad("use only detail, tone, radius, brush and strokes for this selection"));
         }
@@ -241,8 +287,11 @@ impl Enabled {
         let layer = current.layer;
         let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
         let scratch = photocraft_raster::spill::read_error_generation();
-        let pack = Pack::load(EXAMPLE_PACK, &HOST).map_err(brush_refusal)?;
-        let brush = pack.brush(&req.brush).map_err(brush_refusal)?.clone();
+        let brush = match req.brush.as_deref() {
+            Some(name) => self.pack.brush(name).map_err(brush_refusal)?,
+            None => self.pack.brushes().first().ok_or_else(|| refuse("the pack contains no brushes"))?,
+        };
+        let pass = Pass { radius: req.radius, detail_gain: req.detail, tone_gain: req.tone, field: self.field.clone() };
 
         let selection = doc.selection.as_ref();
         let wanted = match selection {
@@ -259,10 +308,7 @@ impl Enabled {
             return Err(refuse(format!("it retouches areas of {MIN_SIDE}–{MAX_SIDE} pixels a side; this one is {w} × {h}. Select a smaller area")));
         }
         let (w, h) = (w as usize, h as usize);
-        if w * h > craft_brush_pack::MAX_MASK_PIXELS {
-            return Err(refuse(format!("the {w} × {h} area exceeds the plugin pixel limit. Select a smaller area")));
-        }
-        // Coverage: the selection, the strokes, or the strokes clipped to the selection.
+        pass.admit(w, h).map_err(refuse)?;
         let mut cover: Vec<u8> = match selection {
             Some(sel) => sel
                 .try_read_region(area)
@@ -273,12 +319,7 @@ impl Enabled {
             None => vec![255; w * h],
         };
         if !req.strokes.is_empty() {
-            let mut mask = craft_brush_pack::Mask::new(w, h).map_err(brush_refusal)?;
-            for stroke in &req.strokes {
-                let local: Vec<StrokePoint> =
-                    stroke.iter().map(|q| StrokePoint { x: q.x - area.x0 as f32, y: q.y - area.y0 as f32, pressure: q.pressure }).collect();
-                brush.paint(&mut mask, &local).map_err(brush_refusal)?;
-            }
+            let mask = brush.coverage(w, h, &req.strokes, [area.x0 as f32, area.y0 as f32]).map_err(brush_refusal)?;
             for (c, m) in cover.iter_mut().zip(mask.data()) {
                 *c = ((u16::from(*c) * u16::from(*m) + 127) / 255) as u8;
             }
@@ -292,42 +333,15 @@ impl Enabled {
         if format.mode != ColorMode::Rgb || format.sample != SampleType::U8 {
             return Err(refuse(format!("\"{name}\" does not hold 8-bit RGB pixels")));
         }
-        let mut rgba = vec![[0; 4]; w * h];
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(w * h).map_err(|_| refuse("not enough memory for a private copy. Choose a smaller area"))?;
+        rgba.resize(w * h, [0; 4]);
         surf.read_rgba8_into(area, &mut rgba);
         surf.region_health(area).map_err(refuse)?;
         photocraft_raster::spill::check_since(scratch).map_err(refuse)?;
-        let rgb: Vec<_> = rgba.iter().map(|p| [p[0], p[1], p[2]]).collect();
-        let alpha = format.alpha.then(|| rgba.iter().map(|p| p[3]).collect::<Vec<_>>());
-        drop(rgba);
-        if let Some(alpha) = &alpha {
-            for (c, &a) in cover.iter_mut().zip(alpha) {
-                if a == 0 {
-                    *c = 0;
-                }
-            }
-        }
-        let touched = cover.iter().filter(|&&c| c > 0).count();
-        if touched == 0 {
-            return Err(refuse("the mask covers no visible pixels"));
-        }
-        let mut edit = Retouch::separate_with_alpha(w, &rgb, alpha.as_deref(), req.radius).map_err(kit_refusal)?;
-        drop(rgb);
-        edit.set_mask(&cover).map_err(kit_refusal)?;
-        edit.set_gains(req.detail, req.tone).map_err(kit_refusal)?;
-        drop(cover);
-        let out = edit.recompose();
-        let step = w.max(h).div_ceil(384);
-        let size = [w.div_ceil(step), h.div_ceil(step)];
-        let mut rgba = Vec::with_capacity(size[0] * size[1] * 4);
-        for y in (0..h).step_by(step) {
-            for x in (0..w).step_by(step) {
-                let i = y * w + x;
-                rgba.extend_from_slice(&out[i]);
-                rgba.push(alpha.as_ref().map_or(255, |a| a[i]));
-            }
-        }
-        self.grant.check(&s.plugin_review, &target(s)?).map_err(refuse)?;
-        Ok(self.preview.insert(Preview { layer, area, touched, rgb: out, params: p.clone(), size, rgba }))
+        let request = Arc::new(());
+        self.pending = Some(request.clone());
+        Ok(Job { layer, area, params: p.clone(), pass, pixels: rgba, coverage: cover, cancellation: self.grant.cancellation(), request })
     }
 
     pub fn apply(self, s: &mut Session) -> Result<Value> {
@@ -380,7 +394,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Portrait Retouch…",
         menu: &["Filter", "Plugins"],
         shortcut: None,
-        params: r##"{"detail":0..200=40,"tone":0..200=100,"radius":1..8=3,"brush":"soft-airbrush|hard-liner"="soft-airbrush","strokes":json?}"##,
+        params: r##"{"detail":0..200=40,"tone":0..200=100,"radius":1..8=3,"brush":string?,"strokes":json?}"##,
         enabled,
         run,
         journal: true,
