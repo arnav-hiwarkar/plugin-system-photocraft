@@ -123,6 +123,8 @@ impl Portrait {
                 }
                 if matches!(offer.settings, Settings::Mend { .. }) {
                     ui.label(tl!("Select damage plus clean surroundings. Only the painted area is repaired."));
+                } else if offer.required.optics {
+                    ui.label(tl!("Uses selected pixels only, in linear light. Choose an sRGB or Display P3 area up to 9,437,184 pixels."));
                 } else if matches!(offer.settings, Settings::Grade { .. }) {
                     ui.label(tl!("Applies a color table to the selected pixels. Preserves opacity."));
                 } else if offer.required.field_v1 {

@@ -142,6 +142,7 @@ fn stroke_bounds(strokes: &[Vec<StrokePoint>]) -> Rect {
 #[derive(Debug, PartialEq)]
 struct Target {
     doc: DocId,
+    optical_p3: Option<bool>,
     layer: LayerId,
     bounds: Rect,
     revision: u64,
@@ -182,7 +183,16 @@ fn target(s: &Session, references: [Option<LayerId>; 2]) -> Result<Target> {
         let source = d.doc.layer(id).ok_or(EngineError::NoLayer(id))?;
         *slot = Some((id, plain_rgb(source)?.generation()));
     }
+    let profile = s.document_profile(&d.doc);
+    let optical_p3 = if profile.same_colors(craft_cms::Builtin::Srgb.profile()) {
+        Some(false)
+    } else if profile.same_colors(craft_cms::Builtin::DisplayP3.profile()) {
+        Some(true)
+    } else {
+        None
+    };
     Ok(Target {
+        optical_p3,
         chosen,
         doc: d.doc.id,
         layer: layer.id,
@@ -450,6 +460,7 @@ struct Paint {
 }
 
 pub struct Job {
+    optical_p3: Option<bool>,
     budget: Option<craft_plugin_review::PortraitBudget>,
     mode: RenderMode,
     layer: LayerId,
@@ -493,6 +504,7 @@ impl Job {
 
     pub fn render(self) -> std::result::Result<Preview, String> {
         let Self {
+            optical_p3,
             budget,
             layer,
             bounds,
@@ -541,7 +553,12 @@ impl Job {
             return Err("Choose a selection with a bounding rectangle of at most 4,194,304 pixels for a reference layer.".into());
         }
         match &operation {
-            Operation::Color(pass, _) => pass.admit(w, h)?,
+            Operation::Color(pass, program) => {
+                pass.admit(w, h)?;
+                if program.as_ref().and_then(BoundProgram::optics).is_some() {
+                    craft_plugin_lab::optics::Stack::admit(w, h)?;
+                }
+            }
             Operation::Repair(mend) => mend.admit(w, h)?,
         }
         if cancelled() {
@@ -625,7 +642,8 @@ impl Job {
         let mut closeup = None;
         let (touched, changed, replacement, size, rgba) = match operation {
             Operation::Color(pass, program) => {
-                let grade = program.as_ref().map(BoundProgram::grade).transpose()?;
+                let optics = program.as_ref().and_then(BoundProgram::optics);
+                let grade = program.as_ref().filter(|_| optics.is_none()).map(BoundProgram::grade).transpose()?;
                 let mut selection = match input.take() {
                     Some(Input::Color(cached)) => cached,
                     Some(Input::Repair { .. }) => return Err("Preview operation changed.".into()),
@@ -647,7 +665,14 @@ impl Job {
                         Box::new(selection)
                     }
                 };
-                let mut output = if mode != RenderMode::Cpu && w * h > 2_097_152 {
+                let mut output = if let Some(stack) = optics {
+                    use craft_plugin_lab::optics::Primaries;
+                    let space = if optical_p3.ok_or("Use an sRGB or Display P3 document for optics.")? { Primaries::DisplayP3 } else { Primaries::Rec709 };
+                    if mode != RenderMode::Cpu {
+                        backend = PreviewBackend::CpuFallback;
+                    }
+                    selection.render_optics_masked(stack, paint.as_ref(), space, cancelled)?
+                } else if mode != RenderMode::Cpu && w * h > 2_097_152 {
                     parity = Some(Parity::CpuOnlyForSize);
                     selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled)?
                 } else if mode != RenderMode::Cpu {
@@ -880,8 +905,11 @@ impl Session {
     }
 
     pub fn review_portrait(&self) -> std::result::Result<Review, String> {
-        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV6)?;
+        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV7)?;
         let target = target(self, [None; 2]).map_err(|e| e.to_string())?;
+        if offer.required.optics && target.optical_p3.is_none() {
+            return Err("Use an sRGB or Display P3 document for optics.".into());
+        }
         if matches!(offer.settings, Settings::Mend { .. }) {
             flat_target(self, target.layer).map_err(|e| e.to_string())?;
         }
@@ -913,6 +941,7 @@ impl Session {
 impl Enabled {
     pub fn offers_gpu_preview(&self) -> bool {
         cfg!(all(feature = "plugin-gpu", not(target_arch = "wasm32")))
+            && !self.offer.required.optics
             && (matches!(self.offer.settings, Settings::Grade { .. })
                 || (matches!(self.offer.settings, Settings::Portrait { .. }) && self.offer.field.is_some()))
     }
@@ -1045,6 +1074,7 @@ impl Enabled {
         let request = Arc::new(AtomicBool::new(false));
         self.pending = Some(request.clone());
         Ok(Job {
+            optical_p3: current.optical_p3,
             budget: self.offer.portrait_budget(),
             mode: RenderMode::Cpu,
             layer,
