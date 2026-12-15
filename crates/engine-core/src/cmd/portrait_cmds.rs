@@ -56,9 +56,6 @@ fn point(v: &Value) -> Option<StrokePoint> {
 }
 
 fn request(p: &Value, settings: Settings) -> Result<Request> {
-    if !p.is_object() {
-        return Err(bad("params must be a JSON object"));
-    }
     let Settings::Portrait { radius, detail_gain, tone_gain } = settings else {
         return Err(refuse("choose a Portrait package"));
     };
@@ -269,7 +266,7 @@ impl Enabled {
         let mut cover: Vec<u8> = match selection {
             Some(sel) => sel
                 .try_read_region(area)
-                .map_err(|_| refuse("not enough memory to read the selection"))?
+                .map_err(|e| refuse(format!("cannot read the selection. {e}")))?
                 .iter()
                 .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
                 .collect(),
@@ -297,6 +294,8 @@ impl Enabled {
         }
         let mut rgba = vec![[0; 4]; w * h];
         surf.read_rgba8_into(area, &mut rgba);
+        surf.region_health(area).map_err(refuse)?;
+        photocraft_raster::spill::check_since(scratch).map_err(refuse)?;
         let rgb: Vec<_> = rgba.iter().map(|p| [p[0], p[1], p[2]]).collect();
         let alpha = format.alpha.then(|| rgba.iter().map(|p| p[3]).collect::<Vec<_>>());
         drop(rgba);
@@ -317,7 +316,6 @@ impl Enabled {
         edit.set_gains(req.detail, req.tone).map_err(kit_refusal)?;
         drop(cover);
         let out = edit.recompose();
-        photocraft_raster::spill::check_since(scratch).map_err(refuse)?;
         let step = w.max(h).div_ceil(384);
         let size = [w.div_ceil(step), h.div_ceil(step)];
         let mut rgba = Vec::with_capacity(size[0] * size[1] * 4);
@@ -363,13 +361,13 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         for (i, rows) in rgb.chunks(w * 64).enumerate() {
             let y = area.y0 + (i * 64) as i32;
             let rect = Rect::new(area.x0, y, area.x1, y + (rows.len() / w) as i32);
-            let mut samples = surf.try_read_region(rect).map_err(|_| refuse("not enough memory to apply the preview"))?;
+            let mut samples = surf.try_read_region(rect).map_err(|e| refuse(format!("cannot read the layer. {e}")))?;
             for (px, color) in samples.chunks_exact_mut(n).zip(rows) {
                 for c in 0..3 {
                     px[c] = f32::from(color[c]) / 255.0;
                 }
             }
-            surf.try_write_region(rect, &samples).map_err(|_| refuse("not enough memory to write the preview"))?;
+            surf.try_write_region(rect, &samples).map_err(|e| refuse(format!("cannot write the preview. {e}")))?;
         }
         Ok(json!({ "layer": layer.0, "area": [area.x0, area.y0, area.x1, area.y1], "maskedPixels": touched }))
     })
