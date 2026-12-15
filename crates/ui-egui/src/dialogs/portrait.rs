@@ -44,6 +44,7 @@ struct Portrait {
     detail: f32,
     tone: f32,
     preview: Option<egui::TextureHandle>,
+    display_key: Option<u64>,
     gpu: bool,
     compare: bool,
     report: Option<String>,
@@ -646,7 +647,52 @@ impl Portrait {
                     job
                 };
                 let wake = ctx.clone();
-                self.running = Some(PreviewTask::start_interruptible(move |stop| job.render_interruptible(stop), move || wake.request_repaint())?);
+                let transform = if enabled.package().required.optics {
+                    let color = session.color();
+                    let doc = &session.active().ok_or("Open a document.")?.doc;
+                    let display = color.main_display;
+                    self.display_key = Some(color.display_signature_for(doc, display));
+                    let canvas = color.canvas_display_for(doc, display).map_err(|e| e.to_string())?;
+                    let proof = color.proof_ref(doc.id).is_some_and(|p| p.enabled);
+                    if proof || canvas.transform.is_some() { Some(color.display_transform_for(doc, display).map_err(|e| e.to_string())?) } else { None }
+                } else {
+                    None
+                };
+                self.running = Some(PreviewTask::start_interruptible(
+                    move |stop| {
+                        let mut preview = job.render_interruptible(stop.clone())?;
+                        if let Some(t) = transform {
+                            let convert = |rgba: &mut [u8]| -> Result<(), String> {
+                                let mut row = [0.0f32; 4096];
+                                for chunk in rgba.chunks_mut(row.len()) {
+                                    if stop.load(std::sync::atomic::Ordering::Acquire) {
+                                        return Err("Preview cancelled.".into());
+                                    }
+                                    let values = &mut row[..chunk.len()];
+                                    for (v, byte) in values.iter_mut().zip(chunk.iter()) {
+                                        *v = f32::from(*byte) / 255.0;
+                                    }
+                                    t.apply(values, 4).map_err(|e| e.to_string())?;
+                                    for (dst, src) in chunk.chunks_exact_mut(4).zip(values.chunks_exact(4)) {
+                                        if dst[3] != 0 {
+                                            for i in 0..3 {
+                                                dst[i] = (src[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            };
+                            convert(&mut preview.rgba)?;
+                            convert(&mut preview.before)?;
+                            if let Some((_, pixels)) = &mut preview.closeup {
+                                convert(pixels)?;
+                            }
+                        }
+                        Ok(preview)
+                    },
+                    move || wake.request_repaint(),
+                )?);
             }
         }
         Ok(())
@@ -735,6 +781,21 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         dialog.reveal = true;
         ctx.request_repaint();
         return;
+    }
+    if let Some(old) = dialog.display_key
+        && let Some(d) = app.session.active()
+    {
+        let color = app.session.color();
+        if old != color.display_signature_for(&d.doc, color.main_display) {
+            dialog.running = None;
+            dialog.display_key = None;
+            dialog.preview = None;
+            dialog.before = None;
+            dialog.closeup = None;
+            dialog.preview_error(ctx, tl!("Display or proof settings changed. Preview again.").into());
+            ctx.request_repaint();
+            return;
+        }
     }
     dialog.pressure = app.stylus.pressure();
     if let Some(rx) = &dialog.running {
