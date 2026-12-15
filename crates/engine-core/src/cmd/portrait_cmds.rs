@@ -166,6 +166,7 @@ pub struct Review {
     offer: Offer,
     target: Target,
     pub label: String,
+    copy_allowed: bool,
 }
 
 pub struct Enabled {
@@ -174,6 +175,7 @@ pub struct Enabled {
     pending: Option<Arc<()>>,
     pack: Pack,
     custom: Vec<Control>,
+    copy: bool,
 }
 
 enum Operation {
@@ -182,14 +184,14 @@ enum Operation {
 }
 
 enum Replacement {
-    Pixels(Vec<[u8; 3]>),
+    Pixels(Surface),
     Repair(Surface),
 }
 
-fn repair_target(s: &Session, id: LayerId) -> Result<()> {
+fn flat_target(s: &Session, id: LayerId) -> Result<()> {
     let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
     let Some(index) = doc.layers.iter().position(|layer| layer.id == id) else {
-        return Err(refuse("Mend needs a layer outside groups and frames"));
+        return Err(refuse("Choose a layer outside groups and frames"));
     };
     let layer = &doc.layers[index];
     if doc.selection.is_none()
@@ -208,9 +210,45 @@ fn repair_target(s: &Session, id: LayerId) -> Result<()> {
         || layer.advanced != Default::default()
         || (layer.effects.enabled && !layer.effects.items.is_empty())
     {
-        return Err(refuse("Mend needs a selection on a visible, unmasked Normal pixel layer at full opacity, without clipping or layer styles"));
+        return Err(refuse("Choose a selection on a visible, unmasked Normal pixel layer at full opacity, without clipping or layer styles"));
     }
     Ok(())
+}
+
+fn copy_target(s: &Session, id: LayerId) -> Result<()> {
+    flat_target(s, id)?;
+    let layer = crate::active_layer_of(s).map_err(refuse)?;
+    if layer.id != id || layer.link_group.is_some() {
+        return Err(refuse("Choose an unlinked pixel layer to make a separate copy."));
+    }
+    Ok(())
+}
+
+fn color_surface(mut surface: Surface, area: Rect, rgb: &[[u8; 3]], cancellation: &Cancellation) -> std::result::Result<Surface, String> {
+    let channels = surface.format().channels();
+    let width = area.width() as usize;
+    if channels < 3 || rgb.len() != width * area.height() as usize {
+        return Err("Invalid RGB result.".into());
+    }
+    let mut top = area.y0;
+    while top < area.y1 {
+        if cancellation.is_cancelled() {
+            return Err("Preview cancelled.".into());
+        }
+        let bottom = top.saturating_add(TILE_SIZE - top.rem_euclid(TILE_SIZE)).min(area.y1);
+        let rect = Rect::new(area.x0, top, area.x1, bottom);
+        surface
+            .try_write_rows_with(rect, |y, x, dst| {
+                let first = (y - area.y0) as usize * width + (x - area.x0) as usize;
+                for (pixel, color) in dst.chunks_exact_mut(channels).zip(&rgb[first..]) {
+                    pixel[..3].copy_from_slice(color);
+                }
+            })
+            .map_err(|e| format!("Cannot stage the preview. {e}"))?;
+        top = bottom;
+    }
+    surface.region_health(area)?;
+    Ok(surface)
 }
 
 fn repair_surface(area: Rect, samples: &[Sample], cancellation: &Cancellation) -> std::result::Result<Surface, String> {
@@ -336,7 +374,9 @@ impl Job {
                 if selection.reusable() {
                     input = Some(selection);
                 }
-                (output.touched, Replacement::Pixels(output.rgb), output.size, output.thumbnail)
+                let staged = color_surface(surface, area, &output.rgb, &cancellation)?;
+                photocraft_raster::spill::check_since(scratch)?;
+                (output.touched, Replacement::Pixels(staged), output.size, output.thumbnail)
             }
             Operation::Repair(mend) => {
                 let patch = mend.render(w, &pixels, &coverage, paint.as_ref(), cancelled)?;
@@ -409,14 +449,28 @@ impl Preview {
     }
 }
 
-pub(crate) struct Apply(Grant<Target>, Preview);
+pub(crate) struct Apply(Grant<Target>, Preview, bool);
 
 impl Review {
     pub fn package(&self) -> &Offer {
         &self.offer
     }
 
+    pub fn can_copy(&self) -> bool {
+        self.copy_allowed
+    }
+
     pub fn enable(self, s: &Session) -> Result<Enabled> {
+        self.enable_for(s, false)
+    }
+
+    pub fn enable_for(self, s: &Session, copy: bool) -> Result<Enabled> {
+        if copy {
+            if !self.copy_allowed {
+                return Err(refuse("Review an eligible layer before requesting a copy."));
+            }
+            copy_target(s, self.target.layer)?;
+        }
         let current = target(s)?;
         if current != self.target {
             return Err(refuse("the target changed. Import again to review the current selection"));
@@ -431,7 +485,7 @@ impl Review {
             Some(pack) => pack,
             None => Pack::load(EXAMPLE_PACK, &HOST).map_err(brush_refusal)?,
         };
-        Ok(Enabled { grant, preview: None, pending: None, pack, custom: self.offer.controls })
+        Ok(Enabled { grant, copy, preview: None, pending: None, pack, custom: self.offer.controls })
     }
 }
 
@@ -461,11 +515,12 @@ impl Session {
         let offer = self.plugin_review.offer_one_of(&[Reference::Portrait, Reference::Grade, Reference::Mend], Capabilities::ALL)?;
         let target = target(self).map_err(|e| e.to_string())?;
         if matches!(offer.settings, Settings::Mend { .. }) {
-            repair_target(self, target.layer).map_err(|e| e.to_string())?;
+            flat_target(self, target.layer).map_err(|e| e.to_string())?;
         }
         let d = self.active().ok_or("no document open")?;
         let label = format!("{} · {} · revision {}", d.doc.name, crate::active_layer_of(self)?.name, d.revision);
-        Ok(Review { offer, target, label })
+        let copy_allowed = matches!(offer.settings, Settings::Portrait { .. } | Settings::Grade { .. }) && copy_target(self, target.layer).is_ok();
+        Ok(Review { offer, target, label, copy_allowed })
     }
 }
 
@@ -522,7 +577,7 @@ impl Enabled {
         let color = |field, grade| Operation::Color(Pass { radius: req.radius, detail_gain: req.detail, tone_gain: req.tone, field }, grade);
         let operation = match settings {
             Settings::Mend { reach, texture, strength } => {
-                repair_target(s, layer)?;
+                flat_target(s, layer)?;
                 let reach = number(p, "reach", reach as f64, 1.0, 128.0)?.round() as usize;
                 let texture = number(p, "texture", f64::from(texture), 0.0, 1.0)? as f32;
                 let strength = number(p, "strength", f64::from(strength), 0.0, 1.0)? as f32;
@@ -569,7 +624,7 @@ impl Enabled {
     pub fn apply(self, s: &mut Session) -> Result<Value> {
         let preview = self.preview.ok_or_else(|| refuse("preview the current settings first"))?;
         let params = preview.params.clone();
-        s.portrait_apply = Some(Apply(self.grant, preview));
+        s.portrait_apply = Some(Apply(self.grant, preview, self.copy));
         let result = s.execute(ID, params);
         s.portrait_apply = None;
         result
@@ -578,25 +633,25 @@ impl Enabled {
 
 pub(crate) fn preflight(s: &Session) -> Result<()> {
     let current = target(s)?;
-    let Apply(grant, _) = s.portrait_apply.as_ref().ok_or_else(|| refuse("open Plugin Package, import a package and click Enable for this selection"))?;
+    let Apply(grant, _, _) = s.portrait_apply.as_ref().ok_or_else(|| refuse("open Plugin Package, import a package and click Enable for this selection"))?;
     grant.check(&s.plugin_review, &current).map_err(refuse)?;
     Ok(())
 }
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
-    let Apply(grant, Preview { layer, area, touched, replacement, params, .. }) =
+    let Apply(grant, Preview { layer, area, touched, replacement, params, .. }, copy) =
         s.portrait_apply.take().ok_or_else(|| refuse("enable and preview the package first"))?;
     if p != &params {
         return Err(refuse("settings changed. Preview again"));
     }
     let current = target(s)?;
     let settings = grant.check(&s.plugin_review, &current).map_err(refuse)?;
-    let (label, rgb) = match (settings, replacement) {
+    let (label, staged) = match (settings, replacement) {
         (Settings::Mend { .. }, Replacement::Repair(surface)) => {
             if touched == 0 {
                 return Err(refuse("paint a repair and preview it first"));
             }
-            repair_target(s, layer)?;
+            flat_target(s, layer)?;
             surface.region_health(area).map_err(refuse)?;
             grant.finish(&s.plugin_review, &current).map_err(refuse)?;
             return s.edit("Mend", move |doc, active| {
@@ -606,23 +661,29 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 Ok(json!({"layer":id.0,"source":layer.0,"maskedPixels":touched}))
             });
         }
-        (Settings::Portrait { .. }, Replacement::Pixels(rgb)) => (NAME, rgb),
-        (Settings::Grade { .. }, Replacement::Pixels(rgb)) => ("Color Grade", rgb),
+        (Settings::Portrait { .. }, Replacement::Pixels(surface)) => (NAME, surface),
+        (Settings::Grade { .. }, Replacement::Pixels(surface)) => ("Color Grade", surface),
         _ => return Err(refuse("preview does not match the reviewed operation")),
     };
+    staged.region_health(area).map_err(refuse)?;
+    if copy {
+        copy_target(s, layer)?;
+    }
     grant.finish(&s.plugin_review, &current).map_err(refuse)?;
-    s.edit(label, move |doc, _| {
-        let surf = doc.layer_mut(layer).and_then(|l| l.surface_mut()).ok_or(EngineError::NoLayer(layer))?;
-        let n = surf.format().channels();
-        let w = area.width() as usize;
-        surf.try_write_rows_with(area, |y, x, dst| {
-            let first = (y - area.y0) as usize * w + (x - area.x0) as usize;
-            for (pixel, color) in dst.chunks_exact_mut(n).zip(&rgb[first..]) {
-                pixel[..3].copy_from_slice(color);
-            }
-        })
-        .map_err(|e| refuse(format!("cannot write the preview. {e}")))?;
-        Ok(json!({ "layer": layer.0, "area": [area.x0, area.y0, area.x1, area.y1], "maskedPixels": touched }))
+    s.edit(label, move |doc, active| {
+        let destination = if copy {
+            let source = doc.layer_mut(layer).ok_or(EngineError::NoLayer(layer))?;
+            source.visible = false;
+            let name = format!("{} · {label}", source.name);
+            let id = doc.insert_above(Some(layer), Layer::new(name, LayerContent::Raster(staged)));
+            *active = Some(id);
+            id
+        } else {
+            let surf = doc.layer_mut(layer).and_then(|l| l.surface_mut()).ok_or(EngineError::NoLayer(layer))?;
+            *surf = staged;
+            layer
+        };
+        Ok(json!({ "layer": destination.0, "area": [area.x0, area.y0, area.x1, area.y1], "maskedPixels": touched }))
     })
 }
 

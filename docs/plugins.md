@@ -6,6 +6,12 @@ Saved smart filters retain their recorded parameters. Trying to render or edit a
 
 The engine accepts package bytes through `Session::import_plugin_for_review`. Use `compare_plugin_receipt` to compare a test line, `plugin_review_status` to read the result and `clear_plugin_review` to discard it. Review belongs to one session. Even a match leaves the package off.
 
+## Keep the original and compare previews
+
+For Portrait or Grade, turn on **Apply to a new raster copy** before Enable. This option requires a selection on a visible, unlinked top-level Normal raster at full opacity without clipping, masks, video or layer effects. Apply places a new corrected raster immediately above the source and hides the original. Its pixels stay intact. Undo removes the copy and restores visibility in one step. With the option off, Apply changes the selected layer. The destination cannot be changed by replaying command parameters.
+
+Use **Show original pixels** after Preview to compare the same selection at the same scale. Switch back to the result to enable Apply. The input and its last separated low band can be reused for up to 4 × 1024² pixels, at most 32 MiB for these three planes. Changing the blur radius replaces the band. Larger areas use row scratch and release the full input after processing. Reuse ends with this grant.
+
 ## Portrait Retouch
 
 1. Select an area on an unlocked 8-bit RGB pixel layer. For a pressure-painted selection, paint in Quick Mask and exit it first.
@@ -17,7 +23,7 @@ The engine accepts package bytes through `Session::import_plugin_for_review`. Us
 
 Recipe API 1.3 can add up to eight package sliders. For example, Prism maps shadows to ink and highlights to paper. Change Shadow lift and Split tone, then choose Preview. Reset controls restores the author’s values. The mask and opacity still limit every resulting pixel.
 
-Recipe API 1.1 can add a portable brush pack and a bounded vector field. The field changes color after the detail and tone controls, before coverage. On desktop, the worker reads immutable layer and selection snapshots in bands. It checks for cancellation between bands, dabs and output rows. Apply writes the result directly into native tiles. Actions recording excludes this single-use edit. The web build processes a preview synchronously. Direct calls to `filter.plugins.portraitRetouch` cannot grant consent or repeat an edit. A native host can use `Session::review_portrait` after importing bytes, present the offer, and call `Review::enable` on explicit consent. `Enabled::preview` also accepts `strokes` (lists of `[x, y, pressure]` points in document pixels) and a `brush` name from `Enabled::brushes`. Strokes are clipped to any selection. `Enabled::apply` consumes the preview and grant.
+Recipe API 1.1 can add a portable brush pack and a bounded vector field. The field changes color after the detail and tone controls, before coverage. On desktop, the worker reads immutable layer and selection snapshots in bands. It checks for cancellation between bands, dabs and output rows. The worker stages native tiles privately. Apply adopts that surface after rechecking the target. Actions recording excludes this single-use edit. The web build processes a preview synchronously. Direct calls to `filter.plugins.portraitRetouch` cannot grant consent or repeat an edit. A native host can use `Session::review_portrait` after importing bytes, present the offer, and call `Review::enable` on explicit consent. `Enabled::preview` also accepts `strokes` (lists of `[x, y, pressure]` points in document pixels) and a `brush` name from `Enabled::brushes`. Strokes are clipped to any selection. `Enabled::apply` consumes the preview and grant.
 
 
 ## Portable color grades

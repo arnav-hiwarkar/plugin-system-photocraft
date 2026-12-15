@@ -27,6 +27,7 @@ struct Portrait {
     preview: Option<egui::TextureHandle>,
     before: Option<egui::TextureHandle>,
     show_before: bool,
+    copy: bool,
     error: Option<String>,
     running: Option<PreviewTask<Preview>>,
     extent: [f32; 4],
@@ -98,12 +99,25 @@ impl Portrait {
                 if offer.required.pressure {
                     ui.label(tl!("Uses pen pressure while you paint the preview mask."));
                 }
+                if review.can_copy() {
+                    ui.checkbox(&mut self.copy, tl!("Apply to a new raster copy"));
+                    if self.copy {
+                        ui.label(tl!("Apply creates a corrected layer above this one and hides the original. Undo restores the original."));
+                    } else {
+                        ui.label(tl!("Apply changes pixels on the selected layer."));
+                    }
+                } else if !matches!(offer.settings, Settings::Mend { .. }) {
+                    ui.label(tl!("Apply changes the selected layer. A new copy requires a visible unlinked top-level Normal layer without clipping, masks or styles at full opacity."));
+                }
                 if ui.button(tl!("Enable for this selection")).clicked() {
                     self.action = Some(Action::Enable);
                 }
             }
         } else {
             ui.label(tl!("Enabled for this selection only"));
+            if self.copy {
+                ui.strong(tl!("Output to a new copy. Original will be hidden."));
+            }
             if self.running.is_some() {
                 ui.label(tl!("Rendering a private preview… Cancel to discard it."));
                 ui.spinner();
@@ -285,7 +299,7 @@ impl Portrait {
                 if session.active().is_none_or(|d| d.doc.selection.is_none()) {
                     return Err(tl!("Select an area and import again.").into());
                 }
-                let enabled = review.enable(session).map_err(|e| e.to_string())?;
+                let enabled = review.enable_for(session, self.copy).map_err(|e| e.to_string())?;
                 match enabled.controls(session).map_err(|e| e.to_string())? {
                     Settings::Portrait { radius, detail_gain, tone_gain } => {
                         (self.radius, self.detail, self.tone) = (radius, detail_gain * 100.0, tone_gain * 100.0);
