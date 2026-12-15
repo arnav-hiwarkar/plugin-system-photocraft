@@ -347,10 +347,11 @@ enum RenderMode {
 #[derive(Clone, Copy, Debug)]
 pub enum Parity {
     CpuOnlyForSize,
+    Mismatch,
     Compared { differing: usize, max_delta: u8 },
 }
 
-fn compare_rgb(gpu: &[[u8; 3]], cpu: &[[u8; 3]], cancelled: impl Fn() -> bool) -> std::result::Result<Parity, String> {
+fn compare_rgb(gpu: &[[u8; 3]], cpu: &[[u8; 3]], detailed: bool, cancelled: impl Fn() -> bool) -> std::result::Result<Parity, String> {
     if gpu.len() != cpu.len() {
         return Err("Preview sizes differ. Try CPU only.".into());
     }
@@ -359,6 +360,12 @@ fn compare_rgb(gpu: &[[u8; 3]], cpu: &[[u8; 3]], cancelled: impl Fn() -> bool) -
     for (a, b) in gpu.chunks(4096).zip(cpu.chunks(4096)) {
         if cancelled() {
             return Err("Preview cancelled.".into());
+        }
+        if a.as_flattened() == b.as_flattened() {
+            continue;
+        }
+        if !detailed {
+            return Ok(Parity::Mismatch);
         }
         for (a, b) in a.iter().zip(b) {
             if a != b {
@@ -586,7 +593,7 @@ impl Job {
                         selection
                     }
                 };
-                let mut output = if mode == RenderMode::Compare && w * h > 2_097_152 {
+                let mut output = if mode != RenderMode::Cpu && w * h > 2_097_152 {
                     parity = Some(Parity::CpuOnlyForSize);
                     selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled)?
                 } else if mode != RenderMode::Cpu {
@@ -604,10 +611,10 @@ impl Job {
                 } else {
                     selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled)?
                 };
-                if mode == RenderMode::Compare && output.accelerated {
+                if output.accelerated {
                     let cpu = selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled)?;
-                    let comparison = compare_rgb(&output.rgb, &cpu.rgb, cancelled)?;
-                    if matches!(comparison, Parity::Compared { max_delta: 2.., .. }) {
+                    let comparison = compare_rgb(&output.rgb, &cpu.rgb, mode == RenderMode::Compare, cancelled)?;
+                    if !matches!(comparison, Parity::Compared { differing: 0, .. }) {
                         output = cpu;
                         backend = PreviewBackend::CpuFallback;
                     }

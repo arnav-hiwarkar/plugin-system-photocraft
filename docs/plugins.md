@@ -34,7 +34,7 @@ Recipe API 1.1 can add a portable brush pack and a bounded vector field. The fie
 
 Desktop builds with the optional `plugin-gpu` feature show **Try GPU for preview** after you enable Grade or a Portrait package with a color field. It starts unchecked. Choose **Preview** after changing it. **Last preview** reports CPU, GPU or CPU fallback for the displayed result. Apply uses that staged result. Importing another package clears the choice.
 
-For a full-resolution check, also select **Compare GPU with CPU**. After a successful GPU run the worker renders the same selection, references, settings and brush mask on CPU. The report counts pixels that differ and gives the largest RGB channel difference. A difference above 1 in 255 switches the entire preview and Apply to CPU. Larger selections than 2,097,152 pixels by bounding rectangle use CPU alone. A GPU fallback without a comparison does not establish a match.
+Every successful GPU preview is checked against the same full-resolution selection, references, settings and brush mask on CPU. Any different RGB byte switches both preview and Apply to CPU. The default comparison stops at the first mismatch. Select **Show detailed GPU differences** to count all differing pixels and report the largest RGB channel difference. This experimental mode incurs both rendering costs. Larger selections than 2,097,152 pixels by bounding rectangle use CPU alone. A GPU fallback without a comparison does not establish a match.
 
 Native hosts can check `Enabled::offers_gpu_preview()` and opt in per job with `job.with_gpu_preview().render()` or `job.with_gpu_comparison().render()`. Read `Preview::backend` and `Preview::parity` after acceptance. Package settings and command parameters cannot opt in.
 

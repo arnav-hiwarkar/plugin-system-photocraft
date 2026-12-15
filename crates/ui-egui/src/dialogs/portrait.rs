@@ -225,10 +225,8 @@ impl Portrait {
             if self.enabled.as_ref().is_some_and(Enabled::offers_gpu_preview) {
                 self.dirty |= ui.checkbox(&mut self.gpu, tl!("Try GPU for preview")).changed();
                 if self.gpu {
-                    self.dirty |= ui.checkbox(&mut self.compare, tl!("Compare GPU with CPU")).changed();
-                    if self.compare {
-                        ui.label(tl!("Uses CPU if any channel differs by more than 1 of 255. Above 2,097,152 pixels, only CPU runs."));
-                    }
+                    self.dirty |= ui.checkbox(&mut self.compare, tl!("Show detailed GPU differences")).changed();
+                    ui.label(tl!("Experimental. Runs CPU too and uses it for any difference. Above 2,097,152 pixels only CPU runs."));
                 }
             }
             if ui.button(tl!("Preview")).clicked() {
@@ -467,6 +465,7 @@ impl Portrait {
             PreviewBackend::CpuFallback => tl!("Last preview · GPU requested, rendered on CPU"),
         };
         let report = match result.parity {
+            Some(Parity::Mismatch) => format!("{backend} · {}", tl!("GPU pixels differed. Using the CPU result.")),
             Some(Parity::CpuOnlyForSize) => format!("{backend} · {}", tl!("Selection too large for comparison.")),
             Some(Parity::Compared { differing: 0, .. }) => format!("{backend} · {}", tl!("GPU and CPU match exactly.")),
             Some(Parity::Compared { differing, max_delta }) => {
