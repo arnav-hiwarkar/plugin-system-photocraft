@@ -1010,7 +1010,7 @@ impl Session {
     }
 
     pub fn review_portrait(&self) -> std::result::Result<Review, String> {
-        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV9)?;
+        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV10)?;
         let target = target(self, [None; 2], offer.required.optics).map_err(|e| e.to_string())?;
         let space = target.profile.as_ref().map(|p| p.primaries(target.format.sample)).transpose().map_err(|e| e.to_string())?;
         if matches!(offer.settings, Settings::Mend { .. }) {
@@ -1476,18 +1476,32 @@ mod tests {
         assert_eq!(pixels(&s), original);
     }
 
-    fn optical_package() -> Vec<u8> {
+    fn optical_package(version: u8) -> Vec<u8> {
         use craft_plugin_review::recipe::{
             Recipe,
             optics::{Optics, Pass},
         };
         let mut recipe = Recipe::new("org.example.optics", [1, 0, 0], Settings::Grade { contrast: 1.0, saturation: 1.0, strength: 1.0 }).unwrap();
-        recipe.optics = Some(Optics { version: 1, passes: vec![Pass::Bloom { radius: 2, threshold: 0.0, knee: 0.0, gain: 0.25, tint: [1.0; 3] }] });
+        let passes = if version == 3 {
+            vec![
+                Pass::SoftGlow { radius: 3, threshold: 0.0, knee: 0.04, gain: 0.5, tint: [1.0; 3] },
+                Pass::Raster { lines: 3, depth: 0.05, phase: 0.1, gain: 1.0 },
+            ]
+        } else {
+            vec![Pass::Bloom { radius: 2, threshold: 0.0, knee: 0.0, gain: 0.25, tint: [1.0; 3] }]
+        };
+        recipe.optics = Some(Optics { version, passes });
         recipe.pack().unwrap()
     }
 
     #[test]
     fn native_optics_applies_the_staged_samples_and_roundtrips_without_losing_alpha() {
+        for version in [1, 3] {
+            check_staged_optics(version);
+        }
+    }
+
+    fn check_staged_optics(version: u8) {
         for (depth, format, profile) in [(16, PixelFormat::RGBA16, craft_cms::Builtin::DisplayP3), (32, PixelFormat::RGBA32F, craft_cms::Builtin::LinearSrgb)] {
             let mut s = session(depth);
             let bounds = Rect::new(0, 0, W, H);
@@ -1502,7 +1516,7 @@ mod tests {
             .unwrap();
             s.execute("select.rect", json!({"x":4,"y":4,"width":20,"height":16})).unwrap();
             let original = pixels(&s);
-            s.import_plugin_for_review(&optical_package()).unwrap();
+            s.import_plugin_for_review(&optical_package(version)).unwrap();
             let mut enabled = s.review_portrait().unwrap().enable(&s).unwrap();
             assert!(!enabled.offers_gpu_preview());
             let preview = enabled.preview(&s, &json!({})).unwrap();
@@ -1533,6 +1547,12 @@ mod tests {
 
     #[test]
     fn masked_highlights_cannot_feed_float_bloom_or_appear_in_the_preview() {
+        for version in [1, 3] {
+            check_masked_highlights(version);
+        }
+    }
+
+    fn check_masked_highlights(version: u8) {
         let mut s = session(32);
         let hole = Rect::new(8, 8, 9, 9);
         s.edit("masked source", |doc, active| {
@@ -1548,7 +1568,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        s.import_plugin_for_review(&optical_package()).unwrap();
+        s.import_plugin_for_review(&optical_package(version)).unwrap();
         let mut enabled = s.review_portrait().unwrap().enable(&s).unwrap();
         let preview = enabled.preview(&s, &json!({})).unwrap();
         assert_eq!(preview.changed, 0);

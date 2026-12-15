@@ -36,7 +36,9 @@ Recipe API 1.1 can add a portable brush pack and a bounded vector field. The fie
 
 ### Optical grades
 
-An optical Grade runs ordered passes in linear light. Review shows the layer depth and resolved color space. A change to the format, embedded profile or untagged working space requires fresh review.
+An optical Grade runs ordered passes in linear light. The v10 selection adapter adds API 1.30 soft glow and line screens. **Radiance** gates and diffuses full highlight color. **Telecast** fits 360 lines to the selection’s bounding height. A short selection or small preview averages fine bands, so choose fewer lines in Studio to see distinct stripes on a small crop.
+
+Review shows the layer depth and resolved color space. A change to the format, embedded profile or untagged working space requires fresh review.
 
 - **8-bit and 16-bit RGB** support sRGB and Display P3. An embedded profile must parse and match one of those spaces under the editor’s color comparison. Untagged documents use the built-in sRGB or Display P3 working space. File-based working spaces are unavailable for untagged optics.
 - **32-bit float RGB** requires an embedded linear sRGB profile. The editor preserves finite results outside the 0–1 display range. The stack accepts associated input RGB within ±65,504 and alpha from 0 to 1. Exposure and gamma affect the preview only.
