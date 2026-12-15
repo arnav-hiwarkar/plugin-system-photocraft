@@ -267,47 +267,77 @@ fn color_surface(source: &Surface, area: Rect, output: &ColorOutput, cancelled: 
     if channels < 3 || rgb.len() != width * area.height() as usize {
         return Err("Invalid RGB result.".into());
     }
-    let mut spans = Vec::with_capacity(TILE_SIZE as usize);
-    let mut top = area.y0;
-    while top < area.y1 {
+    if output.changed == 0 {
+        return Ok(surface);
+    }
+    let mut runs: Vec<Rect> = Vec::new();
+    for key in area.tiles() {
         if cancelled() {
             return Err("Preview cancelled.".into());
         }
-        let bottom = top.saturating_add(TILE_SIZE - top.rem_euclid(TILE_SIZE)).min(area.y1);
-        let rows = (top - area.y0) as usize..(bottom - area.y0) as usize;
-        spans.clear();
-        spans.extend(rows.filter_map(|row| output.changed_columns(row..row + 1)));
-        spans.sort_unstable_by_key(|span| span.start);
-        let tile = |column: usize| (area.x0 + column as i32).div_euclid(TILE_SIZE);
-        let mut pending = spans.iter().peekable();
-        while let Some(span) = pending.next() {
-            let mut end = span.end;
-            while let Some(next) = pending.next_if(|next| tile(next.start) <= tile(end - 1) + 1) {
-                end = end.max(next.end);
+        let tile = key.rect();
+        let rect = tile.intersect(&area);
+        let left = (rect.x0 - area.x0) as usize;
+        let right = (rect.x1 - area.x0) as usize;
+        let original = source.tile(key);
+        let mut bytes = None;
+        let mut changed = false;
+        for y in rect.y0..rect.y1 {
+            let row = (y - area.y0) as usize;
+            let Some(span) = output.changed_columns(row..row + 1) else { continue };
+            if span.end <= left || span.start >= right {
+                continue;
             }
-            if cancelled() {
-                return Err("Preview cancelled.".into());
+            if span.start >= left || span.end <= right {
+                changed = true;
+                break;
             }
-            let rect = Rect::new(area.x0 + span.start as i32, top, area.x0 + end as i32, bottom);
-            surface.put_tiles(rect.tiles().filter_map(|key| source.tile(key).map(|tile| (key, Arc::clone(tile)))));
-            surface
-                .try_write_rows_with(rect, |y, x, dst| {
-                    let row = (y - area.y0) as usize;
-                    let Some(columns) = output.changed_columns(row..row + 1) else { return };
-                    let offset = (x - area.x0) as usize;
-                    let start = offset.max(columns.start);
-                    let stop = (offset + dst.len() / channels).min(columns.end);
-                    if start >= stop {
-                        return;
-                    }
-                    let pixels = &mut dst[(start - offset) * channels..(stop - offset) * channels];
-                    for (pixel, color) in pixels.chunks_exact_mut(channels).zip(&rgb[row * width + start..]) {
-                        pixel[..3].copy_from_slice(color);
-                    }
-                })
-                .map_err(|e| format!("Cannot stage the preview. {e}"))?;
+            let colors = &rgb[row * width + left..row * width + right];
+            changed = if let Some(original) = original {
+                if bytes.is_none() {
+                    bytes = Some(original.try_bytes()?);
+                }
+                let offset = ((y - tile.y0) * TILE_SIZE + (rect.x0 - tile.x0)) as usize * channels;
+                bytes.as_deref().is_some_and(|data| data[offset..].chunks_exact(channels).zip(colors).any(|(pixel, color)| pixel[..3] != color[..]))
+            } else {
+                colors.iter().any(|color| source.default_bytes()[..3] != color[..])
+            };
+            if changed {
+                break;
+            }
         }
-        top = bottom;
+        if changed {
+            if let Some(last) = runs.last_mut()
+                && last.y0 == rect.y0
+                && last.x1 == rect.x0
+            {
+                last.x1 = rect.x1;
+            } else {
+                runs.push(rect);
+            }
+        }
+    }
+    for rect in runs {
+        if cancelled() {
+            return Err("Preview cancelled.".into());
+        }
+        surface.put_tiles(rect.tiles().filter_map(|key| source.tile(key).map(|tile| (key, Arc::clone(tile)))));
+        surface
+            .try_write_rows_with(rect, |y, x, dst| {
+                let row = (y - area.y0) as usize;
+                let Some(columns) = output.changed_columns(row..row + 1) else { return };
+                let offset = (x - area.x0) as usize;
+                let start = offset.max(columns.start);
+                let stop = (offset + dst.len() / channels).min(columns.end);
+                if start >= stop {
+                    return;
+                }
+                let pixels = &mut dst[(start - offset) * channels..(stop - offset) * channels];
+                for (pixel, color) in pixels.chunks_exact_mut(channels).zip(&rgb[row * width + start..]) {
+                    pixel[..3].copy_from_slice(color);
+                }
+            })
+            .map_err(|e| format!("Cannot stage the preview. {e}"))?;
     }
     surface.region_health(area)?;
     Ok(surface)
