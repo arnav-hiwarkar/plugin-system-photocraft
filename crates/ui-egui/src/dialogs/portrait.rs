@@ -25,6 +25,8 @@ struct Portrait {
     detail: f32,
     tone: f32,
     preview: Option<egui::TextureHandle>,
+    before: Option<egui::TextureHandle>,
+    show_before: bool,
     error: Option<String>,
     running: Option<PreviewTask<Preview>>,
     extent: [f32; 4],
@@ -194,7 +196,10 @@ impl Portrait {
                 return;
             }
         }
-        let Some(texture) = self.preview.as_ref() else { return };
+        if self.before.is_some() {
+            ui.checkbox(&mut self.show_before, tl!("Show original pixels"));
+        }
+        let Some(texture) = (if self.show_before { self.before.as_ref() } else { self.preview.as_ref() }) else { return };
         let response = ui.add(
             egui::Image::from_texture(texture)
                 .max_size(egui::vec2(380.0, 244.0))
@@ -245,13 +250,18 @@ impl Portrait {
     }
 
     fn ready(&self) -> bool {
-        self.preview.is_some() && (self.repair.is_none() || !self.strokes.is_empty()) && !self.dirty && self.running.is_none()
+        !self.show_before && self.preview.is_some() && (self.repair.is_none() || !self.strokes.is_empty()) && !self.dirty && self.running.is_none()
     }
 
     fn completed(&mut self, session: &photocraft_engine::Session, ctx: &egui::Context, preview: Preview) -> Result<(), String> {
         let enabled = self.enabled.as_mut().ok_or("Enable the package first.")?;
         let result = enabled.accept(session, preview).map_err(|e| e.to_string())?;
         self.extent = result.extent();
+        self.show_before = false;
+        self.before = (!result.before.is_empty()).then(|| {
+            let image = egui::ColorImage::from_rgba_unmultiplied(result.size, &result.before);
+            ctx.load_texture("Plugin source", image, egui::TextureOptions::LINEAR)
+        });
         self.closeup = result.closeup.as_ref().map(|(size, pixels)| {
             let image = egui::ColorImage::from_rgba_unmultiplied(*size, pixels);
             ctx.load_texture("Plugin comparison", image, egui::TextureOptions::NEAREST)
@@ -325,7 +335,10 @@ impl StackDialog for Portrait {
             .alt_resets(false)
             .ok_label(tl!("Apply").to_string())
             .ok_enabled(self.ready())
-            .ok_reason(tl!("Preview the current settings first.").to_string())
+            .ok_reason(
+                if self.show_before { tl!("Switch off Show original pixels to review the result.") } else { tl!("Preview the current settings first.") }
+                    .to_string(),
+            )
             .show(ui, |ui, _, ready| {
                 self.body(ui);
                 *ready = self.ready();

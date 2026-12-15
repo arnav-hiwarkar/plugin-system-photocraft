@@ -1,7 +1,7 @@
 use craft_brush_pack::{EXAMPLE_PACK, Pack, StrokePoint};
 use craft_plugin_lab::{
     mend::{Mend, Sample},
-    portrait::Pass,
+    portrait::{Pass, Selection},
 };
 use craft_plugin_review::{Cancellation, Capabilities, Grant, Offer, recipe::Grade, reference::Reference};
 pub use craft_plugin_review::{Control, PreviewTask, Settings};
@@ -247,6 +247,7 @@ pub struct Job {
     bounds: Rect,
     params: Value,
     operation: Operation,
+    frozen: Option<(Rect, Selection)>,
     surface: Surface,
     selection: Option<Surface>,
     brush: craft_brush_pack::Brush,
@@ -257,7 +258,7 @@ pub struct Job {
 
 impl Job {
     pub fn render(self) -> std::result::Result<Preview, String> {
-        let Self { layer, bounds, params, operation, surface, selection, brush, strokes, cancellation, request } = self;
+        let Self { layer, bounds, params, operation, frozen, surface, selection, brush, strokes, cancellation, request } = self;
         let cancelled = || cancellation.is_cancelled();
         if cancelled() {
             return Err("Preview cancelled.".into());
@@ -285,41 +286,56 @@ impl Job {
         } else {
             Some(brush.coverage_until(w, h, &strokes, [area.x0 as f32, area.y0 as f32], cancelled).map_err(|e| brush_refusal(e).to_string())?)
         };
+        let mut input = match frozen {
+            Some((previous, input)) if previous == area && matches!(&operation, Operation::Color(..)) => Some(input),
+            _ => None,
+        };
         let mut coverage = Vec::new();
         let mut pixels = Vec::new();
-        let memory = "Not enough memory for a private preview. Choose a smaller area.";
-        coverage.try_reserve_exact(w * h).map_err(|_| memory)?;
-        pixels.try_reserve_exact(w * h).map_err(|_| memory)?;
-        let mask = selection.as_ref().filter(|_| solid.is_none());
-        for first in (0..h).step_by(64) {
-            if cancelled() {
-                return Err("Preview cancelled.".into());
-            }
-            let end = (first + 64).min(h);
-            let rect = Rect::new(area.x0, area.y0 + first as i32, area.x1, area.y0 + end as i32);
-            if let Some(sel) = mask {
-                if sel.format().channels() != 1 {
-                    return Err("Expected a single-channel selection.".into());
+        if input.is_none() {
+            let memory = "Not enough memory for a private preview. Choose a smaller area.";
+            coverage.try_reserve_exact(w * h).map_err(|_| memory)?;
+            pixels.try_reserve_exact(w * h).map_err(|_| memory)?;
+            let mask = selection.as_ref().filter(|_| solid.is_none());
+            for first in (0..h).step_by(64) {
+                if cancelled() {
+                    return Err("Preview cancelled.".into());
                 }
-                if sel.format().sample == SampleType::U8 {
-                    let bytes = sel.try_to_interleaved(rect).map_err(|e| format!("Cannot read the selection. {e}"))?;
-                    coverage.extend_from_slice(&bytes);
+                let end = (first + 64).min(h);
+                let rect = Rect::new(area.x0, area.y0 + first as i32, area.x1, area.y0 + end as i32);
+                if let Some(sel) = mask {
+                    if sel.format().channels() != 1 {
+                        return Err("Expected a single-channel selection.".into());
+                    }
+                    if sel.format().sample == SampleType::U8 {
+                        let bytes = sel.try_to_interleaved(rect).map_err(|e| format!("Cannot read the selection. {e}"))?;
+                        coverage.extend_from_slice(&bytes);
+                    } else {
+                        let values = sel.try_read_region(rect).map_err(|e| format!("Cannot read the selection. {e}"))?;
+                        coverage.extend(values.into_iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+                    }
                 } else {
-                    let values = sel.try_read_region(rect).map_err(|e| format!("Cannot read the selection. {e}"))?;
-                    coverage.extend(values.into_iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+                    coverage.resize(w * end, 255);
                 }
-            } else {
-                coverage.resize(w * end, 255);
+                pixels.resize(w * end, [0; 4]);
+                surface.read_rgba8_into(rect, &mut pixels[w * first..]);
             }
-            pixels.resize(w * end, [0; 4]);
-            surface.read_rgba8_into(rect, &mut pixels[w * first..]);
+            surface.region_health(area)?;
+            photocraft_raster::spill::check_since(scratch)?;
         }
-        surface.region_health(area)?;
-        photocraft_raster::spill::check_since(scratch)?;
+        let mut before = Vec::new();
         let mut closeup = None;
         let (touched, replacement, size, rgba) = match operation {
             Operation::Color(pass, grade) => {
-                let output = pass.render_color(w, &pixels, &coverage, paint.as_ref(), grade.as_ref(), cancelled)?;
+                let mut selection = match input.take() {
+                    Some(cached) => cached,
+                    None => Selection::from_rgba8(w, pixels, coverage)?,
+                };
+                let output = selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled)?;
+                before = output.before;
+                if selection.reusable() {
+                    input = Some(selection);
+                }
                 (output.touched, Replacement::Pixels(output.rgb), output.size, output.thumbnail)
             }
             Operation::Repair(mend) => {
@@ -333,7 +349,7 @@ impl Job {
                 (patch.samples.len(), Replacement::Repair(repair), patch.size, patch.thumbnail)
             }
         };
-        Ok(Preview { layer, area, params, request, touched, replacement, size, rgba, closeup })
+        Ok(Preview { layer, area, params, request, touched, replacement, size, rgba, before, closeup, frozen: input })
     }
 }
 
@@ -382,6 +398,8 @@ pub struct Preview {
     params: Value,
     pub size: [usize; 2],
     pub rgba: Vec<u8>,
+    pub before: Vec<u8>,
+    frozen: Option<Selection>,
     pub closeup: Option<([usize; 2], Vec<u8>)>,
 }
 
@@ -485,7 +503,7 @@ impl Enabled {
     }
 
     pub fn start_with(&mut self, s: &Session, p: &Value, values: &[f32]) -> Result<Job> {
-        self.preview = None;
+        let frozen = self.preview.take().and_then(|p| p.frozen.map(|f| (p.area, f)));
         self.pending = None;
         if p.as_object().is_none_or(|fields| {
             fields.keys().any(|key| !matches!(key.as_str(), "detail" | "tone" | "radius" | "strength" | "reach" | "texture" | "strokes" | "brush"))
@@ -538,6 +556,7 @@ impl Enabled {
             bounds: doc.bounds(),
             params: p.clone(),
             operation,
+            frozen,
             surface: surf.clone(),
             selection: doc.selection.clone(),
             brush: brush.clone(),
