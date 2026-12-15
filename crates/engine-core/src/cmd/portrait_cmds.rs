@@ -314,6 +314,7 @@ fn repair_surface(area: Rect, samples: &[Sample], cancellation: &Cancellation) -
 }
 
 pub struct Job {
+    budget: Option<craft_plugin_review::PortraitBudget>,
     gpu_requested: bool,
     layer: LayerId,
     bounds: Rect,
@@ -337,7 +338,8 @@ impl Job {
     }
 
     pub fn render(self) -> std::result::Result<Preview, String> {
-        let Self { layer, bounds, params, operation, frozen, surface, reference, selection, brush, strokes, cancellation, request, gpu_requested } = self;
+        let Self { budget, layer, bounds, params, operation, frozen, surface, reference, selection, brush, strokes, cancellation, request, gpu_requested } =
+            self;
         let cancelled = || cancellation.is_cancelled();
         if cancelled() {
             return Err("Preview cancelled.".into());
@@ -356,6 +358,12 @@ impl Job {
             return Err("The selection is outside the image.".into());
         }
         let (w, h) = (area.width() as usize, area.height() as usize);
+        if let Some(budget) = budget {
+            let estimate = budget.estimate([w as u32, h as u32])?;
+            if !estimate.fits() {
+                return Err(estimate.to_string());
+            }
+        }
         if reference.is_some() && w.checked_mul(h).is_none_or(|n| n > 4_194_304) {
             return Err("Choose a selection with a bounding rectangle of at most 4,194,304 pixels for a reference layer.".into());
         }
@@ -745,6 +753,7 @@ impl Enabled {
         let request = Arc::new(());
         self.pending = Some(request.clone());
         Ok(Job {
+            budget: self.offer.portrait_budget(),
             gpu_requested: false,
             layer,
             bounds: doc.bounds(),
