@@ -36,6 +36,8 @@ Recipe API 1.1 can add a portable brush pack and a bounded vector field. The fie
 
 ### Optical grades
 
+The v15 adapter accepts API 1.35 gradient contours. **TraceLight** follows luminance. **Cutline** follows alpha and adds a halo. **NeonWeave** combines smoothing, isolated edges and two diffusion passes. Set three colors and direction in Studio. After enabling in the editor, adjust gain, threshold and softness. Cutline follows alpha within the approved crop. The boundary of a mask can contribute a contour. Only the selected pixels receive color. The original alpha footprint stays fixed.
+
 The v14 selection adapter accepts API 1.34 Lens and Grain. Try **Porthole** for distortion and colored fringes or **SilverDust** for repeatable grain. The lens center follows the selection crop. Holes in the selection contribute no source color. Alpha is unchanged. Check fine grain on the applied result at actual size, since the dialog magnifies a thumbnail.
 
 An optical Grade receives and returns linear light. The v12 selection adapter supports API 1.32 diffusion. **Aureole** adds light on a perceptual curve, **Firelight** uses linear falloff passes. Both respect masked reads and selection coverage. The higher-depth route remains CPU-only.

@@ -1010,7 +1010,7 @@ impl Session {
     }
 
     pub fn review_portrait(&self) -> std::result::Result<Review, String> {
-        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV14)?;
+        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV15)?;
         let target = target(self, [None; 2], offer.required.optics).map_err(|e| e.to_string())?;
         let space = target.profile.as_ref().map(|p| p.primaries(target.format.sample)).transpose().map_err(|e| e.to_string())?;
         if matches!(offer.settings, Settings::Mend { .. }) {
@@ -1482,7 +1482,20 @@ mod tests {
             optics::{Optics, Pass},
         };
         let mut recipe = Recipe::new("org.example.optics", [1, 0, 0], Settings::Grade { contrast: 1.0, saturation: 1.0, strength: 1.0 }).unwrap();
-        let passes = if version == 5 {
+        let passes = if version == 6 {
+            vec![
+                Pass::Contour {
+                    threshold: 0.05,
+                    softness: 0.1,
+                    gain: 1.4,
+                    colors: [[1., 0.1, 0.], [0.1, 1., 0.2], [0.2, 0.3, 1.]],
+                    vertical: true,
+                    alpha_edges: false,
+                    background: 1.0,
+                },
+                Pass::Bloom { radius: 3, threshold: 0., knee: 0., gain: 0.7, tint: [1.; 3] },
+            ]
+        } else if version == 5 {
             vec![Pass::Lens { bend: 0.16, fringe: 0.31, shade: 0.4 }, Pass::Bloom { radius: 3, threshold: 0., knee: 0., gain: 1.0, tint: [1.; 3] }]
         } else if version == 4 {
             vec![Pass::Diffusion { radius: 8, threshold: 0.2, knee: 0.01, gain: 1.2, tint: [1.0, 0.75, 0.3], perceptual: true }]
@@ -1500,7 +1513,7 @@ mod tests {
 
     #[test]
     fn native_optics_applies_the_staged_samples_and_roundtrips_without_losing_alpha() {
-        for version in [1, 3, 4, 5] {
+        for version in [1, 3, 4, 5, 6] {
             check_staged_optics(version);
         }
     }
@@ -1551,7 +1564,7 @@ mod tests {
 
     #[test]
     fn masked_highlights_cannot_feed_float_bloom_or_appear_in_the_preview() {
-        for version in [1, 3, 4, 5] {
+        for version in [1, 3, 4, 5, 6] {
             check_masked_highlights(version);
         }
     }
