@@ -1010,7 +1010,7 @@ impl Session {
     }
 
     pub fn review_portrait(&self) -> std::result::Result<Review, String> {
-        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV12)?;
+        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV14)?;
         let target = target(self, [None; 2], offer.required.optics).map_err(|e| e.to_string())?;
         let space = target.profile.as_ref().map(|p| p.primaries(target.format.sample)).transpose().map_err(|e| e.to_string())?;
         if matches!(offer.settings, Settings::Mend { .. }) {
@@ -1482,7 +1482,9 @@ mod tests {
             optics::{Optics, Pass},
         };
         let mut recipe = Recipe::new("org.example.optics", [1, 0, 0], Settings::Grade { contrast: 1.0, saturation: 1.0, strength: 1.0 }).unwrap();
-        let passes = if version == 4 {
+        let passes = if version == 5 {
+            vec![Pass::Lens { bend: 0.16, fringe: 0.31, shade: 0.4 }, Pass::Bloom { radius: 3, threshold: 0., knee: 0., gain: 1.0, tint: [1.; 3] }]
+        } else if version == 4 {
             vec![Pass::Diffusion { radius: 8, threshold: 0.2, knee: 0.01, gain: 1.2, tint: [1.0, 0.75, 0.3], perceptual: true }]
         } else if version == 3 {
             vec![
@@ -1498,7 +1500,7 @@ mod tests {
 
     #[test]
     fn native_optics_applies_the_staged_samples_and_roundtrips_without_losing_alpha() {
-        for version in [1, 3, 4] {
+        for version in [1, 3, 4, 5] {
             check_staged_optics(version);
         }
     }
@@ -1549,7 +1551,7 @@ mod tests {
 
     #[test]
     fn masked_highlights_cannot_feed_float_bloom_or_appear_in_the_preview() {
-        for version in [1, 3, 4] {
+        for version in [1, 3, 4, 5] {
             check_masked_highlights(version);
         }
     }
@@ -1597,5 +1599,84 @@ mod tests {
         s.execute("select.all", json!({})).unwrap();
         let err = retouch(&mut s, json!({})).unwrap_err().to_string();
         assert!(err.contains("8-bit RGB"), "{err}");
+    }
+
+    #[test]
+    fn plugin_review_reopens_the_photocraft_template_catalog() {
+        use craft_plugin_review::{Template, reference::Reference};
+        let mut count = 0;
+        let bounds = Rect::new(0, 0, W, H);
+        for item in Template::search("", Some("PhotoCraft")) {
+            let name = item.template.name;
+            eprintln!("PhotoCraft fixture {name}");
+            let recipe = item.template.create("org.example.fixture").unwrap().recipe().unwrap();
+            let mut s = session(8);
+            let target = s.active().unwrap().active_layer.unwrap();
+            s.edit("Test colors", |doc, _| {
+                let surf = doc.layer_mut(target).unwrap().surface_mut().unwrap();
+                for (area, rgba) in [
+                    (Rect::new(4, 4, 14, 11), [1., 1., 1., 1.]),
+                    (Rect::new(19, 6, 31, 17), [0., 0.25, 0.6, 1.]),
+                    (Rect::new(12, 18, 34, 23), [0.9, 0.2, 0.1, 1.]),
+                ] {
+                    surf.fill_rect(area, &photocraft_raster::from_rgba(&surf.format(), rgba));
+                }
+                Ok(())
+            })
+            .unwrap();
+            let mut sources = Vec::new();
+            let mend = item.template.operation == Reference::Mend;
+            if !mend {
+                for (label, color) in [("Red", [1., 0., 0., 1.]), ("Blue", [0., 0., 1., 1.])] {
+                    s.execute("layer.new.layer", json!({"name":label})).unwrap();
+                    s.edit("Donor", |doc, active| {
+                        let surf = doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap();
+                        surf.fill_rect(bounds, &photocraft_raster::from_rgba(&surf.format(), color));
+                        Ok(())
+                    })
+                    .unwrap();
+                    sources.push((s.active().unwrap().active_layer.unwrap(), pixels(&s)));
+                }
+                s.execute("layer.select", json!({"layer":target.0})).unwrap();
+            }
+            s.execute("select.rect", json!({"x":2,"y":2,"width":36,"height":26})).unwrap();
+            let original = pixels(&s);
+            s.import_plugin_for_review(&recipe.pack().unwrap()).unwrap();
+            let mut review = s.review_portrait().unwrap();
+            assert!(!review.package().status.enabled);
+            if review.package().required.reference {
+                review.choose_reference(0).unwrap();
+            }
+            if review.package().required.second_reference {
+                review.choose_second_reference(1).unwrap();
+            }
+            let mut enabled = review.enable(&s).unwrap();
+            let params = if mend { json!({"strokes":[[[18,14,0.9],[20,14,0.8]]]}) } else { json!({}) };
+            let result = enabled.preview(&s, &params).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(original, pixels(&s));
+            if !mend && result.changed == 0 {
+                assert!(enabled.apply(&mut s).is_err());
+                assert_eq!(original, pixels(&s));
+                eprintln!("{name} left the sample unchanged");
+            } else {
+                enabled.apply(&mut s).unwrap();
+                let after = pixels(&s);
+                assert!(original != after, "{name}");
+                let d = s.active().unwrap();
+                let saved = photocraft_format::save_to_bytes(&d.doc, &Default::default()).unwrap();
+                let fresh = photocraft_format::load_from_bytes(&saved).unwrap();
+                assert_eq!(fresh.layer(d.active_layer.unwrap()).unwrap().surface().unwrap().read_region(bounds), after, "{name}");
+                for (id, pixels) in sources {
+                    assert_eq!(fresh.layer(id).unwrap().surface().unwrap().read_region(bounds), pixels);
+                }
+                s.execute("edit.undo", json!({})).unwrap();
+                assert_eq!(pixels(&s), original, "{name}");
+                s.execute("edit.redo", json!({})).unwrap();
+                assert_eq!(pixels(&s), after, "{name}");
+            }
+            count += 1;
+        }
+        eprintln!("PhotoCraft completed {count} template fixtures");
+        assert!(count >= 59);
     }
 }

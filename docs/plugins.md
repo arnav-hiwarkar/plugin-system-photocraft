@@ -36,6 +36,8 @@ Recipe API 1.1 can add a portable brush pack and a bounded vector field. The fie
 
 ### Optical grades
 
+The v14 selection adapter accepts API 1.34 Lens and Grain. Try **Porthole** for distortion and colored fringes or **SilverDust** for repeatable grain. The lens center follows the selection crop. Holes in the selection contribute no source color. Alpha is unchanged. Check fine grain on the applied result at actual size, since the dialog magnifies a thumbnail.
+
 An optical Grade receives and returns linear light. The v12 selection adapter supports API 1.32 diffusion. **Aureole** adds light on a perceptual curve, **Firelight** uses linear falloff passes. Both respect masked reads and selection coverage. The higher-depth route remains CPU-only.
 
 The v10 selection adapter adds API 1.30 soft glow and line screens. **Radiance** gates and diffuses full highlight color. **Telecast** fits 360 lines to the selection’s bounding height. A short selection or small preview averages fine bands, so choose fewer lines in Studio to see distinct stripes on a small crop.
