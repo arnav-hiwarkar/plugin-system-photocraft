@@ -12,6 +12,10 @@ For single-layer Portrait or Grade, turn on **Apply to a new raster copy** befor
 
 Use **Show original pixels** after Preview to compare the same selection at the same scale. Switch back to the result to enable Apply. For a single layer, the input and its last separated low band can be reused for up to 4 × 1024² pixels, at most 32 MiB for these three planes. Changing the blur radius replaces the band. Larger areas use row scratch and release the full input after processing. Reuse ends with this grant.
 
+Portrait and Grade move the last accepted input into the next preview after checking the grant, document, layer, selection and reference generations. A matching crop can reuse up to 16 MiB of approved reference pixels and a brush mask of up to 4 MiB in addition to the three planes. These limits exclude stroke lists, thumbnails, working buffers and the staged layer. A different preset, point, pressure or stroke list rebuilds the whole mask under the kit’s brush budget. A changed stroke-only crop also rebuilds the input. Mend does not retain these inputs.
+
+Each preview still computes the full crop so neighborhood reads, field coordinates and GPU comparisons use the same bounds. When the previous crop covers at most a quarter of the source’s stored tile count, the worker receives the old staging surface with every overlapping tile restored from the source, including missing tiles. Larger crops start from a fresh copy-on-write snapshot. Staging skips gaps between separate runs of tiles and writes only between the first and last changed pixel of each row. Unchanged pixels between two edits on the same row can still be copied. Apply adopts the full-resolution result in one edit.
+
 ## Portrait Retouch
 
 1. Select an area on an unlocked 8-bit RGB pixel layer. For a pressure-painted selection, paint in Quick Mask and exit it first.

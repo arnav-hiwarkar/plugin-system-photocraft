@@ -263,6 +263,7 @@ fn color_surface(mut surface: Surface, area: Rect, output: &ColorOutput, cancell
     if channels < 3 || rgb.len() != width * area.height() as usize {
         return Err("Invalid RGB result.".into());
     }
+    let mut spans = Vec::with_capacity(TILE_SIZE as usize);
     let mut top = area.y0;
     while top < area.y1 {
         if cancellation.is_cancelled() {
@@ -270,19 +271,37 @@ fn color_surface(mut surface: Surface, area: Rect, output: &ColorOutput, cancell
         }
         let bottom = top.saturating_add(TILE_SIZE - top.rem_euclid(TILE_SIZE)).min(area.y1);
         let rows = (top - area.y0) as usize..(bottom - area.y0) as usize;
-        let Some(columns) = output.changed_columns(rows) else {
-            top = bottom;
-            continue;
-        };
-        let rect = Rect::new(area.x0 + columns.start as i32, top, area.x0 + columns.end as i32, bottom);
-        surface
-            .try_write_rows_with(rect, |y, x, dst| {
-                let first = (y - area.y0) as usize * width + (x - area.x0) as usize;
-                for (pixel, color) in dst.chunks_exact_mut(channels).zip(&rgb[first..]) {
-                    pixel[..3].copy_from_slice(color);
-                }
-            })
-            .map_err(|e| format!("Cannot stage the preview. {e}"))?;
+        spans.clear();
+        spans.extend(rows.filter_map(|row| output.changed_columns(row..row + 1)));
+        spans.sort_unstable_by_key(|span| span.start);
+        let tile = |column: usize| (area.x0 + column as i32).div_euclid(TILE_SIZE);
+        let mut pending = spans.iter().peekable();
+        while let Some(span) = pending.next() {
+            let mut end = span.end;
+            while let Some(next) = pending.next_if(|next| tile(next.start) <= tile(end - 1) + 1) {
+                end = end.max(next.end);
+            }
+            if cancellation.is_cancelled() {
+                return Err("Preview cancelled.".into());
+            }
+            let rect = Rect::new(area.x0 + span.start as i32, top, area.x0 + end as i32, bottom);
+            surface
+                .try_write_rows_with(rect, |y, x, dst| {
+                    let row = (y - area.y0) as usize;
+                    let Some(columns) = output.changed_columns(row..row + 1) else { return };
+                    let offset = (x - area.x0) as usize;
+                    let start = offset.max(columns.start);
+                    let stop = (offset + dst.len() / channels).min(columns.end);
+                    if start >= stop {
+                        return;
+                    }
+                    let pixels = &mut dst[(start - offset) * channels..(stop - offset) * channels];
+                    for (pixel, color) in pixels.chunks_exact_mut(channels).zip(&rgb[row * width + start..]) {
+                        pixel[..3].copy_from_slice(color);
+                    }
+                })
+                .map_err(|e| format!("Cannot stage the preview. {e}"))?;
+        }
         top = bottom;
     }
     surface.region_health(area)?;
@@ -374,6 +393,13 @@ struct Frozen {
     area: Rect,
     input: Selection,
     donors: Vec<ReferencePreview>,
+    paint: Option<Paint>,
+}
+
+struct Paint {
+    brush: craft_brush_pack::Brush,
+    strokes: Vec<Vec<StrokePoint>>,
+    mask: craft_brush_pack::Mask,
 }
 
 fn staging_surface(source: &Surface, previous: Option<(Rect, Replacement)>) -> Result<Surface> {
@@ -461,14 +487,16 @@ impl Job {
             Operation::Color(pass, _) => pass.admit(w, h)?,
             Operation::Repair(mend) => mend.admit(w, h)?,
         }
-        let paint = if strokes.is_empty() {
+        let (mut input, mut donors, previous_paint) = match frozen {
+            Some(cached) => (Some(cached.input), cached.donors, cached.paint),
+            None => (None, Vec::new(), None),
+        };
+        let mut paint = if strokes.is_empty() {
             None
+        } else if let Some(previous) = previous_paint.filter(|p| p.brush == brush && p.strokes == strokes) {
+            Some(previous.mask)
         } else {
             Some(brush.coverage_until(w, h, &strokes, [area.x0 as f32, area.y0 as f32], cancelled).map_err(|e| brush_refusal(e).to_string())?)
-        };
-        let (mut input, mut donors) = match frozen {
-            Some(cached) => (Some(cached.input), cached.donors),
-            None => (None, Vec::new()),
         };
         let mut coverage = Vec::new();
         let mut pixels = Vec::new();
@@ -599,13 +627,17 @@ impl Job {
                 if let Some(point) = strokes.last().and_then(|stroke| stroke.last()) {
                     closeup = comparison(area, &pixels, &coverage, &patch.samples, *point);
                 }
-                drop((pixels, coverage, paint));
+                drop((pixels, coverage, paint.take()));
                 let repair = repair_surface(area, &patch.samples, &cancellation)?;
                 photocraft_raster::spill::check_since(scratch)?;
                 (patch.samples.len(), patch.samples.len(), Replacement::Repair(repair), patch.size, patch.thumbnail)
             }
         };
-        Ok(Preview { layer, area, params, request, touched, changed, replacement, size, rgba, before, closeup, frozen: input, backend, parity, donors })
+        if cancelled() {
+            return Err("Preview cancelled.".into());
+        }
+        let paint = paint.filter(|_| input.is_some()).map(|mask| Paint { brush, strokes, mask });
+        Ok(Preview { layer, area, params, request, touched, changed, replacement, size, rgba, before, closeup, frozen: input, paint, backend, parity, donors })
     }
 }
 
@@ -667,6 +699,7 @@ pub struct Preview {
     pub rgba: Vec<u8>,
     pub before: Vec<u8>,
     frozen: Option<Selection>,
+    paint: Option<Paint>,
     pub closeup: Option<([usize; 2], Vec<u8>)>,
 }
 
@@ -890,10 +923,10 @@ impl Enabled {
         }
         let (frozen, previous_surface) =
             match previous {
-                Some(Preview { area, frozen, donors, replacement, .. }) => {
+                Some(Preview { area, frozen, donors, replacement, paint, .. }) => {
                     let frozen = frozen
                         .filter(|_| doc.selection.is_some() || stroke_bounds(&req.strokes).intersect(&current.bounds) == area)
-                        .map(|input| Frozen { area, input, donors });
+                        .map(|input| Frozen { area, input, donors, paint });
                     (frozen, Some((area, replacement)))
                 }
                 None => (None, None),
