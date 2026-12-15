@@ -4,7 +4,7 @@ use craft_plugin_lab::{
     portrait::{Output as ColorOutput, Pass, Selection},
 };
 use craft_plugin_review::{Adapter, BoundProgram, Cancellation, Grant, Offer, reference::Reference};
-pub use craft_plugin_review::{Control, PreviewTask, Settings};
+pub use craft_plugin_review::{Control, PreviewTask, Settings, control_widget};
 use photocraft_color::{ColorMode, SampleType};
 use photocraft_doc::{BlendMode, DocId, Layer, LayerContent, LayerId, PixelFormat};
 use photocraft_geom::{Rect, TILE_SIZE, TileCoord};
@@ -521,7 +521,7 @@ impl Session {
     }
 
     pub fn review_portrait(&self) -> std::result::Result<Review, String> {
-        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV2)?;
+        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV3)?;
         let target = target(self).map_err(|e| e.to_string())?;
         if matches!(offer.settings, Settings::Mend { .. }) {
             flat_target(self, target.layer).map_err(|e| e.to_string())?;

@@ -157,7 +157,7 @@ impl Portrait {
                         .inner
                     });
                     for (control, value) in enabled.package_controls().iter().zip(&mut self.values) {
-                        self.dirty |= ui.add(egui::Slider::new(value, control.min..=control.max).text(control.label.as_str())).changed();
+                        self.dirty |= photocraft_engine::portrait_cmds::control_widget!(ui, control, value);
                     }
                 });
             }
