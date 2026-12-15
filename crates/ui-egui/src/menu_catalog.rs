@@ -657,6 +657,8 @@ pub static CATALOG: &[(&[&str], &str, Option<&str>, &str)] = &[
     (&["Filter", "Other"], "Maximum…", None, "filter.other.maximum"),
     (&["Filter", "Other"], "Minimum…", None, "filter.other.minimum"),
     (&["Filter", "Other"], "Offset…", None, "filter.other.offset"),
+    (&["Filter"], "---", None, "---"),
+    (&["Filter", "Plugins"], "Portrait Retouch…", None, "filter.plugins.portraitRetouch"),
     (&["View", "Proof Setup"], "Custom…", None, "view.proofSetup.custom"),
     (&["View", "Proof Setup"], "---", None, "---"),
     (&["View", "Proof Setup"], "Working CMYK", None, "view.proofSetup.workingCmyk"),
