@@ -57,6 +57,8 @@ struct Portrait {
     error: Option<String>,
     running: Option<PreviewTask<Preview>>,
     extent: [f32; 4],
+    zoom: u8,
+    pan: egui::Vec2,
     brushes: Vec<String>,
     values: Vec<f32>,
     grade: Option<f32>,
@@ -187,8 +189,12 @@ impl Portrait {
                 ui.strong(tl!("Output to a new copy. Original will be hidden."));
             }
             if self.running.is_some() {
-                ui.label(tl!("Rendering a private preview… Cancel to discard it."));
+                ui.label(tl!("Rendering a private preview…"));
                 ui.spinner();
+                if ui.button(tl!("Stop preview")).clicked() {
+                    self.running = None;
+                    self.preview_error(ui.ctx(), tl!("Preview stopped. Adjust settings or preview again.").into());
+                }
                 return;
             }
             if let Some(enabled) = &self.enabled
@@ -219,8 +225,12 @@ impl Portrait {
                         })
                         .inner
                     });
-                    for (control, value) in enabled.package_controls().iter().zip(&mut self.values) {
-                        self.dirty |= photocraft_engine::portrait_cmds::control_widget!(ui, control, value);
+                    for (index, control) in enabled.package_controls().iter().enumerate() {
+                        if enabled.package().control_visible(index, &self.values)
+                            && let Some(value) = self.values.get_mut(index)
+                        {
+                            self.dirty |= ui.push_id(index, |ui| photocraft_engine::portrait_cmds::control_widget!(ui, control, value)).inner;
+                        }
                     }
                 });
             }
@@ -255,6 +265,9 @@ impl Portrait {
                 self.dirty = true;
             }
             if self.preview.is_some() {
+                if self.error.is_some() && self.dirty {
+                    ui.strong(tl!("Previous preview · Apply unavailable"));
+                }
                 if let Some(report) = &self.report {
                     let status = ui.label(report);
                     if std::mem::take(&mut self.reveal) {
@@ -272,6 +285,20 @@ impl Portrait {
                     });
                 }
                 self.paint_mask(ui);
+                if !self.dirty && self.repair.is_none() {
+                    if self.changed == 0 {
+                        ui.label(if self.copy {
+                            tl!("No color changes. Apply will create an identical copy.")
+                        } else {
+                            tl!("No color changes. Adjust the controls and preview again.")
+                        });
+                    } else {
+                        ui.label(format!("{} {}", tl!("Changed pixels"), self.changed));
+                    }
+                }
+                if self.dirty && ui.button(tl!("Update preview")).clicked() {
+                    self.action = Some(Action::Preview);
+                }
                 if self.dirty {
                     ui.label(tl!("Preview again to see the new settings and brush mask."));
                 }
@@ -286,7 +313,13 @@ impl Portrait {
     }
 
     fn paint_mask(&mut self, ui: &mut egui::Ui) {
-        let points = self.enabled.as_ref().map(|enabled| Control::points(enabled.package_controls())).unwrap_or_default();
+        let Some(enabled) = &self.enabled else { return };
+        let mut points = Control::points(enabled.package_controls());
+        points.retain(|point| [point.x, point.y].into_iter().all(|axis| enabled.package().control_visible(axis, &self.values)));
+        if self.point.is_some_and(|x| !points.iter().any(|point| point.x == x)) {
+            self.point = None;
+            self.moving = false;
+        }
         if !points.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(tl!("Preview tool"));
@@ -294,9 +327,9 @@ impl Portrait {
                     self.point = None;
                     self.moving = false;
                 }
-                for (index, point) in points.iter().enumerate() {
-                    if ui.selectable_label(self.point == Some(index), point.label.as_str()).clicked() {
-                        self.point = Some(index);
+                for point in &points {
+                    if ui.selectable_label(self.point == Some(point.x), point.label.as_str()).clicked() {
+                        self.point = Some(point.x);
                         self.drawing = false;
                         self.inspect = false;
                         self.show_before = false;
@@ -305,7 +338,7 @@ impl Portrait {
                 }
             });
         }
-        let handle = self.point.and_then(|index| points.get(index));
+        let handle = points.iter().find(|point| self.point == Some(point.x));
         if let Some(point) = handle {
             ui.label(format!("{} · {}", point.label, tl!("Click or drag to position. Release to preview. You can also use the X and Y sliders.")));
             if let Ok([x, y]) = self.values.get_disjoint_mut([point.x, point.y]) {
@@ -333,15 +366,13 @@ impl Portrait {
                     self.brush = (self.brush + 1) % self.brushes.len();
                     self.dirty |= !self.strokes.is_empty();
                 }
-                if !self.strokes.is_empty() {
-                    if ui.button(tl!("Undo stroke")).clicked() {
-                        self.strokes.pop();
-                        self.dirty = true;
-                    }
-                    if ui.button(tl!("Clear strokes")).clicked() {
-                        self.strokes.clear();
-                        self.dirty = true;
-                    }
+                if ui.add_enabled(!self.strokes.is_empty(), egui::Button::new(tl!("Undo stroke"))).clicked() {
+                    self.strokes.pop();
+                    self.dirty = true;
+                }
+                if ui.add_enabled(!self.strokes.is_empty(), egui::Button::new(tl!("Clear strokes"))).clicked() {
+                    self.strokes.clear();
+                    self.dirty = true;
                 }
             });
             if self.repair.is_some() {
@@ -350,24 +381,12 @@ impl Portrait {
                 ui.label(tl!("Paint on the preview to limit the effect to your strokes."));
             }
         }
-        if !self.dirty && self.repair.is_none() && self.preview.is_some() {
-            if self.changed == 0 {
-                ui.label(if self.copy {
-                    tl!("No color changes. Apply will create an identical copy.")
-                } else {
-                    tl!("No color changes. Adjust the controls and preview again.")
-                });
-            } else {
-                ui.label(format!("{} {}", tl!("Changed pixels"), self.changed));
-            }
-        }
         if handle.is_none()
-            && !self.dirty
             && let Some(closeup) = &mut self.closeup
         {
             let label = if self.repair.is_some() { tl!("Compare the last stroke up close") } else { tl!("Compare the strongest change up close") };
-            ui.checkbox(&mut self.inspect, label);
-            if self.inspect {
+            ui.add_enabled(!self.dirty, egui::Checkbox::new(&mut self.inspect, label));
+            if self.inspect && !self.dirty {
                 self.show_before = false;
                 ui.label(tl!("Before (left) and after (right)"));
                 let closeup = closeup.texture(ui.ctx(), "Plugin comparison", egui::TextureOptions::NEAREST);
@@ -379,19 +398,51 @@ impl Portrait {
         if handle.is_none() && self.before.is_some() {
             ui.checkbox(&mut self.show_before, tl!("Show original pixels"));
         }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tl!("Preview zoom"));
+            for (level, label) in [(0, tl!("Fit")), (1, "2×"), (2, "4×"), (3, "8×")] {
+                ui.selectable_value(&mut self.zoom, level, label);
+            }
+            if self.zoom > 0 && ui.button(tl!("Center view")).clicked() {
+                self.pan = egui::Vec2::ZERO;
+            }
+        });
+        if self.zoom > 0 {
+            ui.add(egui::Slider::new(&mut self.pan.x, -100.0..=100.0).text(tl!("Pan horizontally")).suffix("%"));
+            ui.add(egui::Slider::new(&mut self.pan.y, -100.0..=100.0).text(tl!("Pan vertically")).suffix("%"));
+        }
         let original =
             if self.show_before { self.before.as_mut().map(|image| image.texture(ui.ctx(), "Plugin source", egui::TextureOptions::LINEAR)) } else { None };
         let Some(texture) = original.as_ref().or(self.preview.as_ref()) else { return };
-        let response =
-            ui.add(egui::Image::from_texture(texture).max_size(egui::vec2(380.0, 244.0)).sense(egui::Sense::click_and_drag()).alt_text(if handle.is_some() {
-                tl!("Position the selected control on the preview.")
-            } else {
-                tl!("Retouched layer. Paint here to mask the effect.")
-            }));
-        let rect = response.rect;
+        let [left, top, width, height] = self.extent;
+        let extent = egui::vec2(width, height);
+        let zoom = 2.0_f32.powi(i32::from(self.zoom));
+        let span = extent / zoom;
+        let offset = (extent - span) * (egui::Vec2::splat(0.5) + self.pan / 200.0);
+        let step = (width.max(height) / 384.0).ceil();
+        let sample_uv = |p: egui::Vec2| ((p - egui::Vec2::splat(0.5)) / step + egui::Vec2::splat(0.5)) / texture.size_vec2();
+        let uv = egui::Rect::from_min_max(sample_uv(offset).to_pos2(), sample_uv(offset + span).to_pos2());
+        let fit = (ui.available_width().min(380.0) / width).min(244.0 / height);
+        let response = ui.add(
+            egui::Image::from_texture(texture)
+                .uv(uv)
+                .maintain_aspect_ratio(false)
+                .fit_to_exact_size(extent * fit)
+                .sense(egui::Sense::click_and_drag())
+                .alt_text(if handle.is_some() {
+                    tl!("Position the selected control on the preview.")
+                } else {
+                    tl!("Selected pixels. Paint here to mask the effect.")
+                }),
+        );
+        let view = response.rect;
+        if !view.is_positive() {
+            return;
+        }
+        let rect = egui::Rect::from_min_size(view.min - offset / span * view.size(), view.size() * zoom);
+        let painter = ui.painter_at(view);
         if let Some(point) = handle {
             let theme = crate::theme::Tokens::get(ui.ctx());
-            let painter = ui.painter();
             for other in points.iter().filter(|other| other.x != point.x) {
                 if let (Some(x), Some(y)) = (self.values.get(other.x), self.values.get(other.y)) {
                     let center = rect.min + egui::vec2(*x * rect.width(), *y * rect.height());
@@ -407,6 +458,8 @@ impl Portrait {
                 && rect.is_positive()
                 && let Some(pos) = response.interact_pointer_pos()
             {
+                self.dirty = true;
+                let pos = view.clamp(pos);
                 *x = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
                 *y = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
             }
@@ -421,9 +474,8 @@ impl Portrait {
             painter.circle_filled(center, 2.5, theme.accent);
             return;
         }
-        let [left, top, width, height] = self.extent;
-        let position = response.interact_pointer_pos().filter(|p| rect.contains(*p));
-        if response.is_pointer_button_down_on()
+        let position = response.interact_pointer_pos().filter(|p| view.contains(*p));
+        if (response.is_pointer_button_down_on() || response.clicked())
             && let Some(point) = position
         {
             if !self.drawing {
@@ -432,7 +484,6 @@ impl Portrait {
                     return;
                 }
                 self.strokes.push(Vec::new());
-                self.drawing = true;
             }
             let x = left + (point.x - rect.left()) * width / rect.width();
             let y = top + (point.y - rect.top()) * height / rect.height();
@@ -446,6 +497,7 @@ impl Portrait {
                     self.error = Some(tl!("Stroke limit reached. Lift and start another stroke.").into());
                 }
             }
+            self.drawing = response.is_pointer_button_down_on();
         } else {
             self.drawing = false;
         }
@@ -454,13 +506,25 @@ impl Portrait {
             let color = ui.visuals().selection.stroke.color;
             for stroke in &self.strokes {
                 if let Some(p) = stroke.first() {
-                    ui.painter().circle_filled(to_screen(p), 2.0, color);
+                    painter.circle_filled(to_screen(p), 2.0, color);
                 }
                 if stroke.len() > 1 {
-                    ui.painter().add(egui::Shape::line(stroke.iter().map(to_screen).collect(), egui::Stroke::new(1.5, color)));
+                    painter.add(egui::Shape::line(stroke.iter().map(to_screen).collect(), egui::Stroke::new(1.5, color)));
                 }
             }
         }
+    }
+
+    fn preview_error(&mut self, ctx: &egui::Context, error: String) {
+        announce(ctx, error.clone(), Politeness::Polite);
+        self.report = None;
+        self.reveal = true;
+        self.dirty = true;
+        self.drawing = false;
+        self.moving = false;
+        self.inspect = false;
+        self.show_before = false;
+        self.error = Some(error);
     }
 
     fn ready(&self) -> bool {
@@ -665,7 +729,10 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if let Some(enabled) = &dialog.enabled
         && let Err(e) = enabled.controls(&app.session)
     {
-        dialog.imported(Err(e.to_string()));
+        let error = e.to_string();
+        announce(ctx, error.clone(), Politeness::Polite);
+        dialog.imported(Err(error));
+        dialog.reveal = true;
         ctx.request_repaint();
         return;
     }
@@ -674,10 +741,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         let Some(outcome) = rx.poll() else { return };
         dialog.running = None;
         if let Err(e) = outcome.and_then(|preview| dialog.completed(&app.session, ctx, preview)) {
-            announce(ctx, e.clone(), Politeness::Polite);
-            dialog.report = None;
-            dialog.reveal = true;
-            dialog.error = Some(e);
+            dialog.preview_error(ctx, e);
         }
         ctx.request_repaint();
         return;
@@ -709,9 +773,12 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     if let Err(e) = dialog.update(&mut app.session, ctx, action) {
-        announce(ctx, e.clone(), Politeness::Polite);
-        dialog.report = None;
-        dialog.reveal = true;
-        dialog.error = Some(e);
+        if dialog.enabled.is_some() {
+            dialog.preview_error(ctx, e);
+        } else {
+            announce(ctx, e.clone(), Politeness::Polite);
+            dialog.imported(Err(e));
+            dialog.reveal = true;
+        }
     }
 }
