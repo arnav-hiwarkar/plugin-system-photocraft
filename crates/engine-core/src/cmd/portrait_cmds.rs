@@ -1417,6 +1417,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn both_donors_are_required_and_only_the_approved_target_changes() {
+        use craft_plugin_review::recipe::{Field, Node, Recipe};
+        let mut s = session(8);
+        let target = s.active().unwrap().active_layer.unwrap();
+        let mut donors = Vec::new();
+        for (name, rgba) in [("Red", [1.0, 0.0, 0.0, 1.0]), ("Blue", [0.0, 0.0, 1.0, 1.0])] {
+            s.execute("layer.new.layer", json!({"name":name})).unwrap();
+            s.edit("Fill donor", |doc, active| {
+                let surf = doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap();
+                surf.fill_rect(Rect::new(0, 0, W, H), &photocraft_raster::from_rgba(&surf.format(), rgba));
+                Ok(())
+            })
+            .unwrap();
+            donors.push((s.active().unwrap().active_layer.unwrap(), pixels(&s)));
+        }
+        s.execute("layer.select", json!({"layer":target.0})).unwrap();
+        s.execute("select.rect", json!({"x":6,"y":4,"width":20,"height":18})).unwrap();
+        let original = pixels(&s);
+        let mut recipe = Recipe::new("org.example.pair", [1, 0, 0], Settings::Portrait { radius: 1, detail_gain: 1.0, tone_gain: 1.0 }).unwrap();
+        recipe.field = Some(Field { version: 12, nodes: vec![Node::Reference, Node::SecondReference, Node::Constant([0.5; 3]), Node::Mix(0, 1, 2)] });
+        s.import_plugin_for_review(&recipe.pack().unwrap()).unwrap();
+        assert!(s.review_portrait().unwrap().enable(&s).is_err());
+        let mut missing = s.review_portrait().unwrap();
+        missing.choose_reference(0).unwrap();
+        assert!(missing.choose_second_reference(0).is_err());
+        assert!(missing.enable(&s).is_err());
+        let mut reviewed = s.review_portrait().unwrap();
+        reviewed.choose_reference(0).unwrap();
+        reviewed.choose_second_reference(1).unwrap();
+        let mut enabled = reviewed.enable(&s).unwrap();
+        let stale = enabled.start(&s, &json!({})).unwrap().render().unwrap();
+        let job = enabled.start(&s, &json!({})).unwrap();
+        assert!(enabled.accept(&s, stale).is_err());
+        let current = job.with_gpu_comparison().render().unwrap();
+        assert_eq!(current.donors.len(), 2);
+        enabled.accept(&s, current).unwrap();
+        assert_eq!(pixels(&s), original);
+        enabled.apply(&mut s).unwrap();
+        let result = pixels(&s);
+        let channels = stride(&result);
+        for (i, (a, b)) in original.chunks_exact(channels).zip(result.chunks_exact(channels)).enumerate() {
+            let x = i % W as usize;
+            let y = i / W as usize;
+            if (6..26).contains(&x) && (4..22).contains(&y) {
+                assert!(b[1] == 0.0 && (b[0] - 0.5).abs() < 0.005 && (b[2] - 0.5).abs() < 0.005, "{x} {y} {b:?}");
+            } else {
+                assert_eq!(a, b, "outside {x} {y}");
+            }
+            assert_eq!(&a[3..], &b[3..]);
+        }
+        for (id, expected) in donors {
+            let donor = s.active().unwrap().doc.layer(id).unwrap().surface().unwrap();
+            assert_eq!(donor.read_region(Rect::new(0, 0, W, H)), expected);
+        }
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(pixels(&s), original);
+    }
+
     fn optical_package() -> Vec<u8> {
         use craft_plugin_review::recipe::{
             Recipe,
