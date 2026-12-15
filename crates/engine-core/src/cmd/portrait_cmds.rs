@@ -370,6 +370,23 @@ fn reference_preview(pixels: &[[u8; 4]], width: usize, height: usize) -> Referen
     ReferencePreview { size, rgba }
 }
 
+struct Frozen {
+    area: Rect,
+    input: Selection,
+    donors: Vec<ReferencePreview>,
+}
+
+fn staging_surface(source: &Surface, previous: Option<(Rect, Replacement)>) -> Result<Surface> {
+    if let Some((area, Replacement::Pixels(mut staged))) = previous
+        && area.tile_count() <= source.tile_count() as u64 / 4
+    {
+        drop(staged.try_take_tiles(area).map_err(|e| refuse(format!("Cannot reset the preview. {e}")))?);
+        staged.put_tiles(area.tiles().filter_map(|key| source.tile(key).map(|tile| (key, Arc::clone(tile)))));
+        return Ok(staged);
+    }
+    Ok(source.clone())
+}
+
 pub struct Job {
     budget: Option<craft_plugin_review::PortraitBudget>,
     mode: RenderMode,
@@ -377,9 +394,10 @@ pub struct Job {
     bounds: Rect,
     params: Value,
     operation: Operation,
-    frozen: Option<(Rect, Selection, Vec<ReferencePreview>)>,
+    frozen: Option<Frozen>,
     surface: Surface,
     references: [Option<Surface>; 2],
+    donor_count: usize,
     selection: Option<Surface>,
     brush: craft_brush_pack::Brush,
     strokes: Vec<Vec<StrokePoint>>,
@@ -406,19 +424,21 @@ impl Job {
     }
 
     pub fn render(self) -> std::result::Result<Preview, String> {
-        let Self { budget, layer, bounds, params, operation, frozen, surface, references, selection, brush, strokes, cancellation, request, mode } = self;
+        let Self { budget, layer, bounds, params, operation, frozen, surface, references, donor_count, selection, brush, strokes, cancellation, request, mode } =
+            self;
         let cancelled = || cancellation.is_cancelled();
         if cancelled() {
             return Err("Preview cancelled.".into());
         }
         let scratch = photocraft_raster::spill::read_error_generation();
         let solid = selection.as_ref().and_then(Surface::known_solid_selection);
-        let wanted = match &selection {
-            Some(sel) => {
+        let wanted = match (&frozen, &selection) {
+            (Some(cached), _) => cached.area,
+            (None, Some(sel)) => {
                 sel.scratch_health()?;
                 solid.unwrap_or_else(|| sel.content_bounds())
             }
-            None => stroke_bounds(&strokes),
+            (None, None) => stroke_bounds(&strokes),
         };
         let area = wanted.intersect(&bounds);
         if area.is_empty() {
@@ -431,10 +451,10 @@ impl Job {
                 return Err(estimate.to_string());
             }
         }
-        if references[1].is_some() && w.checked_mul(h).is_none_or(|n| n > 2_097_152) {
+        if donor_count == 2 && w.checked_mul(h).is_none_or(|n| n > 2_097_152) {
             return Err("Choose a selection with a bounding rectangle of at most 2,097,152 pixels for two reference layers.".into());
         }
-        if references[0].is_some() && w.checked_mul(h).is_none_or(|n| n > 4_194_304) {
+        if donor_count > 0 && w.checked_mul(h).is_none_or(|n| n > 4_194_304) {
             return Err("Choose a selection with a bounding rectangle of at most 4,194,304 pixels for a reference layer.".into());
         }
         match &operation {
@@ -447,8 +467,8 @@ impl Job {
             Some(brush.coverage_until(w, h, &strokes, [area.x0 as f32, area.y0 as f32], cancelled).map_err(|e| brush_refusal(e).to_string())?)
         };
         let (mut input, mut donors) = match frozen {
-            Some((previous, input, donors)) if previous == area && matches!(&operation, Operation::Color(..)) => (Some(input), donors),
-            _ => (None, Vec::new()),
+            Some(cached) => (Some(cached.input), cached.donors),
+            None => (None, Vec::new()),
         };
         let mut coverage = Vec::new();
         let mut pixels = Vec::new();
@@ -822,7 +842,7 @@ impl Enabled {
     }
 
     pub fn start_with(&mut self, s: &Session, p: &Value, values: &[f32]) -> Result<Job> {
-        let frozen = self.preview.take().and_then(|p| p.frozen.map(|f| (p.area, f, p.donors)));
+        let previous = self.preview.take();
         self.pending = None;
         if p.as_object().is_none_or(|fields| {
             fields.keys().any(|key| !matches!(key.as_str(), "detail" | "tone" | "radius" | "strength" | "reach" | "texture" | "strokes" | "brush"))
@@ -868,12 +888,37 @@ impl Enabled {
         if format.mode != ColorMode::Rgb || format.sample != SampleType::U8 {
             return Err(refuse(format!("\"{name}\" does not hold 8-bit RGB pixels")));
         }
+        let (frozen, previous_surface) =
+            match previous {
+                Some(Preview { area, frozen, donors, replacement, .. }) => {
+                    let frozen = frozen
+                        .filter(|_| doc.selection.is_some() || stroke_bounds(&req.strokes).intersect(&current.bounds) == area)
+                        .map(|input| Frozen { area, input, donors });
+                    (frozen, Some((area, replacement)))
+                }
+                None => (None, None),
+            };
+        let selection = if let Some(cached) = &frozen {
+            if let Some(mask) = &doc.selection {
+                mask.scratch_health().map_err(refuse)?;
+            }
+            surf.region_health(cached.area).map_err(refuse)?;
+            None
+        } else {
+            doc.selection.clone()
+        };
         let mut references = [None, None];
         for (source, id) in references.iter_mut().zip(self.references) {
             if let Some(id) = id {
-                *source = Some(plain_rgb(doc.layer(id).ok_or(EngineError::NoLayer(id))?)?.clone());
+                let donor = plain_rgb(doc.layer(id).ok_or(EngineError::NoLayer(id))?)?;
+                if let Some(cached) = &frozen {
+                    donor.region_health(cached.area).map_err(refuse)?;
+                } else {
+                    *source = Some(donor.clone());
+                }
             }
         }
+        let surface = staging_surface(surf, previous_surface)?;
         let request = Arc::new(());
         self.pending = Some(request.clone());
         Ok(Job {
@@ -884,9 +929,10 @@ impl Enabled {
             params: p.clone(),
             operation,
             frozen,
-            surface: surf.clone(),
+            surface,
             references,
-            selection: doc.selection.clone(),
+            donor_count: self.references.iter().flatten().count(),
+            selection,
             brush: brush.clone(),
             strokes: req.strokes,
             cancellation: self.grant.cancellation(),
