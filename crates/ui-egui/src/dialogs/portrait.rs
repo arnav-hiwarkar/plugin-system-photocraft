@@ -1,7 +1,7 @@
 use craft::ui::contract::Bind;
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
-use photocraft_engine::portrait_cmds::{Enabled, Preview, Review};
+use photocraft_engine::portrait_cmds::{Enabled, Preview, PreviewTask, Review};
 use serde_json::json;
 
 use crate::PhotocraftApp;
@@ -24,7 +24,7 @@ struct Portrait {
     tone: f32,
     preview: Option<egui::TextureHandle>,
     error: Option<String>,
-    running: Option<std::sync::mpsc::Receiver<Result<Preview, String>>>,
+    running: Option<PreviewTask<Preview>>,
     extent: [f32; 4],
     brushes: Vec<String>,
     brush: usize,
@@ -214,21 +214,8 @@ impl Portrait {
                 let enabled = self.enabled.as_mut().ok_or("Enable Portrait first.")?;
                 let params = json!({"radius":self.radius,"detail":self.detail,"tone":self.tone,"strokes":self.strokes,"brush":self.brushes.get(self.brush)});
                 let job = enabled.start(session, &params).map_err(|e| e.to_string())?;
-                #[cfg(target_arch = "wasm32")]
-                self.completed(session, ctx, job.render()?)?;
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                    let wake = ctx.clone();
-                    std::thread::Builder::new()
-                        .name("portrait-preview".into())
-                        .spawn(move || {
-                            let _ = tx.send(job.render());
-                            wake.request_repaint();
-                        })
-                        .map_err(|e| e.to_string())?;
-                    self.running = Some(rx);
-                }
+                let wake = ctx.clone();
+                self.running = Some(PreviewTask::start(move || job.render(), move || wake.request_repaint())?);
             }
         }
         Ok(())
@@ -281,11 +268,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     dialog.pressure = app.stylus.pressure();
     if let Some(rx) = &dialog.running {
-        let outcome = match rx.try_recv() {
-            Ok(outcome) => outcome,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(tl!("The preview worker stopped. Preview again.").into()),
-        };
+        let Some(outcome) = rx.poll() else { return };
         dialog.running = None;
         if let Err(e) = outcome.and_then(|preview| dialog.completed(&app.session, ctx, preview)) {
             dialog.error = Some(e);

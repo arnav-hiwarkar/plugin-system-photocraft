@@ -1,5 +1,6 @@
 use craft_brush_pack::{EXAMPLE_PACK, Pack, StrokePoint};
 use craft_plugin_lab::portrait::Pass;
+pub use craft_plugin_review::PreviewTask;
 use craft_plugin_review::{Cancellation, Capabilities, Grant, Offer, Settings, reference::Reference};
 use photocraft_color::{ColorMode, SampleType};
 use photocraft_doc::{DocId, LayerContent, LayerId};
@@ -176,13 +177,26 @@ pub struct Job {
     pass: Pass,
     pixels: Vec<[u8; 4]>,
     coverage: Vec<u8>,
+    brush: craft_brush_pack::Brush,
+    strokes: Vec<Vec<StrokePoint>>,
     cancellation: Cancellation,
     request: Arc<()>,
 }
 
 impl Job {
     pub fn render(self) -> std::result::Result<Preview, String> {
-        let Self { layer, area, params, pass, pixels, coverage, cancellation, request } = self;
+        let Self { layer, area, params, pass, pixels, mut coverage, brush, strokes, cancellation, request } = self;
+        if cancellation.is_cancelled() {
+            return Err("Preview cancelled.".into());
+        }
+        let (w, h) = (area.width() as usize, area.height() as usize);
+        if !strokes.is_empty() {
+            let mask = brush.coverage(w, h, &strokes, [area.x0 as f32, area.y0 as f32]).map_err(|e| brush_refusal(e).to_string())?;
+            for (c, m) in coverage.iter_mut().zip(mask.data()) {
+                *c = ((u16::from(*c) * u16::from(*m) + 127) / 255) as u8;
+            }
+        }
+
         let output = pass.render(area.width() as usize, &pixels, &coverage, || cancellation.is_cancelled())?;
         Ok(Preview { layer, area, params, request, touched: output.touched, rgb: output.rgb, size: output.size, rgba: output.thumbnail })
     }
@@ -309,7 +323,7 @@ impl Enabled {
         }
         let (w, h) = (w as usize, h as usize);
         pass.admit(w, h).map_err(refuse)?;
-        let mut cover: Vec<u8> = match selection {
+        let cover: Vec<u8> = match selection {
             Some(sel) => sel
                 .try_read_region(area)
                 .map_err(|e| refuse(format!("cannot read the selection. {e}")))?
@@ -318,12 +332,6 @@ impl Enabled {
                 .collect(),
             None => vec![255; w * h],
         };
-        if !req.strokes.is_empty() {
-            let mask = brush.coverage(w, h, &req.strokes, [area.x0 as f32, area.y0 as f32]).map_err(brush_refusal)?;
-            for (c, m) in cover.iter_mut().zip(mask.data()) {
-                *c = ((u16::from(*c) * u16::from(*m) + 127) / 255) as u8;
-            }
-        }
         let l = doc.layer(layer).ok_or(EngineError::NoLayer(layer))?;
         let name = &l.name;
         let LayerContent::Raster(surf) = &l.content else {
@@ -341,7 +349,18 @@ impl Enabled {
         photocraft_raster::spill::check_since(scratch).map_err(refuse)?;
         let request = Arc::new(());
         self.pending = Some(request.clone());
-        Ok(Job { layer, area, params: p.clone(), pass, pixels: rgba, coverage: cover, cancellation: self.grant.cancellation(), request })
+        Ok(Job {
+            layer,
+            area,
+            params: p.clone(),
+            pass,
+            pixels: rgba,
+            coverage: cover,
+            brush: brush.clone(),
+            strokes: req.strokes,
+            cancellation: self.grant.cancellation(),
+            request,
+        })
     }
 
     pub fn apply(self, s: &mut Session) -> Result<Value> {
