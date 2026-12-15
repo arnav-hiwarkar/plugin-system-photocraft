@@ -12,9 +12,13 @@ For single-layer Portrait or Grade, turn on **Apply to a new raster copy** befor
 
 Use **Show original pixels** after Preview to compare the same selection at the same scale. Switch back to the result to enable Apply. For a single layer, the input and its last separated low band can be reused for up to 4 × 1024² pixels, at most 32 MiB for these three planes. Changing the blur radius replaces the band. Larger areas use row scratch and release the full input after processing. Reuse ends with this grant.
 
-Portrait and Grade move the last accepted input into the next preview after checking the grant, document, layer, selection and reference generations. A matching crop can reuse up to 16 MiB of approved reference pixels and a brush mask of up to 4 MiB in addition to the three planes. These limits exclude stroke lists, thumbnails, working buffers and the staged layer. A different preset, point, pressure or stroke list rebuilds the whole mask under the kit’s brush budget. A changed stroke-only crop also rebuilds the input. Mend does not retain these inputs.
+Portrait and Grade move the last accepted input into the next preview after checking the grant, document, layer, selection and reference generations. A matching crop can reuse up to 16 MiB of approved reference pixels and a brush mask of up to 4 MiB in addition to the three planes. These limits exclude stroke lists, thumbnails, working buffers and the staged layer. A different preset, point, pressure or stroke list rebuilds the whole mask under the kit’s brush budget. A changed stroke-only crop also rebuilds the input. Mend can retain source pixels and selection coverage for up to 1,048,576 pixels.
 
-Each preview still computes the full crop so neighborhood reads, field coordinates and GPU comparisons use the same bounds. When the previous crop covers at most a quarter of the source’s stored tile count, the worker receives the old staging surface with every overlapping tile restored from the source, including missing tiles. Larger crops start from a fresh copy-on-write snapshot. Staging skips gaps between separate runs of tiles and writes only between the first and last changed pixel of each row. Unchanged pixels between two edits on the same row can still be copied. Apply adopts the full-resolution result in one edit.
+Each preview computes the full crop so neighborhood reads, field coordinates and GPU comparisons use the same bounds. The worker stages changed tiles privately. Apply rechecks the grant and merges those tiles into the full-resolution layer or its copy in one edit.
+
+**Preview zoom** magnifies the sampled thumbnail up to 8×. Use the two pan sliders to reach the edges, **Center view** to recenter or **Fit** to see the whole selection. The original and result share the same view. Zooming and panning leave the render, mask and point values untouched. Use the close-up comparison to inspect full-resolution samples.
+
+On desktop, **Stop preview** discards the pending result and keeps the controls and strokes. After stopping or a render error, adjust the settings and choose **Preview** again. A previous thumbnail can still guide edits. Apply stays disabled until a new preview succeeds. **Cancel** closes the dialog and ends consent.
 
 ## Portrait Retouch
 
@@ -30,9 +34,15 @@ Recipe API 1.25 supports up to 16 controls with section headings and hints. Scro
 Recipe API 1.1 can add a portable brush pack and a bounded vector field. The field changes color after the detail and tone controls, before coverage. On desktop, the worker reads immutable layer and selection snapshots in bands. It checks for cancellation between bands, dabs and output rows. The worker stages native tiles privately. Apply adopts that surface after rechecking the target. Actions recording excludes this single-use edit. The web build processes a preview synchronously. Direct calls to `filter.plugins.portraitRetouch` cannot grant consent or repeat an edit. A native host can use `Session::review_portrait` after importing bytes, present the offer, and call `Review::enable` on explicit consent. `Enabled::preview` also accepts `strokes` (lists of `[x, y, pressure]` points in document pixels) and a `brush` name from `Enabled::brushes`. Strokes are clipped to any selection. `Enabled::apply` consumes the preview and grant.
 
 
+### Optical grades
+
+An optical Grade runs ordered passes in linear light on the selected RGB8 target. Review shows the resolved color space. An embedded profile must parse and match sRGB or Display P3 under the editor’s color comparison. For an untagged document choose built-in sRGB or Display P3 as the RGB working space. A file-based working space is unavailable for untagged optics. Changing the embedded profile or switching the untagged working space requires fresh review.
+
+Keep the selection bounds between 2 and 8,192 pixels on each side and at most 9,437,184 pixels in total. Package budgets can further limit the area. No reference layers are read. Pixels with zero combined selection and paint coverage supply no color to the optical passes. Partial coverage blends the result with the source. Layer opacity and pixel alpha stay intact.
+
 ### Preview a Portrait field or Grade on the GPU
 
-Desktop builds with the optional `plugin-gpu` feature show **Try GPU for preview** after you enable Grade or a Portrait package with a color field. It starts unchecked. Choose **Preview** after changing it. **Last preview** reports CPU, GPU or CPU fallback for the displayed result. Apply uses that staged result. Importing another package clears the choice.
+Desktop builds with the optional `plugin-gpu` feature show **Try GPU for preview** after you enable Grade (including optics) or a Portrait package with a color field. It starts unchecked. Choose **Preview** after changing it. **Last preview** reports CPU, GPU or CPU fallback for the displayed result. Apply uses that staged result. Importing another package clears the choice.
 
 Every successful GPU preview is checked against the same full-resolution selection, references, settings and brush mask on CPU. Any different RGB byte switches both preview and Apply to CPU. The default comparison stops at the first mismatch. Select **Show detailed GPU differences** to count all differing pixels and report the largest RGB channel difference. This experimental mode incurs both rendering costs. Larger selections than 2,097,152 pixels by bounding rectangle use CPU alone. A GPU fallback without a comparison does not establish a match.
 
@@ -57,6 +67,8 @@ After **Preview**, choose the point name under **Preview tool**. Click to place 
 For fine positioning, use the **Move 1 px** buttons with a pointer or keyboard. Each step moves the ring by one full-resolution pixel, stopping at the selection bounds. The readout measures from the top-left of those bounds. Make several adjustments, then choose **Preview** once.
 
 Authors can expose a point with two continuous sliders named `Center X` and `Center Y`, both ranging from 0 to 1. Use a shared name before the space and axis letter for each pair. X increases to the right and Y increases downward across the selection bounds. The upper-left corner is (0, 0) and the lower-right is (1, 1). The ring, sliders, variations and reset all use the same two values.
+
+Conditional controls use the current scalar values, including changes from variations and reset. Hidden values keep their original slots in the package. A point appears only while both axes are visible. Hiding the active point returns the tool to **Paint mask**. Showing another point leaves its coordinates unchanged.
 
 ## Portable color grades
 
