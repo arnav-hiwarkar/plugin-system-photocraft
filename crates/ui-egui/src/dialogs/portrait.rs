@@ -555,7 +555,7 @@ impl Portrait {
                     job
                 };
                 let wake = ctx.clone();
-                self.running = Some(PreviewTask::start(move || job.render(), move || wake.request_repaint())?);
+                self.running = Some(PreviewTask::start_interruptible(move |stop| job.render_interruptible(stop), move || wake.request_repaint())?);
             }
         }
         Ok(())

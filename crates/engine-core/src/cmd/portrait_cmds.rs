@@ -456,6 +456,11 @@ impl Job {
         job
     }
 
+    pub fn render_interruptible(mut self, stop: Arc<std::sync::atomic::AtomicBool>) -> std::result::Result<Preview, String> {
+        self.cancellation = self.cancellation.for_request(stop)?;
+        self.render()
+    }
+
     pub fn render(self) -> std::result::Result<Preview, String> {
         let Self { budget, layer, bounds, params, operation, frozen, surface, references, donor_count, selection, brush, strokes, cancellation, request, mode } =
             self;
