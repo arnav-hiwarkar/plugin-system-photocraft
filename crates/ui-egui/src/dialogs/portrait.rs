@@ -1,7 +1,7 @@
 use craft::ui::contract::Bind;
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
-use photocraft_engine::portrait_cmds::{Enabled, Preview, PreviewTask, Review, Settings};
+use photocraft_engine::portrait_cmds::{Control, Enabled, Preview, PreviewTask, Review, Settings};
 use serde_json::json;
 
 use crate::PhotocraftApp;
@@ -43,6 +43,8 @@ struct Portrait {
     brush: usize,
     pressure: f32,
     drawing: bool,
+    point: Option<usize>,
+    moving: bool,
     strokes: Vec<Vec<[f32; 3]>>,
     dirty: bool,
 }
@@ -220,29 +222,53 @@ impl Portrait {
     }
 
     fn paint_mask(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tl!("Brush"));
-            if let Some(name) = self.brushes.get(self.brush)
-                && ui.button(name.as_str()).on_hover_text(tl!("Next preset for all strokes")).clicked()
-            {
-                self.brush = (self.brush + 1) % self.brushes.len();
-                self.dirty |= !self.strokes.is_empty();
-            }
-            if !self.strokes.is_empty() {
-                if ui.button(tl!("Undo stroke")).clicked() {
-                    self.strokes.pop();
-                    self.dirty = true;
+        let points = self.enabled.as_ref().map(|enabled| Control::points(enabled.package_controls())).unwrap_or_default();
+        if !points.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tl!("Preview tool"));
+                if ui.add_enabled(self.point.is_some(), egui::Button::new(tl!("Paint mask"))).clicked() {
+                    self.point = None;
+                    self.moving = false;
                 }
-                if ui.button(tl!("Clear strokes")).clicked() {
-                    self.strokes.clear();
-                    self.dirty = true;
+                for (index, point) in points.iter().enumerate() {
+                    if ui.add_enabled(self.point != Some(index), egui::Button::new(point.label.as_str())).clicked() {
+                        self.point = Some(index);
+                        self.drawing = false;
+                        self.inspect = false;
+                        self.show_before = false;
+                        self.moving = false;
+                    }
                 }
-            }
-        });
-        if self.repair.is_some() {
-            ui.label(tl!("Paint only the damage. Leave clean pixels around it."));
+            });
+        }
+        let handle = self.point.and_then(|index| points.get(index));
+        if let Some(point) = handle {
+            ui.label(format!("{} · {}", point.label, tl!("Click or drag to position. Release to preview. You can also use the X and Y sliders.")));
         } else {
-            ui.label(tl!("Paint on the preview to limit the effect to your strokes."));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tl!("Brush"));
+                if let Some(name) = self.brushes.get(self.brush)
+                    && ui.button(name.as_str()).on_hover_text(tl!("Next preset for all strokes")).clicked()
+                {
+                    self.brush = (self.brush + 1) % self.brushes.len();
+                    self.dirty |= !self.strokes.is_empty();
+                }
+                if !self.strokes.is_empty() {
+                    if ui.button(tl!("Undo stroke")).clicked() {
+                        self.strokes.pop();
+                        self.dirty = true;
+                    }
+                    if ui.button(tl!("Clear strokes")).clicked() {
+                        self.strokes.clear();
+                        self.dirty = true;
+                    }
+                }
+            });
+            if self.repair.is_some() {
+                ui.label(tl!("Paint only the damage. Leave clean pixels around it."));
+            } else {
+                ui.label(tl!("Paint on the preview to limit the effect to your strokes."));
+            }
         }
         if !self.dirty && self.repair.is_none() && self.preview.is_some() {
             if self.changed == 0 {
@@ -255,7 +281,8 @@ impl Portrait {
                 ui.label(format!("{} {}", tl!("Changed pixels"), self.changed));
             }
         }
-        if !self.dirty
+        if handle.is_none()
+            && !self.dirty
             && let Some(closeup) = &self.closeup
         {
             let label = if self.repair.is_some() { tl!("Compare the last stroke up close") } else { tl!("Compare the strongest change up close") };
@@ -268,17 +295,42 @@ impl Portrait {
                 return;
             }
         }
-        if self.before.is_some() {
+        if handle.is_none() && self.before.is_some() {
             ui.checkbox(&mut self.show_before, tl!("Show original pixels"));
         }
         let Some(texture) = (if self.show_before { self.before.as_ref() } else { self.preview.as_ref() }) else { return };
-        let response = ui.add(
-            egui::Image::from_texture(texture)
-                .max_size(egui::vec2(380.0, 244.0))
-                .sense(egui::Sense::click_and_drag())
-                .alt_text(tl!("Retouched layer. Paint here to mask the effect.")),
-        );
+        let response =
+            ui.add(egui::Image::from_texture(texture).max_size(egui::vec2(380.0, 244.0)).sense(egui::Sense::click_and_drag()).alt_text(if handle.is_some() {
+                tl!("Position the selected control on the preview.")
+            } else {
+                tl!("Retouched layer. Paint here to mask the effect.")
+            }));
         let rect = response.rect;
+        if let Some(point) = handle {
+            let Ok([x, y]) = self.values.get_disjoint_mut([point.x, point.y]) else { return };
+            let down = response.is_pointer_button_down_on();
+            let released = self.moving && !down;
+            let clicked = response.clicked() && response.interact_pointer_pos().is_some();
+            if (down || released || clicked)
+                && rect.is_positive()
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                *x = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                *y = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+            }
+            self.moving = down;
+            if released || clicked {
+                self.dirty = true;
+                self.action = Some(Action::Preview);
+            }
+            let center = rect.min + egui::vec2(*x * rect.width(), *y * rect.height());
+            let theme = crate::theme::Tokens::get(ui.ctx());
+            let painter = ui.painter();
+            painter.circle_stroke(center, 7.0, egui::Stroke::new(4.0, theme.field));
+            painter.circle_stroke(center, 7.0, egui::Stroke::new(2.0, theme.text));
+            painter.circle_filled(center, 2.5, theme.accent);
+            return;
+        }
         let [left, top, width, height] = self.extent;
         let position = response.interact_pointer_pos().filter(|p| rect.contains(*p));
         if response.is_pointer_button_down_on()
@@ -323,6 +375,7 @@ impl Portrait {
 
     fn ready(&self) -> bool {
         !self.show_before
+            && !self.moving
             && self.preview.is_some()
             && (self.copy || self.changed > 0)
             && (self.repair.is_none() || !self.strokes.is_empty())
