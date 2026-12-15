@@ -753,11 +753,18 @@ impl Surface {
 
     /// Reads a region as encoded interleaved bytes with fallible allocation.
     pub fn try_to_interleaved(&self, r: Rect) -> Result<Vec<u8>, AllocationError> {
+        let mut out = Vec::new();
+        self.try_append_interleaved(r, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn try_append_interleaved(&self, r: Rect, out: &mut Vec<u8>) -> Result<(), AllocationError> {
         let bpp = self.format.bytes_per_pixel();
         let len = (r.width() as usize).checked_mul(r.height() as usize).and_then(|n| n.checked_mul(bpp)).ok_or(AllocationError::SizeOverflow)?;
-        let mut out = Vec::new();
+        let start = out.len();
+        let end = start.checked_add(len).ok_or(AllocationError::SizeOverflow)?;
         out.try_reserve_exact(len).map_err(|_| AllocationError::NotEnoughMemory { bytes: len })?;
-        out.resize(len, 0);
+        out.resize(end, 0);
         let w = r.width() as usize;
         let zero_default = self.default_pixel.iter().all(|&b| b == 0);
         for tc in r.tiles() {
@@ -766,14 +773,18 @@ impl Surface {
             if tile.is_none() && zero_default {
                 continue;
             }
+            let bytes = tile.map(|t| t.try_bytes()).transpose().map_err(|e| {
+                out.truncate(start);
+                AllocationError::ScratchRead(e)
+            })?;
             let tr = tc.rect().intersect(&r);
             let span = tr.width() as usize * bpp;
             for y in tr.y0..tr.y1 {
-                let dst = (((y - r.y0) as usize) * w + (tr.x0 - r.x0) as usize) * bpp;
-                match tile {
+                let dst = start + (((y - r.y0) as usize) * w + (tr.x0 - r.x0) as usize) * bpp;
+                match bytes.as_deref() {
                     Some(t) => {
                         let src = (((y - tc.ty * TILE_SIZE) as usize) * TILE_SIZE as usize + (tr.x0 - tc.tx * TILE_SIZE) as usize) * bpp;
-                        out[dst..dst + span].copy_from_slice(&t.try_bytes().map_err(AllocationError::ScratchRead)?[src..src + span]);
+                        out[dst..dst + span].copy_from_slice(&t[src..src + span]);
                     }
                     None => {
                         for px in out[dst..dst + span].chunks_exact_mut(bpp) {
@@ -783,7 +794,7 @@ impl Surface {
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Transparent/zero surface.
@@ -825,6 +836,14 @@ impl Surface {
     }
     pub fn tile(&self, c: TileCoord) -> Option<&Arc<Tile>> {
         self.tiles.get(&c)
+    }
+    pub fn snapshot_tiles(&self, area: Rect) -> Self {
+        let tiles = if area.tile_count() <= self.tiles.len() as u64 {
+            area.tiles().filter_map(|key| self.tile(key).map(|tile| (key, Arc::clone(tile)))).collect()
+        } else {
+            self.tiles.iter().filter(|(key, _)| !key.rect().intersect(&area).is_empty()).map(|(&key, tile)| (key, Arc::clone(tile))).collect()
+        };
+        Self { generation: unassigned_generation(), known_solid_selection: None, format: self.format, default_pixel: self.default_pixel.clone(), tiles }
     }
     pub fn default_pixel(&self) -> Vec<f32> {
         decode_pixel(&self.format, &self.default_pixel)

@@ -256,7 +256,8 @@ fn copy_target(s: &Session, id: LayerId) -> Result<()> {
     Ok(())
 }
 
-fn color_surface(mut surface: Surface, area: Rect, output: &ColorOutput, cancellation: &Cancellation) -> std::result::Result<Surface, String> {
+fn color_surface(source: &Surface, area: Rect, output: &ColorOutput, cancellation: &Cancellation) -> std::result::Result<Surface, String> {
+    let mut surface = source.snapshot_tiles(Rect::EMPTY);
     let rgb = &output.rgb;
     let channels = surface.format().channels();
     let width = area.width() as usize;
@@ -285,6 +286,7 @@ fn color_surface(mut surface: Surface, area: Rect, output: &ColorOutput, cancell
                 return Err("Preview cancelled.".into());
             }
             let rect = Rect::new(area.x0 + span.start as i32, top, area.x0 + end as i32, bottom);
+            surface.put_tiles(rect.tiles().filter_map(|key| source.tile(key).map(|tile| (key, Arc::clone(tile)))));
             surface
                 .try_write_rows_with(rect, |y, x, dst| {
                     let row = (y - area.y0) as usize;
@@ -409,17 +411,6 @@ struct Paint {
     mask: craft_brush_pack::Mask,
 }
 
-fn staging_surface(source: &Surface, previous: Option<(Rect, Replacement)>) -> Result<Surface> {
-    if let Some((area, Replacement::Pixels(mut staged))) = previous
-        && area.tile_count() <= source.tile_count() as u64 / 4
-    {
-        drop(staged.try_take_tiles(area).map_err(|e| refuse(format!("Cannot reset the preview. {e}")))?);
-        staged.put_tiles(area.tiles().filter_map(|key| source.tile(key).map(|tile| (key, Arc::clone(tile)))));
-        return Ok(staged);
-    }
-    Ok(source.clone())
-}
-
 pub struct Job {
     budget: Option<craft_plugin_review::PortraitBudget>,
     mode: RenderMode,
@@ -432,6 +423,7 @@ pub struct Job {
     references: [Option<Surface>; 2],
     donor_count: usize,
     selection: Option<Surface>,
+    solid: Option<Rect>,
     brush: craft_brush_pack::Brush,
     strokes: Vec<Vec<StrokePoint>>,
     cancellation: Cancellation,
@@ -462,21 +454,36 @@ impl Job {
     }
 
     pub fn render(self) -> std::result::Result<Preview, String> {
-        let Self { budget, layer, bounds, params, operation, frozen, surface, references, donor_count, selection, brush, strokes, cancellation, request, mode } =
-            self;
+        let Self {
+            budget,
+            layer,
+            bounds,
+            params,
+            operation,
+            frozen,
+            surface,
+            references,
+            donor_count,
+            selection,
+            solid,
+            brush,
+            strokes,
+            cancellation,
+            request,
+            mode,
+        } = self;
         let cancelled = || cancellation.is_cancelled();
         if cancelled() {
             return Err("Preview cancelled.".into());
         }
         let scratch = photocraft_raster::spill::read_error_generation();
-        let solid = selection.as_ref().and_then(Surface::known_solid_selection);
         let wanted = match (&frozen, &selection) {
             (Some(cached), _) => cached.area,
             (None, Some(sel)) => {
                 sel.scratch_health()?;
-                solid.unwrap_or_else(|| sel.content_bounds())
+                sel.content_bounds()
             }
-            (None, None) => stroke_bounds(&strokes),
+            (None, None) => solid.unwrap_or_else(|| stroke_bounds(&strokes)),
         };
         let area = wanted.intersect(&bounds);
         if area.is_empty() {
@@ -520,7 +527,7 @@ impl Job {
             for samples in samples.iter_mut().flatten() {
                 samples.try_reserve_exact(w * h).map_err(|_| memory)?;
             }
-            let mask = selection.as_ref().filter(|_| solid.is_none());
+            let mask = selection.as_ref();
             for first in (0..h).step_by(64) {
                 if cancelled() {
                     return Err("Preview cancelled.".into());
@@ -532,8 +539,7 @@ impl Job {
                         return Err("Expected a single-channel selection.".into());
                     }
                     if sel.format().sample == SampleType::U8 {
-                        let bytes = sel.try_to_interleaved(rect).map_err(|e| format!("Cannot read the selection. {e}"))?;
-                        coverage.extend_from_slice(&bytes);
+                        sel.try_append_interleaved(rect, &mut coverage).map_err(|e| format!("Cannot read the selection. {e}"))?;
                     } else {
                         let values = sel.try_read_region(rect).map_err(|e| format!("Cannot read the selection. {e}"))?;
                         coverage.extend(values.into_iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
@@ -571,6 +577,7 @@ impl Job {
             source.region_health(area)?;
             photocraft_raster::spill::check_since(scratch)?;
         }
+        drop((selection, references));
         let mut before = Vec::new();
         let mut backend = PreviewBackend::Cpu;
         let mut parity = None;
@@ -629,12 +636,13 @@ impl Job {
                 if selection.reusable() {
                     input = Some(selection);
                 }
-                let staged = color_surface(surface, area, &output, &cancellation)?;
+                let staged = color_surface(&surface, area, &output, &cancellation)?;
                 before = output.before;
                 photocraft_raster::spill::check_since(scratch)?;
                 (output.touched, output.changed, Replacement::Pixels(staged), output.size, output.thumbnail)
             }
             Operation::Repair(mend) => {
+                drop(surface);
                 let patch = mend.render(w, &pixels, &coverage, paint.as_ref(), cancelled)?;
                 if let Some(point) = strokes.last().and_then(|stroke| stroke.last()) {
                     closeup = comparison(area, &pixels, &coverage, &patch.samples, *point);
@@ -933,16 +941,15 @@ impl Enabled {
         if format.mode != ColorMode::Rgb || format.sample != SampleType::U8 {
             return Err(refuse(format!("\"{name}\" does not hold 8-bit RGB pixels")));
         }
-        let (frozen, previous_surface) =
-            match previous {
-                Some(Preview { area, frozen, donors, replacement, paint, .. }) => {
-                    let frozen = frozen
-                        .filter(|_| doc.selection.is_some() || stroke_bounds(&req.strokes).intersect(&current.bounds) == area)
-                        .map(|input| Frozen { area, input, donors, paint });
-                    (frozen, Some((area, replacement)))
-                }
-                None => (None, None),
-            };
+        let frozen = previous.and_then(|Preview { area, frozen, donors, paint, .. }| {
+            frozen.filter(|_| doc.selection.is_some() || stroke_bounds(&req.strokes).intersect(&current.bounds) == area).map(|input| Frozen {
+                area,
+                input,
+                donors,
+                paint,
+            })
+        });
+        let solid = doc.selection.as_ref().and_then(Surface::known_solid_selection);
         let selection = if let Some(cached) = &frozen {
             if let Some(mask) = &doc.selection {
                 mask.scratch_health().map_err(refuse)?;
@@ -950,8 +957,14 @@ impl Enabled {
             surf.region_health(cached.area).map_err(refuse)?;
             None
         } else {
-            doc.selection.clone()
+            doc.selection.as_ref().filter(|_| solid.is_none()).cloned()
         };
+        let region = frozen
+            .as_ref()
+            .map(|cached| cached.area)
+            .or(solid)
+            .unwrap_or_else(|| selection.as_ref().map_or_else(|| stroke_bounds(&req.strokes), Surface::tile_bounds))
+            .intersect(&current.bounds);
         let mut references = [None, None];
         for (source, id) in references.iter_mut().zip(self.references) {
             if let Some(id) = id {
@@ -959,11 +972,11 @@ impl Enabled {
                 if let Some(cached) = &frozen {
                     donor.region_health(cached.area).map_err(refuse)?;
                 } else {
-                    *source = Some(donor.clone());
+                    *source = Some(donor.snapshot_tiles(region));
                 }
             }
         }
-        let surface = staging_surface(surf, previous_surface)?;
+        let surface = surf.snapshot_tiles(region);
         let request = Arc::new(());
         self.pending = Some(request.clone());
         Ok(Job {
@@ -978,6 +991,7 @@ impl Enabled {
             references,
             donor_count: self.references.iter().flatten().count(),
             selection,
+            solid,
             brush: brush.clone(),
             strokes: req.strokes,
             cancellation: self.grant.cancellation(),
@@ -1032,9 +1046,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         (Settings::Grade { .. }, Replacement::Pixels(surface)) => ("Color Grade", surface),
         _ => return Err(refuse("preview does not match the reviewed operation")),
     };
+    let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+    plain_rgb(doc.layer(layer).ok_or(EngineError::NoLayer(layer))?)?.region_health(area).map_err(refuse)?;
     staged.region_health(area).map_err(refuse)?;
     for id in references.into_iter().flatten() {
-        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
         plain_rgb(doc.layer(id).ok_or(EngineError::NoLayer(id))?)?.region_health(area).map_err(refuse)?;
     }
     if copy {
@@ -1042,16 +1057,19 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     }
     grant.finish(&s.plugin_review, &current).map_err(refuse)?;
     s.edit(label, move |doc, active| {
+        let tiles = staged.tiles().map(|(&key, tile)| (key, Arc::clone(tile)));
         let destination = if copy {
             let source = doc.layer_mut(layer).ok_or(EngineError::NoLayer(layer))?;
+            let mut result = plain_rgb(source)?.clone();
+            result.put_tiles(tiles);
             source.visible = false;
             let name = format!("{} · {label}", source.name);
-            let id = doc.insert_above(Some(layer), Layer::new(name, LayerContent::Raster(staged)));
+            let id = doc.insert_above(Some(layer), Layer::new(name, LayerContent::Raster(result)));
             *active = Some(id);
             id
         } else {
             let surf = doc.layer_mut(layer).and_then(|l| l.surface_mut()).ok_or(EngineError::NoLayer(layer))?;
-            *surf = staged;
+            surf.put_tiles(tiles);
             layer
         };
         Ok(json!({ "layer": destination.0, "area": [area.x0, area.y0, area.x1, area.y1], "maskedPixels": touched, "changedPixels": changed }))
