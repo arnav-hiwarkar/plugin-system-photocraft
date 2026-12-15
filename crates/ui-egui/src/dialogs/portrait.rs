@@ -28,6 +28,8 @@ struct Portrait {
     before: Option<egui::TextureHandle>,
     show_before: bool,
     copy: bool,
+    reference: Option<usize>,
+    scope: Option<String>,
     error: Option<String>,
     running: Option<PreviewTask<Preview>>,
     extent: [f32; 4],
@@ -103,7 +105,24 @@ impl Portrait {
                 if offer.required.pressure {
                     ui.label(tl!("Uses pen pressure while you paint the preview mask."));
                 }
-                if review.can_copy() {
+                if offer.required.reference {
+                    ui.strong(tl!("Read and write only the selected pixels on the target above."));
+                    ui.label(tl!("Choose a read-only reference for the same selection. Maximum selection bounds are 4,194,304 pixels."));
+                    if review.references().next().is_none() {
+                        ui.label(tl!("No other eligible layer. Add a visible top-level RGB8 Normal pixel layer at full opacity without masks, clipping or styles and import again."));
+                    } else {
+                        egui::ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
+                            for (index, label) in review.references().enumerate() {
+                                if ui.button(label).clicked() {
+                                    self.reference = Some(index);
+                                }
+                            }
+                        });
+                        if let Some(label) = self.reference.and_then(|index| review.references().nth(index)) {
+                            ui.strong(format!("{}  {label}", tl!("Read only")));
+                        }
+                    }
+                } else if review.can_copy() {
                     ui.checkbox(&mut self.copy, tl!("Apply to a new raster copy"));
                     if self.copy {
                         ui.label(tl!("Apply creates a corrected layer above this one and hides the original. Undo restores the original."));
@@ -113,12 +132,16 @@ impl Portrait {
                 } else if !matches!(offer.settings, Settings::Mend { .. }) {
                     ui.label(tl!("Apply changes the selected layer. A new copy requires a visible unlinked top-level Normal layer without clipping, masks or styles at full opacity."));
                 }
-                if ui.button(tl!("Enable for this selection")).clicked() {
+                let ready = !offer.required.reference || self.reference.is_some();
+                if ui.add_enabled(ready, egui::Button::new(tl!("Enable for this selection"))).clicked() {
                     self.action = Some(Action::Enable);
                 }
             }
         } else {
             ui.label(tl!("Enabled for this selection only"));
+            if let Some(scope) = &self.scope {
+                ui.label(scope.as_str());
+            }
             if self.copy {
                 ui.strong(tl!("Output to a new copy. Original will be hidden."));
             }
@@ -336,9 +359,14 @@ impl Portrait {
             Action::Grade => self.imported(session.import_bundled_grade()),
             Action::Bundle => self.imported(session.import_bundled_portrait()),
             Action::Enable => {
-                let review = self.review.take().ok_or("Import a Portrait, Mend or Grade package first.")?;
+                let mut review = self.review.take().ok_or("Import a Portrait, Mend or Grade package first.")?;
                 if session.active().is_none_or(|d| d.doc.selection.is_none()) {
                     return Err(tl!("Select an area and import again.").into());
+                }
+                if let Some(index) = self.reference {
+                    review.choose_reference(index).map_err(|e| e.to_string())?;
+                    let label = review.references().nth(index).ok_or("Choose a listed reference layer.")?;
+                    self.scope = Some(format!("{}  {}\n{}  {label}", tl!("Read and write"), review.label, tl!("Read only")));
                 }
                 let enabled = review.enable_for(session, self.copy).map_err(|e| e.to_string())?;
                 match enabled.controls(session).map_err(|e| e.to_string())? {

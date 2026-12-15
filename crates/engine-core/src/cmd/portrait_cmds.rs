@@ -145,13 +145,37 @@ struct Target {
     active_changes: u64,
     pixels: u64,
     selection: Option<u64>,
+    reference: Option<(LayerId, u64)>,
 }
 
-fn target(s: &Session) -> Result<Target> {
+fn plain_rgb(layer: &Layer) -> Result<&Surface> {
+    if let LayerContent::Raster(surface) = &layer.content
+        && surface.format().mode == ColorMode::Rgb
+        && surface.format().sample == SampleType::U8
+    {
+        return Ok(surface);
+    }
+    Err(refuse("Choose a plain 8-bit RGB pixel layer."))
+}
+
+fn target(s: &Session, reference: Option<LayerId>) -> Result<Target> {
     enabled(s).map_err(refuse)?;
     let d = s.active().ok_or(EngineError::NoDocument)?;
     let layer = crate::active_layer_of(s).map_err(refuse)?;
+    let reference = if let Some(id) = reference {
+        if id == layer.id {
+            return Err(refuse("Choose a different reference layer."));
+        }
+        flat_target(s, layer.id)?;
+        plain_rgb(layer)?;
+        flat_target(s, id)?;
+        let source = d.doc.layer(id).ok_or(EngineError::NoLayer(id))?;
+        Some((id, plain_rgb(source)?.generation()))
+    } else {
+        None
+    };
     Ok(Target {
+        reference,
         doc: d.doc.id,
         layer: layer.id,
         bounds: d.doc.bounds(),
@@ -167,10 +191,12 @@ pub struct Review {
     target: Target,
     pub label: String,
     copy_allowed: bool,
+    references: Vec<(LayerId, u64, String)>,
 }
 
 pub struct Enabled {
     grant: Grant<Target>,
+    reference: Option<LayerId>,
     preview: Option<Preview>,
     pending: Option<Arc<()>>,
     pack: Pack,
@@ -193,26 +219,27 @@ fn flat_target(s: &Session, id: LayerId) -> Result<()> {
     let Some(index) = doc.layers.iter().position(|layer| layer.id == id) else {
         return Err(refuse("Choose a layer outside groups and frames"));
     };
-    let layer = &doc.layers[index];
-    if doc.selection.is_none()
-        || !layer.visible
-        || layer.clipped
-        || doc.layers.get(index + 1).is_some_and(|above| above.clipped)
-        || layer.mask.is_some()
-        || layer.vector_mask.is_some()
-        || layer.frame.is_some()
-        || layer.video.is_some()
-        || layer.blend != BlendMode::Normal
-        || layer.opacity != 1.0
-        || layer.fill_opacity != 1.0
-        || layer.excluded_channels != 0
-        || layer.blend_if != Default::default()
-        || layer.advanced != Default::default()
-        || (layer.effects.enabled && !layer.effects.items.is_empty())
-    {
+    if doc.selection.is_none() || !plain_visible(&doc.layers[index], doc.layers.get(index + 1)) {
         return Err(refuse("Choose a selection on a visible, unmasked Normal pixel layer at full opacity, without clipping or layer styles"));
     }
     Ok(())
+}
+
+fn plain_visible(layer: &Layer, above: Option<&Layer>) -> bool {
+    layer.visible
+        && !layer.clipped
+        && !above.is_some_and(|above| above.clipped)
+        && layer.mask.is_none()
+        && layer.vector_mask.is_none()
+        && layer.frame.is_none()
+        && layer.video.is_none()
+        && layer.blend == BlendMode::Normal
+        && layer.opacity == 1.0
+        && layer.fill_opacity == 1.0
+        && layer.excluded_channels == 0
+        && layer.blend_if == Default::default()
+        && layer.advanced == Default::default()
+        && !(layer.effects.enabled && !layer.effects.items.is_empty())
 }
 
 fn copy_target(s: &Session, id: LayerId) -> Result<()> {
@@ -293,6 +320,7 @@ pub struct Job {
     operation: Operation,
     frozen: Option<(Rect, Selection)>,
     surface: Surface,
+    reference: Option<Surface>,
     selection: Option<Surface>,
     brush: craft_brush_pack::Brush,
     strokes: Vec<Vec<StrokePoint>>,
@@ -302,7 +330,7 @@ pub struct Job {
 
 impl Job {
     pub fn render(self) -> std::result::Result<Preview, String> {
-        let Self { layer, bounds, params, operation, frozen, surface, selection, brush, strokes, cancellation, request } = self;
+        let Self { layer, bounds, params, operation, frozen, surface, reference, selection, brush, strokes, cancellation, request } = self;
         let cancelled = || cancellation.is_cancelled();
         if cancelled() {
             return Err("Preview cancelled.".into());
@@ -321,6 +349,9 @@ impl Job {
             return Err("The selection is outside the image.".into());
         }
         let (w, h) = (area.width() as usize, area.height() as usize);
+        if reference.is_some() && w.checked_mul(h).is_none_or(|n| n > 4_194_304) {
+            return Err("Choose a selection with a bounding rectangle of at most 4,194,304 pixels for a reference layer.".into());
+        }
         match &operation {
             Operation::Color(pass, _) => pass.admit(w, h)?,
             Operation::Repair(mend) => mend.admit(w, h)?,
@@ -336,10 +367,14 @@ impl Job {
         };
         let mut coverage = Vec::new();
         let mut pixels = Vec::new();
+        let mut samples = Vec::new();
         if input.is_none() {
             let memory = "Not enough memory for a private preview. Choose a smaller area.";
             coverage.try_reserve_exact(w * h).map_err(|_| memory)?;
             pixels.try_reserve_exact(w * h).map_err(|_| memory)?;
+            if reference.is_some() {
+                samples.try_reserve_exact(w * h).map_err(|_| memory)?;
+            }
             let mask = selection.as_ref().filter(|_| solid.is_none());
             for first in (0..h).step_by(64) {
                 if cancelled() {
@@ -363,8 +398,22 @@ impl Job {
                 }
                 pixels.resize(w * end, [0; 4]);
                 surface.read_rgba8_into(rect, &mut pixels[w * first..]);
+                if let Some(source) = &reference {
+                    samples.resize(w * end, [0; 4]);
+                    let band = &mut samples[w * first..];
+                    source.read_rgba8_into(rect, band);
+                    for (sample, &weight) in band.iter_mut().zip(&coverage[w * first..]) {
+                        if weight == 0 || sample[3] == 0 {
+                            *sample = [0; 4];
+                        }
+                    }
+                }
             }
             surface.region_health(area)?;
+            photocraft_raster::spill::check_since(scratch)?;
+        }
+        if let Some(source) = &reference {
+            source.region_health(area)?;
             photocraft_raster::spill::check_since(scratch)?;
         }
         let mut before = Vec::new();
@@ -374,7 +423,13 @@ impl Job {
                 let grade = program.as_ref().map(BoundProgram::grade).transpose()?;
                 let mut selection = match input.take() {
                     Some(cached) => cached,
-                    None => Selection::from_rgba8(w, pixels, coverage)?,
+                    None => {
+                        let mut selection = Selection::from_rgba8(w, pixels, coverage)?;
+                        if reference.is_some() {
+                            selection = selection.with_reference(samples)?;
+                        }
+                        selection
+                    }
                 };
                 let output = selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled)?;
                 closeup = selection.comparison(&output, 92);
@@ -458,11 +513,21 @@ impl Preview {
     }
 }
 
-pub(crate) struct Apply(Grant<Target>, Preview, bool);
+pub(crate) struct Apply(Grant<Target>, Preview, bool, Option<LayerId>);
 
 impl Review {
     pub fn package(&self) -> &Offer {
         &self.offer
+    }
+
+    pub fn references(&self) -> impl Iterator<Item = &str> {
+        self.references.iter().map(|(_, _, label)| label.as_str())
+    }
+
+    pub fn choose_reference(&mut self, index: usize) -> Result<()> {
+        self.target.reference = self.references.get(index).map(|&(id, generation, _)| (id, generation));
+        self.target.reference.ok_or_else(|| refuse("Choose a listed reference layer."))?;
+        Ok(())
     }
 
     pub fn can_copy(&self) -> bool {
@@ -480,7 +545,11 @@ impl Review {
             }
             copy_target(s, self.target.layer)?;
         }
-        let current = target(s)?;
+        let reference = self.target.reference.map(|(id, _)| id);
+        if self.offer.required.reference != reference.is_some() {
+            return Err(refuse("Choose a reference layer before enabling."));
+        }
+        let current = target(s, reference)?;
         if current != self.target {
             return Err(refuse("the target changed. Import again to review the current selection"));
         }
@@ -494,7 +563,7 @@ impl Review {
             Some(pack) => pack,
             None => Pack::load(EXAMPLE_PACK, &HOST).map_err(brush_refusal)?,
         };
-        Ok(Enabled { grant, copy, preview: None, pending: None, pack, offer: self.offer })
+        Ok(Enabled { grant, reference, copy, preview: None, pending: None, pack, offer: self.offer })
     }
 }
 
@@ -521,21 +590,39 @@ impl Session {
     }
 
     pub fn review_portrait(&self) -> std::result::Result<Review, String> {
-        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV3)?;
-        let target = target(self).map_err(|e| e.to_string())?;
+        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV4)?;
+        let target = target(self, None).map_err(|e| e.to_string())?;
         if matches!(offer.settings, Settings::Mend { .. }) {
             flat_target(self, target.layer).map_err(|e| e.to_string())?;
         }
         let d = self.active().ok_or("no document open")?;
-        let label = format!("{} · {} · revision {}", d.doc.name, crate::active_layer_of(self)?.name, d.revision);
-        let copy_allowed = matches!(offer.settings, Settings::Portrait { .. } | Settings::Grade { .. }) && copy_target(self, target.layer).is_ok();
-        Ok(Review { offer, target, label, copy_allowed })
+        let label = format!("{} · {} (#{}) · revision {}", d.doc.name, crate::active_layer_of(self)?.name, target.layer.0, d.revision);
+        let mut references = Vec::new();
+        if offer.required.reference {
+            if !matches!(offer.settings, Settings::Portrait { .. }) {
+                return Err("Only Portrait can use a reference layer.".into());
+            }
+            flat_target(self, target.layer).map_err(|e| e.to_string())?;
+            plain_rgb(crate::active_layer_of(self)?).map_err(|e| e.to_string())?;
+            for (index, layer) in d.doc.layers.iter().enumerate().rev() {
+                if layer.id != target.layer
+                    && plain_visible(layer, d.doc.layers.get(index + 1))
+                    && let Ok(surface) = plain_rgb(layer)
+                {
+                    references.push((layer.id, surface.generation(), format!("{} (#{})", layer.name, layer.id.0)));
+                }
+            }
+        }
+        let copy_allowed = !offer.required.reference
+            && matches!(offer.settings, Settings::Portrait { .. } | Settings::Grade { .. })
+            && copy_target(self, target.layer).is_ok();
+        Ok(Review { offer, target, label, copy_allowed, references })
     }
 }
 
 impl Enabled {
     pub fn controls(&self, s: &Session) -> Result<Settings> {
-        let current = target(s).inspect_err(|_| self.grant.cancel())?;
+        let current = target(s, self.reference).inspect_err(|_| self.grant.cancel())?;
         self.grant.check(&s.plugin_review, &current).map_err(refuse)
     }
 
@@ -553,7 +640,7 @@ impl Enabled {
             return Err(refuse("preview request changed. Preview again"));
         }
         self.pending = None;
-        self.grant.check(&s.plugin_review, &target(s)?).map_err(refuse)?;
+        self.controls(s)?;
         Ok(self.preview.insert(rendered))
     }
 
@@ -578,7 +665,7 @@ impl Enabled {
         }) {
             return Err(bad("use only the package settings, brush and strokes for this selection"));
         }
-        let current = target(s)?;
+        let current = target(s, self.reference).inspect_err(|_| self.grant.cancel())?;
         let settings = self.grant.check(&s.plugin_review, &current).map_err(refuse)?;
         let req = request(p, settings)?;
         let layer = current.layer;
@@ -617,6 +704,10 @@ impl Enabled {
         if format.mode != ColorMode::Rgb || format.sample != SampleType::U8 {
             return Err(refuse(format!("\"{name}\" does not hold 8-bit RGB pixels")));
         }
+        let reference = match self.reference {
+            Some(id) => Some(plain_rgb(doc.layer(id).ok_or(EngineError::NoLayer(id))?)?.clone()),
+            None => None,
+        };
         let request = Arc::new(());
         self.pending = Some(request.clone());
         Ok(Job {
@@ -626,6 +717,7 @@ impl Enabled {
             operation,
             frozen,
             surface: surf.clone(),
+            reference,
             selection: doc.selection.clone(),
             brush: brush.clone(),
             strokes: req.strokes,
@@ -640,7 +732,7 @@ impl Enabled {
             return Err(refuse("The preview matches the source. Change a control and preview again."));
         }
         let params = preview.params.clone();
-        s.portrait_apply = Some(Apply(self.grant, preview, self.copy));
+        s.portrait_apply = Some(Apply(self.grant, preview, self.copy, self.reference));
         let result = s.execute(ID, params);
         s.portrait_apply = None;
         result
@@ -648,19 +740,19 @@ impl Enabled {
 }
 
 pub(crate) fn preflight(s: &Session) -> Result<()> {
-    let current = target(s)?;
-    let Apply(grant, _, _) = s.portrait_apply.as_ref().ok_or_else(|| refuse("open Plugin Package, import a package and click Enable for this selection"))?;
-    grant.check(&s.plugin_review, &current).map_err(refuse)?;
+    let Apply(grant, _, _, reference) =
+        s.portrait_apply.as_ref().ok_or_else(|| refuse("open Plugin Package, import a package and click Enable for this selection"))?;
+    grant.check(&s.plugin_review, &target(s, *reference)?).map_err(refuse)?;
     Ok(())
 }
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
-    let Apply(grant, Preview { layer, area, touched, changed, replacement, params, .. }, copy) =
+    let Apply(grant, Preview { layer, area, touched, changed, replacement, params, .. }, copy, reference) =
         s.portrait_apply.take().ok_or_else(|| refuse("enable and preview the package first"))?;
     if p != &params {
         return Err(refuse("settings changed. Preview again"));
     }
-    let current = target(s)?;
+    let current = target(s, reference)?;
     let settings = grant.check(&s.plugin_review, &current).map_err(refuse)?;
     let (label, staged) = match (settings, replacement) {
         (Settings::Mend { .. }, Replacement::Repair(surface)) => {
@@ -682,6 +774,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(refuse("preview does not match the reviewed operation")),
     };
     staged.region_health(area).map_err(refuse)?;
+    if let Some(id) = reference {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        plain_rgb(doc.layer(id).ok_or(EngineError::NoLayer(id))?)?.region_health(area).map_err(refuse)?;
+    }
     if copy {
         copy_target(s, layer)?;
     }
