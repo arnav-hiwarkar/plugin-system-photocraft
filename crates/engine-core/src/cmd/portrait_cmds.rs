@@ -1,7 +1,7 @@
 use craft_brush_pack::{EXAMPLE_PACK, Pack, StrokePoint};
 use craft_plugin_lab::{
     mend::{Mend, Sample},
-    portrait::{Pass, Selection},
+    portrait::{Output as ColorOutput, Pass, Selection},
 };
 use craft_plugin_review::{Adapter, BoundProgram, Cancellation, Grant, Offer, reference::Reference};
 pub use craft_plugin_review::{Control, PreviewTask, Settings};
@@ -224,7 +224,8 @@ fn copy_target(s: &Session, id: LayerId) -> Result<()> {
     Ok(())
 }
 
-fn color_surface(mut surface: Surface, area: Rect, rgb: &[[u8; 3]], cancellation: &Cancellation) -> std::result::Result<Surface, String> {
+fn color_surface(mut surface: Surface, area: Rect, output: &ColorOutput, cancellation: &Cancellation) -> std::result::Result<Surface, String> {
+    let rgb = &output.rgb;
     let channels = surface.format().channels();
     let width = area.width() as usize;
     if channels < 3 || rgb.len() != width * area.height() as usize {
@@ -236,7 +237,12 @@ fn color_surface(mut surface: Surface, area: Rect, rgb: &[[u8; 3]], cancellation
             return Err("Preview cancelled.".into());
         }
         let bottom = top.saturating_add(TILE_SIZE - top.rem_euclid(TILE_SIZE)).min(area.y1);
-        let rect = Rect::new(area.x0, top, area.x1, bottom);
+        let rows = (top - area.y0) as usize..(bottom - area.y0) as usize;
+        let Some(columns) = output.changed_columns(rows) else {
+            top = bottom;
+            continue;
+        };
+        let rect = Rect::new(area.x0 + columns.start as i32, top, area.x0 + columns.end as i32, bottom);
         surface
             .try_write_rows_with(rect, |y, x, dst| {
                 let first = (y - area.y0) as usize * width + (x - area.x0) as usize;
@@ -363,7 +369,7 @@ impl Job {
         }
         let mut before = Vec::new();
         let mut closeup = None;
-        let (touched, replacement, size, rgba) = match operation {
+        let (touched, changed, replacement, size, rgba) = match operation {
             Operation::Color(pass, program) => {
                 let grade = program.as_ref().map(BoundProgram::grade).transpose()?;
                 let mut selection = match input.take() {
@@ -371,13 +377,14 @@ impl Job {
                     None => Selection::from_rgba8(w, pixels, coverage)?,
                 };
                 let output = selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled)?;
-                before = output.before;
+                closeup = selection.comparison(&output, 92);
                 if selection.reusable() {
                     input = Some(selection);
                 }
-                let staged = color_surface(surface, area, &output.rgb, &cancellation)?;
+                let staged = color_surface(surface, area, &output, &cancellation)?;
+                before = output.before;
                 photocraft_raster::spill::check_since(scratch)?;
-                (output.touched, Replacement::Pixels(staged), output.size, output.thumbnail)
+                (output.touched, output.changed, Replacement::Pixels(staged), output.size, output.thumbnail)
             }
             Operation::Repair(mend) => {
                 let patch = mend.render(w, &pixels, &coverage, paint.as_ref(), cancelled)?;
@@ -387,10 +394,10 @@ impl Job {
                 drop((pixels, coverage, paint));
                 let repair = repair_surface(area, &patch.samples, &cancellation)?;
                 photocraft_raster::spill::check_since(scratch)?;
-                (patch.samples.len(), Replacement::Repair(repair), patch.size, patch.thumbnail)
+                (patch.samples.len(), patch.samples.len(), Replacement::Repair(repair), patch.size, patch.thumbnail)
             }
         };
-        Ok(Preview { layer, area, params, request, touched, replacement, size, rgba, before, closeup, frozen: input })
+        Ok(Preview { layer, area, params, request, touched, changed, replacement, size, rgba, before, closeup, frozen: input })
     }
 }
 
@@ -435,6 +442,7 @@ pub struct Preview {
     layer: LayerId,
     area: Rect,
     touched: usize,
+    pub changed: usize,
     replacement: Replacement,
     params: Value,
     pub size: [usize; 2],
@@ -513,7 +521,7 @@ impl Session {
     }
 
     pub fn review_portrait(&self) -> std::result::Result<Review, String> {
-        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV1)?;
+        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV2)?;
         let target = target(self).map_err(|e| e.to_string())?;
         if matches!(offer.settings, Settings::Mend { .. }) {
             flat_target(self, target.layer).map_err(|e| e.to_string())?;
@@ -628,6 +636,9 @@ impl Enabled {
 
     pub fn apply(self, s: &mut Session) -> Result<Value> {
         let preview = self.preview.ok_or_else(|| refuse("preview the current settings first"))?;
+        if preview.changed == 0 && !self.copy && matches!(&preview.replacement, Replacement::Pixels(_)) {
+            return Err(refuse("The preview matches the source. Change a control and preview again."));
+        }
         let params = preview.params.clone();
         s.portrait_apply = Some(Apply(self.grant, preview, self.copy));
         let result = s.execute(ID, params);
@@ -644,7 +655,7 @@ pub(crate) fn preflight(s: &Session) -> Result<()> {
 }
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
-    let Apply(grant, Preview { layer, area, touched, replacement, params, .. }, copy) =
+    let Apply(grant, Preview { layer, area, touched, changed, replacement, params, .. }, copy) =
         s.portrait_apply.take().ok_or_else(|| refuse("enable and preview the package first"))?;
     if p != &params {
         return Err(refuse("settings changed. Preview again"));
@@ -688,7 +699,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             *surf = staged;
             layer
         };
-        Ok(json!({ "layer": destination.0, "area": [area.x0, area.y0, area.x1, area.y1], "maskedPixels": touched }))
+        Ok(json!({ "layer": destination.0, "area": [area.x0, area.y0, area.x1, area.y1], "maskedPixels": touched, "changedPixels": changed }))
     })
 }
 

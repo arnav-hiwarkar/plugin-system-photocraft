@@ -37,6 +37,7 @@ struct Portrait {
     repair: Option<(usize, f32, f32)>,
     closeup: Option<egui::TextureHandle>,
     inspect: bool,
+    changed: usize,
     brush: usize,
     pressure: f32,
     drawing: bool,
@@ -220,11 +221,24 @@ impl Portrait {
         } else {
             ui.label(tl!("Paint on the preview to limit the effect to your strokes."));
         }
+        if !self.dirty && self.repair.is_none() && self.preview.is_some() {
+            if self.changed == 0 {
+                ui.label(if self.copy {
+                    tl!("No color changes. Apply will create an identical copy.")
+                } else {
+                    tl!("No color changes. Adjust the controls and preview again.")
+                });
+            } else {
+                ui.label(format!("{} {}", tl!("Changed pixels"), self.changed));
+            }
+        }
         if !self.dirty
             && let Some(closeup) = &self.closeup
         {
-            ui.checkbox(&mut self.inspect, tl!("Compare the last stroke up close"));
+            let label = if self.repair.is_some() { tl!("Compare the last stroke up close") } else { tl!("Compare the strongest change up close") };
+            ui.checkbox(&mut self.inspect, label);
             if self.inspect {
+                self.show_before = false;
                 ui.label(tl!("Before (left) and after (right)"));
                 ui.add(egui::Image::from_texture(closeup).fit_to_exact_size(closeup.size_vec2() * 2.0));
                 self.drawing = false;
@@ -285,13 +299,19 @@ impl Portrait {
     }
 
     fn ready(&self) -> bool {
-        !self.show_before && self.preview.is_some() && (self.repair.is_none() || !self.strokes.is_empty()) && !self.dirty && self.running.is_none()
+        !self.show_before
+            && self.preview.is_some()
+            && (self.copy || self.changed > 0)
+            && (self.repair.is_none() || !self.strokes.is_empty())
+            && !self.dirty
+            && self.running.is_none()
     }
 
     fn completed(&mut self, session: &photocraft_engine::Session, ctx: &egui::Context, preview: Preview) -> Result<(), String> {
         let enabled = self.enabled.as_mut().ok_or("Enable the package first.")?;
         let result = enabled.accept(session, preview).map_err(|e| e.to_string())?;
         self.extent = result.extent();
+        self.changed = result.changed;
         self.show_before = false;
         self.before = (!result.before.is_empty()).then(|| {
             let image = egui::ColorImage::from_rgba_unmultiplied(result.size, &result.before);
@@ -334,6 +354,7 @@ impl Portrait {
                 self.enabled = Some(enabled);
             }
             Action::Preview => {
+                self.dirty = true;
                 let enabled = self.enabled.as_mut().ok_or("Enable the package first.")?;
                 let params = match (self.repair, self.grade) {
                     (Some((reach, texture, strength)), _) => {
@@ -371,8 +392,18 @@ impl StackDialog for Portrait {
             .ok_label(tl!("Apply").to_string())
             .ok_enabled(self.ready())
             .ok_reason(
-                if self.show_before { tl!("Switch off Show original pixels to review the result.") } else { tl!("Preview the current settings first.") }
-                    .to_string(),
+                if self.show_before {
+                    tl!("Switch off Show original pixels to review the result.")
+                } else if self.preview.is_some() && !self.dirty && self.changed == 0 && !self.copy {
+                    if self.repair.is_some() {
+                        tl!("Paint a repair and preview it first.")
+                    } else {
+                        tl!("No color changes. Adjust the controls and preview again.")
+                    }
+                } else {
+                    tl!("Preview the current settings first.")
+                }
+                .to_string(),
             )
             .show(ui, |ui, _, ready| {
                 self.body(ui);

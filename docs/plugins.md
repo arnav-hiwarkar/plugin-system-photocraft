@@ -56,3 +56,11 @@ A new stroke changes the final coverage without changing the local average.
 ### Named plugin variations
 
 After Enable, select a variation under the package controls. Try Blueprint or Charcoal in Impression, or import Duet for a portable grade. Choices replace the package sliders and colors together and leave the current mask and native settings intact. Refine the controls and run Preview before Apply.
+
+## Move color inside a selection
+
+Open **Filter → Plugins → Plugin Package…** with a selection on an unlocked RGB8 layer. Import **Ripple**, **Fringe** or **Frost**, review the permission and enable the file for this selection. Ripple moves color in waves, Fringe separates red and blue and Frost uses a noise pattern to distort detail. Each has named variations. Use **Preview** before applying a change.
+
+The package can sample original selected color up to 64 source pixels in each direction. Transparent and unselected neighbors contribute no color. The brush limits where the result lands. The source selection controls where the effect can read. The native layer keeps its original opacity.
+
+Use **Compare the strongest change up close** for a magnified pair of crops around the largest opacity-weighted RGB channel difference. The left half is the original. The right half uses the same full-resolution pixels staged for Apply. The changed count excludes pixels that round back to their original color. A preview with no color changes cannot overwrite the source. An explicitly requested copy is still available. Undo restores the previous layer and visibility in one edit.
