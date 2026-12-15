@@ -8,9 +8,9 @@ The engine accepts package bytes through `Session::import_plugin_for_review`. Us
 
 ## Keep the original and compare previews
 
-For Portrait or Grade, turn on **Apply to a new raster copy** before Enable. This option requires a selection on a visible, unlinked top-level Normal raster at full opacity without clipping, masks, video or layer effects. Apply places a new corrected raster immediately above the source and hides the original. Its pixels stay intact. Undo removes the copy and restores visibility in one step. With the option off, Apply changes the selected layer. The destination cannot be changed by replaying command parameters.
+For single-layer Portrait or Grade, turn on **Apply to a new raster copy** before Enable. This option requires a selection on a visible, unlinked top-level Normal raster at full opacity without clipping, masks, video or layer effects. Apply places a new corrected raster immediately above the source and hides the original. Its pixels stay intact. Undo removes the copy and restores visibility in one step. With the option off, Apply changes the selected layer. The destination cannot be changed by replaying command parameters.
 
-Use **Show original pixels** after Preview to compare the same selection at the same scale. Switch back to the result to enable Apply. The input and its last separated low band can be reused for up to 4 × 1024² pixels, at most 32 MiB for these three planes. Changing the blur radius replaces the band. Larger areas use row scratch and release the full input after processing. Reuse ends with this grant.
+Use **Show original pixels** after Preview to compare the same selection at the same scale. Switch back to the result to enable Apply. For a single layer, the input and its last separated low band can be reused for up to 4 × 1024² pixels, at most 32 MiB for these three planes. Changing the blur radius replaces the band. Larger areas use row scratch and release the full input after processing. Reuse ends with this grant.
 
 ## Portrait Retouch
 
@@ -25,6 +25,22 @@ Recipe API 1.3 can add up to eight package sliders. For example, Prism maps shad
 
 Recipe API 1.1 can add a portable brush pack and a bounded vector field. The field changes color after the detail and tone controls, before coverage. On desktop, the worker reads immutable layer and selection snapshots in bands. It checks for cancellation between bands, dabs and output rows. The worker stages native tiles privately. Apply adopts that surface after rechecking the target. Actions recording excludes this single-use edit. The web build processes a preview synchronously. Direct calls to `filter.plugins.portraitRetouch` cannot grant consent or repeat an edit. A native host can use `Session::review_portrait` after importing bytes, present the offer, and call `Review::enable` on explicit consent. `Enabled::preview` also accepts `strokes` (lists of `[x, y, pressure]` points in document pixels) and a `brush` name from `Enabled::brushes`. Strokes are clipped to any selection. `Enabled::apply` consumes the preview and grant.
 
+
+### Use a second layer in a Portrait recipe
+
+Select an area on the layer you want to change. Import a Portrait package that asks for a reference. Check the target name and layer number, then choose a different layer from the read-only list. Even a list with one entry requires a choice. Check the name and number beside **Read only** before choosing **Enable for this selection**.
+
+Both layers must be visible top-level RGB8 pixel layers in the same document, in Normal mode at full opacity and fill, without masks, clipping, channel exclusions, advanced blending or styles. The target must allow pixel edits. The selection’s bounding rectangle can cover at most 4,194,304 pixels. Narrow a sparse selection if its edges are far apart.
+
+Preview reads the two layers at matching document coordinates. Unselected and fully transparent reference pixels supply no color. Painting a mask narrows the output. **Apply** changes only the target, preserves its opacity and takes one undo step. The reference stays unchanged. Copy output is unavailable for these recipes. Cancel discards the preview. After changing either layer or the selection, even if you undo the change, import and choose again.
+
+Native hosts should present `Review::references()` in order and pass the chosen zero-based index to `Review::choose_reference` before enabling. Each choice belongs to that review. Preview and Apply recheck both layers. The reference input cache belongs to the enabled selection and cannot be supplied through command parameters.
+
+### Position a point on the preview
+
+After **Preview**, choose the point name under **Preview tool**. Click to place the point or drag the ring. Releasing it requests a fresh preview. Return to **Paint mask** to paint, compare the original or inspect a close-up. Existing strokes survive tool changes. For keyboard adjustments use the package sliders and choose **Preview**.
+
+Authors can expose a point with two continuous sliders named `Center X` and `Center Y`, both ranging from 0 to 1. Use a shared name before the space and axis letter for each pair. X increases to the right and Y increases downward across the selection bounds. The upper-left corner is (0, 0) and the lower-right is (1, 1). The ring, sliders, variations and reset all use the same two values.
 
 ## Portable color grades
 
