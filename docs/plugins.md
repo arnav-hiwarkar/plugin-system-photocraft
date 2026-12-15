@@ -46,6 +46,8 @@ Native hosts should present `Review::references()` in order and pass the chosen 
 
 After **Preview**, choose the point name under **Preview tool**. Click to place the point or drag the ring. Releasing it requests a fresh preview. Return to **Paint mask** to paint, compare the original or inspect a close-up. Existing strokes survive tool changes. For keyboard adjustments use the package sliders and choose **Preview**.
 
+For fine positioning, use the **Move 1 px** buttons with a pointer or keyboard. Each step moves the ring by one full-resolution pixel, stopping at the selection bounds. The readout measures from the top-left of those bounds. Make several adjustments, then choose **Preview** once.
+
 Authors can expose a point with two continuous sliders named `Center X` and `Center Y`, both ranging from 0 to 1. Use a shared name before the space and axis letter for each pair. X increases to the right and Y increases downward across the selection bounds. The upper-left corner is (0, 0) and the lower-right is (1, 1). The ring, sliders, variations and reset all use the same two values.
 
 ## Portable color grades

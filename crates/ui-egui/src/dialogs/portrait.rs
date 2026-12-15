@@ -256,6 +256,20 @@ impl Portrait {
         let handle = self.point.and_then(|index| points.get(index));
         if let Some(point) = handle {
             ui.label(format!("{} · {}", point.label, tl!("Click or drag to position. Release to preview. You can also use the X and Y sliders.")));
+            if let Ok([x, y]) = self.values.get_disjoint_mut([point.x, point.y]) {
+                let [_, _, width, height] = self.extent;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tl!("Move 1 px"));
+                    for (label, dx, dy) in [(tl!("Left"), -1.0, 0.0), (tl!("Right"), 1.0, 0.0), (tl!("Up"), 0.0, -1.0), (tl!("Down"), 0.0, 1.0)] {
+                        let next = ((*x + dx / width).clamp(0.0, 1.0), (*y + dy / height).clamp(0.0, 1.0));
+                        if ui.add_enabled(next != (*x, *y), egui::Button::new(label)).clicked() {
+                            (*x, *y) = next;
+                            self.dirty = true;
+                        }
+                    }
+                });
+                ui.label(format!("{}  X {:.2} px  Y {:.2} px", tl!("From selection origin"), *x * width, *y * height));
+            }
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.label(tl!("Brush"));
