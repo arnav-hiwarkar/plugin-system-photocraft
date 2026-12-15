@@ -1,7 +1,7 @@
-use craft::ui::contract::Bind;
+use craft::ui::contract::{Bind, Politeness, announce};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
-use photocraft_engine::portrait_cmds::{Control, Enabled, Preview, PreviewBackend, PreviewTask, Review, Settings};
+use photocraft_engine::portrait_cmds::{Control, Enabled, Parity, Preview, PreviewBackend, PreviewTask, Review, Settings};
 use serde_json::json;
 
 use crate::PhotocraftApp;
@@ -26,11 +26,14 @@ struct Portrait {
     tone: f32,
     preview: Option<egui::TextureHandle>,
     gpu: bool,
-    backend: Option<PreviewBackend>,
+    compare: bool,
+    report: Option<String>,
+    reveal: bool,
     before: Option<egui::TextureHandle>,
     show_before: bool,
     copy: bool,
     references: [Option<usize>; 2],
+    donors: Vec<(String, Option<egui::TextureHandle>)>,
     scope: Option<String>,
     error: Option<String>,
     running: Option<PreviewTask<Preview>>,
@@ -72,7 +75,6 @@ impl Portrait {
     }
 
     fn body(&mut self, ui: &mut egui::Ui) {
-        ui.set_width(380.0);
         if self.enabled.is_none() {
             ui.label(tl!("Off"));
             ui.horizontal_wrapped(|ui| {
@@ -129,7 +131,7 @@ impl Portrait {
                             let title = reference_title(slot);
                             let chosen = self.references[slot].and_then(|index| review.references().nth(index));
                             ui.strong(format!("{title}  {}", chosen.unwrap_or(tl!("Choose a layer"))));
-                            egui::ScrollArea::vertical().id_salt(("reference", slot)).max_height(100.0).show(ui, |ui| {
+                            ui.push_id(("reference", slot), |ui| {
                                 for (index, label) in review.references().enumerate() {
                                     let mut selected = self.references[slot] == Some(index);
                                     let available = self.references[1 - slot] != Some(index);
@@ -178,7 +180,7 @@ impl Portrait {
                         self.dirty = true;
                     }
                 });
-                egui::ScrollArea::vertical().max_height(115.0).show(ui, |ui| {
+                ui.push_id("package controls", |ui| {
                     if !enabled.package().variations.is_empty() {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(tl!("Variations"));
@@ -191,9 +193,8 @@ impl Portrait {
                     }
                     self.dirty |= enabled.package().edit_srgb(&mut self.values, |label, rgb| {
                         ui.horizontal(|ui| {
-                            let changed = ui.color_edit_button_srgb(rgb).changed();
-                            ui.label(label);
-                            changed
+                            let name = ui.label(label);
+                            ui.color_edit_button_srgb(rgb).labelled_by(name.id).changed()
                         })
                         .inner
                     });
@@ -223,17 +224,32 @@ impl Portrait {
             }
             if self.enabled.as_ref().is_some_and(Enabled::offers_gpu_preview) {
                 self.dirty |= ui.checkbox(&mut self.gpu, tl!("Try GPU for preview")).changed();
+                if self.gpu {
+                    self.dirty |= ui.checkbox(&mut self.compare, tl!("Compare GPU with CPU")).changed();
+                    if self.compare {
+                        ui.label(tl!("Uses CPU if any channel differs by more than 1 of 255. Above 2,097,152 pixels, only CPU runs."));
+                    }
+                }
             }
             if ui.button(tl!("Preview")).clicked() {
                 self.action = Some(Action::Preview);
                 self.dirty = true;
             }
             if self.preview.is_some() {
-                if let Some(backend) = self.backend {
-                    ui.label(match backend {
-                        PreviewBackend::Cpu => tl!("Last preview · CPU"),
-                        PreviewBackend::Gpu => tl!("Last preview · GPU"),
-                        PreviewBackend::CpuFallback => tl!("Last preview · GPU requested, rendered on CPU"),
+                if let Some(report) = &self.report {
+                    let status = ui.label(report);
+                    if std::mem::take(&mut self.reveal) {
+                        status.scroll_to_me(Some(egui::Align::TOP));
+                    }
+                }
+                if !self.donors.is_empty() {
+                    ui.columns(self.donors.len(), |columns| {
+                        for (column, (label, texture)) in columns.iter_mut().zip(&self.donors) {
+                            if let Some(texture) = texture {
+                                column.label(label);
+                                column.add(egui::Image::from_texture(texture).max_size(egui::vec2(144.0, 96.0)).alt_text(label.as_str()));
+                            }
+                        }
                     });
                 }
                 self.paint_mask(ui);
@@ -243,7 +259,10 @@ impl Portrait {
             }
         }
         if let Some(error) = &self.error {
-            ui.label(error.as_str());
+            let message = ui.label(error.as_str());
+            if std::mem::take(&mut self.reveal) {
+                message.scroll_to_me(None);
+            }
         }
     }
 
@@ -252,12 +271,12 @@ impl Portrait {
         if !points.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(tl!("Preview tool"));
-                if ui.add_enabled(self.point.is_some(), egui::Button::new(tl!("Paint mask"))).clicked() {
+                if ui.selectable_label(self.point.is_none(), tl!("Paint mask")).clicked() {
                     self.point = None;
                     self.moving = false;
                 }
                 for (index, point) in points.iter().enumerate() {
-                    if ui.add_enabled(self.point != Some(index), egui::Button::new(point.label.as_str())).clicked() {
+                    if ui.selectable_label(self.point == Some(index), point.label.as_str()).clicked() {
                         self.point = Some(index);
                         self.drawing = false;
                         self.inspect = false;
@@ -274,7 +293,9 @@ impl Portrait {
                 let [_, _, width, height] = self.extent;
                 ui.horizontal_wrapped(|ui| {
                     ui.label(tl!("Move 1 px"));
-                    for (label, dx, dy) in [(tl!("Left"), -1.0, 0.0), (tl!("Right"), 1.0, 0.0), (tl!("Up"), 0.0, -1.0), (tl!("Down"), 0.0, 1.0)] {
+                    for (label, dx, dy) in
+                        [(tl!("Move left"), -1.0, 0.0), (tl!("Move right"), 1.0, 0.0), (tl!("Move up"), 0.0, -1.0), (tl!("Move down"), 0.0, 1.0)]
+                    {
                         let next = ((*x + dx / width).clamp(0.0, 1.0), (*y + dy / height).clamp(0.0, 1.0));
                         if ui.add_enabled(next != (*x, *y), egui::Button::new(label)).clicked() {
                             (*x, *y) = next;
@@ -330,7 +351,7 @@ impl Portrait {
             if self.inspect {
                 self.show_before = false;
                 ui.label(tl!("Before (left) and after (right)"));
-                ui.add(egui::Image::from_texture(closeup).fit_to_exact_size(closeup.size_vec2() * 2.0));
+                ui.add(egui::Image::from_texture(closeup).fit_to_exact_size(closeup.size_vec2() * 2.0).alt_text(tl!("Before (left) and after (right)")));
                 self.drawing = false;
                 return;
             }
@@ -347,6 +368,15 @@ impl Portrait {
             }));
         let rect = response.rect;
         if let Some(point) = handle {
+            let theme = crate::theme::Tokens::get(ui.ctx());
+            let painter = ui.painter();
+            for other in points.iter().filter(|other| other.x != point.x) {
+                if let (Some(x), Some(y)) = (self.values.get(other.x), self.values.get(other.y)) {
+                    let center = rect.min + egui::vec2(*x * rect.width(), *y * rect.height());
+                    painter.circle_stroke(center, 4.0, egui::Stroke::new(3.0, theme.field));
+                    painter.circle_stroke(center, 4.0, egui::Stroke::new(1.0, theme.text));
+                }
+            }
             let Ok([x, y]) = self.values.get_disjoint_mut([point.x, point.y]) else { return };
             let down = response.is_pointer_button_down_on();
             let released = self.moving && !down;
@@ -364,8 +394,6 @@ impl Portrait {
                 self.action = Some(Action::Preview);
             }
             let center = rect.min + egui::vec2(*x * rect.width(), *y * rect.height());
-            let theme = crate::theme::Tokens::get(ui.ctx());
-            let painter = ui.painter();
             painter.circle_stroke(center, 7.0, egui::Stroke::new(4.0, theme.field));
             painter.circle_stroke(center, 7.0, egui::Stroke::new(2.0, theme.text));
             painter.circle_filled(center, 2.5, theme.accent);
@@ -426,8 +454,29 @@ impl Portrait {
     fn completed(&mut self, session: &photocraft_engine::Session, ctx: &egui::Context, preview: Preview) -> Result<(), String> {
         let enabled = self.enabled.as_mut().ok_or("Enable the package first.")?;
         let result = enabled.accept(session, preview).map_err(|e| e.to_string())?;
+        for ((_, texture), donor) in self.donors.iter_mut().zip(&result.donors) {
+            if texture.is_none() {
+                let image = egui::ColorImage::from_rgba_unmultiplied(donor.size, &donor.rgba);
+                *texture = Some(ctx.load_texture("Read-only reference", image, egui::TextureOptions::LINEAR));
+            }
+        }
         self.extent = result.extent();
-        self.backend = Some(result.backend);
+        let backend = match result.backend {
+            PreviewBackend::Cpu => tl!("Last preview · CPU"),
+            PreviewBackend::Gpu => tl!("Last preview · GPU"),
+            PreviewBackend::CpuFallback => tl!("Last preview · GPU requested, rendered on CPU"),
+        };
+        let report = match result.parity {
+            Some(Parity::CpuOnlyForSize) => format!("{backend} · {}", tl!("Selection too large for comparison.")),
+            Some(Parity::Compared { differing: 0, .. }) => format!("{backend} · {}", tl!("GPU and CPU match exactly.")),
+            Some(Parity::Compared { differing, max_delta }) => {
+                format!("{backend}\n{} {differing} · {} {max_delta}/255", tl!("Pixels that differ"), tl!("Largest channel difference"))
+            }
+            None => backend.to_owned(),
+        };
+        announce(ctx, report.clone(), Politeness::Polite);
+        self.report = Some(report);
+        self.reveal = true;
         self.changed = result.changed;
         self.show_before = false;
         self.before = (!result.before.is_empty()).then(|| {
@@ -466,7 +515,9 @@ impl Portrait {
                     for (slot, choice) in self.references.iter().enumerate() {
                         if let Some(index) = choice {
                             let label = review.references().nth(*index).ok_or("Choose a listed reference layer.")?;
-                            scope.push_str(&format!("\n{}  {label}", reference_title(slot)));
+                            let title = format!("{}  {label}", reference_title(slot));
+                            scope.push_str(&format!("\n{title}"));
+                            self.donors.push((title, None));
                         }
                     }
                     self.scope = Some(scope);
@@ -497,7 +548,13 @@ impl Portrait {
                     }
                 };
                 let job = enabled.start_with(session, &params, &self.values).map_err(|e| e.to_string())?;
-                let job = if self.gpu { job.with_gpu_preview() } else { job };
+                let job = if self.gpu && self.compare {
+                    job.with_gpu_comparison()
+                } else if self.gpu {
+                    job.with_gpu_preview()
+                } else {
+                    job
+                };
                 let wake = ctx.clone();
                 self.running = Some(PreviewTask::start(move || job.render(), move || wake.request_repaint())?);
             }
@@ -521,6 +578,7 @@ impl StackDialog for Portrait {
         let mut ready = self.ready();
         let shown = FormDialog::new(tl!("Plugin Package").to_string(), Bind::bound(&mut ready))
             .alt_resets(false)
+            .enter_confirms(false)
             .ok_label(tl!("Apply").to_string())
             .ok_enabled(self.ready())
             .ok_reason(
@@ -538,7 +596,18 @@ impl StackDialog for Portrait {
                 .to_string(),
             )
             .show(ui, |ui, _, ready| {
-                self.body(ui);
+                ui.set_width(400.0);
+                let height = (ui.ctx().content_rect().height() - 190.0).clamp(100.0, 680.0);
+                egui::ScrollArea::vertical().id_salt(("package", self.enabled.is_some(), self.running.is_some())).max_height(height).show(ui, |ui| {
+                    self.body(ui);
+                    if let Some(focus) = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id))
+                        && focus.gained_focus()
+                        && focus.layer_id == ui.layer_id()
+                        && ui.min_rect().contains(focus.rect.center())
+                    {
+                        focus.scroll_to_me(None);
+                    }
+                });
                 *ready = self.ready();
                 *ready
             });
@@ -579,6 +648,9 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         let Some(outcome) = rx.poll() else { return };
         dialog.running = None;
         if let Err(e) = outcome.and_then(|preview| dialog.completed(&app.session, ctx, preview)) {
+            announce(ctx, e.clone(), Politeness::Polite);
+            dialog.report = None;
+            dialog.reveal = true;
             dialog.error = Some(e);
         }
         ctx.request_repaint();
@@ -611,6 +683,9 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     if let Err(e) = dialog.update(&mut app.session, ctx, action) {
+        announce(ctx, e.clone(), Politeness::Polite);
+        dialog.report = None;
+        dialog.reveal = true;
         dialog.error = Some(e);
     }
 }

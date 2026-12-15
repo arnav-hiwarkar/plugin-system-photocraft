@@ -21,7 +21,7 @@ Use **Show original pixels** after Preview to compare the same selection at the 
 5. To limit the result further, paint on the preview with the mouse or stylus. The brush button cycles through the package presets. One preset applies to all strokes. Use **Undo stroke** or **Clear strokes**, then **Preview** again. With no strokes the whole selection is used.
 6. **Apply** commits the full-resolution result as one undo step and preserves opacity. **Cancel** discards the preview. Reimporting or changing the target, including a selection edit followed by Undo, requires fresh consent.
 
-Recipe API 1.3 can add up to eight package sliders. For example, Prism maps shadows to ink and highlights to paper. Change Shadow lift and Split tone, then choose Preview. Reset controls restores the author’s values. The mask and opacity still limit every resulting pixel.
+Recipe API 1.25 supports up to 16 controls with section headings and hints. Scroll or use Tab and Shift+Tab to reach controls, adjust sliders with arrow keys, then choose **Preview**. **Reset controls** restores the author’s values. The mask and opacity still limit every resulting pixel.
 
 Recipe API 1.1 can add a portable brush pack and a bounded vector field. The field changes color after the detail and tone controls, before coverage. On desktop, the worker reads immutable layer and selection snapshots in bands. It checks for cancellation between bands, dabs and output rows. The worker stages native tiles privately. Apply adopts that surface after rechecking the target. Actions recording excludes this single-use edit. The web build processes a preview synchronously. Direct calls to `filter.plugins.portraitRetouch` cannot grant consent or repeat an edit. A native host can use `Session::review_portrait` after importing bytes, present the offer, and call `Review::enable` on explicit consent. `Enabled::preview` also accepts `strokes` (lists of `[x, y, pressure]` points in document pixels) and a `brush` name from `Enabled::brushes`. Strokes are clipped to any selection. `Enabled::apply` consumes the preview and grant.
 
@@ -30,7 +30,9 @@ Recipe API 1.1 can add a portable brush pack and a bounded vector field. The fie
 
 Desktop builds with the optional `plugin-gpu` feature show **Try GPU for preview** after you enable Grade or a Portrait package with a color field. It starts unchecked. Choose **Preview** after changing it. **Last preview** reports CPU, GPU or CPU fallback for the displayed result. Apply uses that staged result. Importing another package clears the choice.
 
-Native hosts can check `Enabled::offers_gpu_preview()` and opt in per job with `job.with_gpu_preview().render()`. Read `Preview::backend` after acceptance. Package settings and command parameters cannot opt in.
+For a full-resolution check, also select **Compare GPU with CPU**. After a successful GPU run the worker renders the same selection, references, settings and brush mask on CPU. The report counts pixels that differ and gives the largest RGB channel difference. A difference above 1 in 255 switches the entire preview and Apply to CPU. Larger selections than 2,097,152 pixels by bounding rectangle use CPU alone. A GPU fallback without a comparison does not establish a match.
+
+Native hosts can check `Enabled::offers_gpu_preview()` and opt in per job with `job.with_gpu_preview().render()` or `job.with_gpu_comparison().render()`. Read `Preview::backend` and `Preview::parity` after acceptance. Package settings and command parameters cannot opt in.
 
 ### Use reference layers in a Portrait recipe
 
@@ -41,6 +43,8 @@ All layers must be visible top-level RGB8 pixel layers in the same document, in 
 Preview reads all layers at matching document coordinates. Unselected and fully transparent reference pixels supply no color. Painting a mask narrows the output. **Apply** changes only the target, preserves its opacity and takes one undo step. References stay unchanged. Copy output is unavailable for these recipes. Cancel discards the preview. After changing any layer or the selection, even if you undo the change, import and choose again.
 
 Native hosts should present `Review::references()` in order and pass the chosen zero-based index to `Review::choose_reference`. When `required.second_reference` is set, also call `Review::choose_second_reference` with the other index before enabling. Each choice belongs to that review. Preview and Apply recheck all layers. The reference input cache belongs to the enabled selection and cannot be supplied through command parameters.
+
+Check the named reference thumbnails after Preview. In Trio, choose **Left** for the first reference or **Right** for the second. The filled ring marks the active point. The smaller hollow ring shows the other point. Adjust each point independently with the movement buttons or its X and Y sliders.
 
 ### Position a point on the preview
 
