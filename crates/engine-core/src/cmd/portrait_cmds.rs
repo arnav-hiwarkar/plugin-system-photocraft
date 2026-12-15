@@ -174,7 +174,7 @@ pub struct Enabled {
     preview: Option<Preview>,
     pending: Option<Arc<()>>,
     pack: Pack,
-    custom: Vec<Control>,
+    offer: Offer,
     copy: bool,
 }
 
@@ -485,7 +485,7 @@ impl Review {
             Some(pack) => pack,
             None => Pack::load(EXAMPLE_PACK, &HOST).map_err(brush_refusal)?,
         };
-        Ok(Enabled { grant, copy, preview: None, pending: None, pack, custom: self.offer.controls })
+        Ok(Enabled { grant, copy, preview: None, pending: None, pack, offer: self.offer })
     }
 }
 
@@ -548,12 +548,16 @@ impl Enabled {
         Ok(self.preview.insert(rendered))
     }
 
+    pub fn package(&self) -> &Offer {
+        &self.offer
+    }
+
     pub fn package_controls(&self) -> &[Control] {
-        &self.custom
+        &self.offer.controls
     }
 
     pub fn start(&mut self, s: &Session, p: &Value) -> Result<Job> {
-        let defaults: Vec<_> = self.custom.iter().map(|control| control.default).collect();
+        let defaults = self.offer.defaults();
         self.start_with(s, p, &defaults)
     }
 

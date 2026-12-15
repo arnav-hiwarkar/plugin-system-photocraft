@@ -129,13 +129,19 @@ impl Portrait {
                 ui.horizontal(|ui| {
                     ui.label(tl!("Package controls"));
                     if ui.button(tl!("Reset controls")).clicked() {
-                        for (control, value) in enabled.package_controls().iter().zip(&mut self.values) {
-                            *value = control.default;
-                        }
+                        self.values = enabled.package().defaults();
                         self.dirty = true;
                     }
                 });
                 egui::ScrollArea::vertical().max_height(115.0).show(ui, |ui| {
+                    self.dirty |= enabled.package().edit_srgb(&mut self.values, |label, rgb| {
+                        ui.horizontal(|ui| {
+                            let changed = ui.color_edit_button_srgb(rgb).changed();
+                            ui.label(label);
+                            changed
+                        })
+                        .inner
+                    });
                     for (control, value) in enabled.package_controls().iter().zip(&mut self.values) {
                         self.dirty |= ui.add(egui::Slider::new(value, control.min..=control.max).text(control.label.as_str())).changed();
                     }
@@ -308,7 +314,7 @@ impl Portrait {
                     Settings::Grade { strength, .. } => self.grade = Some(strength),
                     _ => return Err(tl!("Choose a Portrait, Mend or Grade package.").into()),
                 }
-                self.values = enabled.package_controls().iter().map(|c| c.default).collect();
+                self.values = enabled.package().defaults();
                 self.brushes = enabled.brushes().map(str::to_owned).collect();
                 self.enabled = Some(enabled);
             }
