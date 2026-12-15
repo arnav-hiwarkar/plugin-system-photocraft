@@ -38,3 +38,17 @@ Select the damage **plus clean surroundings** on an unlocked, visible top-level 
 2. Preview again. Inspect **Compare the last stroke up close** for the unedited and repaired samples. Turn it off to paint another stroke. The preview shows the selected layer in isolation.
 3. Adjust **Donor reach**, **Texture**, **Repair strength** or the package sliders. Preview after each change. Lack of nearby clean donors stops the whole repair. Undo or narrow the stroke if necessary.
 4. **Apply** inserts a sparse Mend layer above the source in one edit. Hide or remove it to reveal the original. **Cancel** discards staging. A source-only preview cannot create an empty layer.
+
+## Author-defined surface and texture effects
+
+Select part of an unlocked RGB8 layer and open **Filter → Plugins → Plugin Package…**.
+Choose **Relief.craftplugin** for directional lighting based on surface brightness,
+**Silk.craftplugin** for selective softening, or **Woodcut.craftplugin** for paper and ink.
+Check the raster permission, work limit and destination before enabling. Use Preview after
+each adjustment. Paint on the private image to narrow the result. Apply keeps the original
+opacity. Cancel leaves the layer untouched.
+
+Raster programs can use local averages and detail within the selection, a slope from
+adjacent pixels, and brush, selection and opacity values. Radius affects the local
+average. Detail and Tone appear only when the program uses the adjusted source.
+A new stroke changes the final coverage without changing the local average.

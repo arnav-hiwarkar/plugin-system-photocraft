@@ -520,6 +520,7 @@ impl Session {
                 field_v2: true,
                 field_v3: true,
                 outputs: false,
+                raster: true,
                 sliders: true,
                 colors: true,
                 lut: true,

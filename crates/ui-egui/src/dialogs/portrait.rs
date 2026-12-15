@@ -160,11 +160,13 @@ impl Portrait {
             } else if let Some(strength) = &mut self.grade {
                 self.dirty |= ui.add(egui::Slider::new(strength, 0.0..=1.0).text(tl!("Grade strength"))).changed();
             } else {
-                let radius = ui.add(egui::Slider::new(&mut self.radius, 1..=8).text(tl!("Radius")).suffix(" px"));
-                let detail = ui.add(egui::Slider::new(&mut self.detail, 0.0..=200.0).text(tl!("Detail")).suffix("%"));
-                let tone = ui.add(egui::Slider::new(&mut self.tone, 0.0..=200.0).text(tl!("Tone")).suffix("%"));
-                if radius.changed() || detail.changed() || tone.changed() {
-                    self.dirty = true;
+                let inputs = self.enabled.as_ref().and_then(|enabled| enabled.package().field);
+                if inputs.is_none_or(|info| info.reads_mean || info.reads_source) {
+                    self.dirty |= ui.add(egui::Slider::new(&mut self.radius, 1..=8).text(tl!("Radius")).suffix(" px")).changed();
+                }
+                if inputs.is_none_or(|info| info.reads_source) {
+                    self.dirty |= ui.add(egui::Slider::new(&mut self.detail, 0.0..=200.0).text(tl!("Detail")).suffix("%")).changed();
+                    self.dirty |= ui.add(egui::Slider::new(&mut self.tone, 0.0..=200.0).text(tl!("Tone")).suffix("%")).changed();
                 }
             }
             if ui.button(tl!("Preview")).clicked() {
