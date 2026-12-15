@@ -401,9 +401,14 @@ fn reference_preview(pixels: &[[u8; 4]], width: usize, height: usize) -> Referen
     ReferencePreview { size, rgba }
 }
 
+enum Input {
+    Color(Box<Selection>),
+    Repair { pixels: Vec<[u8; 4]>, coverage: Vec<u8> },
+}
+
 struct Frozen {
     area: Rect,
-    input: Selection,
+    input: Input,
     donors: Vec<ReferencePreview>,
     paint: Option<Paint>,
 }
@@ -592,7 +597,8 @@ impl Job {
             Operation::Color(pass, program) => {
                 let grade = program.as_ref().map(BoundProgram::grade).transpose()?;
                 let mut selection = match input.take() {
-                    Some(cached) => cached,
+                    Some(Input::Color(cached)) => cached,
+                    Some(Input::Repair { .. }) => return Err("Preview operation changed.".into()),
                     None => {
                         let mut selection = Selection::from_rgba8(w, pixels, coverage)?;
                         for donor in samples.iter().flatten() {
@@ -608,7 +614,7 @@ impl Job {
                         if let Some(pixels) = second {
                             selection = selection.with_second_reference(pixels)?;
                         }
-                        selection
+                        Box::new(selection)
                     }
                 };
                 let mut output = if mode != RenderMode::Cpu && w * h > 2_097_152 {
@@ -643,7 +649,9 @@ impl Job {
                 }
                 closeup = selection.comparison(&output, 92);
                 if selection.reusable() {
-                    input = Some(selection);
+                    input = Some(Input::Color(selection));
+                } else {
+                    drop(selection);
                 }
                 let staged = color_surface(&surface, area, &output, cancelled)?;
                 before = output.before;
@@ -652,6 +660,11 @@ impl Job {
             }
             Operation::Repair(mend) => {
                 drop(surface);
+                match input.take() {
+                    Some(Input::Repair { pixels: original, coverage: mask }) => (pixels, coverage) = (original, mask),
+                    Some(Input::Color(_)) => return Err("Preview operation changed.".into()),
+                    None => {}
+                }
                 let patch = mend.render(w, &pixels, &coverage, paint.as_ref(), cancelled)?;
                 if cancelled() {
                     return Err("Preview cancelled.".into());
@@ -659,7 +672,11 @@ impl Job {
                 if let Some(point) = strokes.last().and_then(|stroke| stroke.last()) {
                     closeup = comparison(area, &pixels, &coverage, &patch.samples, *point);
                 }
-                drop((pixels, coverage, paint.take()));
+                if pixels.capacity().max(coverage.capacity()) <= 1_048_576 {
+                    input = Some(Input::Repair { pixels, coverage });
+                } else {
+                    drop((pixels, coverage, paint.take()));
+                }
                 let repair = repair_surface(area, &patch.samples, cancelled)?;
                 photocraft_raster::spill::check_since(scratch)?;
                 (patch.samples.len(), patch.samples.len(), Replacement::Repair(repair), patch.size, patch.thumbnail)
@@ -730,7 +747,7 @@ pub struct Preview {
     pub size: [usize; 2],
     pub rgba: Vec<u8>,
     pub before: Vec<u8>,
-    frozen: Option<Selection>,
+    frozen: Option<Input>,
     paint: Option<Paint>,
     pub closeup: Option<([usize; 2], Vec<u8>)>,
 }
@@ -990,7 +1007,11 @@ impl Enabled {
                 }
             }
         }
-        let surface = surf.snapshot_tiles(region);
+        let surface = if matches!(frozen.as_ref().map(|f| &f.input), Some(Input::Repair { .. })) {
+            surf.snapshot_tiles(Rect::EMPTY)
+        } else {
+            surf.snapshot_tiles(region)
+        };
         let request = Arc::new(AtomicBool::new(false));
         self.pending = Some(request.clone());
         Ok(Job {
@@ -1014,10 +1035,12 @@ impl Enabled {
     }
 
     pub fn apply(self, s: &mut Session) -> Result<Value> {
-        let preview = self.preview.ok_or_else(|| refuse("preview the current settings first"))?;
+        let mut preview = self.preview.ok_or_else(|| refuse("preview the current settings first"))?;
         if preview.changed == 0 && !self.copy && matches!(&preview.replacement, Replacement::Pixels(_)) {
             return Err(refuse("The preview matches the source. Change a control and preview again."));
         }
+        preview.frozen = None;
+        preview.paint = None;
         let params = preview.params.clone();
         s.portrait_apply = Some(Apply(self.grant, preview, self.copy, self.references));
         let result = s.execute(ID, params);
@@ -1047,6 +1070,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(refuse("paint a repair and preview it first"));
             }
             flat_target(s, layer)?;
+            let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+            plain_rgb(doc.layer(layer).ok_or(EngineError::NoLayer(layer))?)?.region_health(area).map_err(refuse)?;
             surface.region_health(area).map_err(refuse)?;
             grant.finish(&s.plugin_review, &current).map_err(refuse)?;
             return s.edit("Mend", move |doc, active| {
