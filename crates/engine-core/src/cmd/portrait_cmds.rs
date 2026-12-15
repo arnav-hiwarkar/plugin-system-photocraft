@@ -1010,7 +1010,7 @@ impl Session {
     }
 
     pub fn review_portrait(&self) -> std::result::Result<Review, String> {
-        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV10)?;
+        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV12)?;
         let target = target(self, [None; 2], offer.required.optics).map_err(|e| e.to_string())?;
         let space = target.profile.as_ref().map(|p| p.primaries(target.format.sample)).transpose().map_err(|e| e.to_string())?;
         if matches!(offer.settings, Settings::Mend { .. }) {
@@ -1482,7 +1482,9 @@ mod tests {
             optics::{Optics, Pass},
         };
         let mut recipe = Recipe::new("org.example.optics", [1, 0, 0], Settings::Grade { contrast: 1.0, saturation: 1.0, strength: 1.0 }).unwrap();
-        let passes = if version == 3 {
+        let passes = if version == 4 {
+            vec![Pass::Diffusion { radius: 8, threshold: 0.2, knee: 0.01, gain: 1.2, tint: [1.0, 0.75, 0.3], perceptual: true }]
+        } else if version == 3 {
             vec![
                 Pass::SoftGlow { radius: 3, threshold: 0.0, knee: 0.04, gain: 0.5, tint: [1.0; 3] },
                 Pass::Raster { lines: 3, depth: 0.05, phase: 0.1, gain: 1.0 },
@@ -1496,7 +1498,7 @@ mod tests {
 
     #[test]
     fn native_optics_applies_the_staged_samples_and_roundtrips_without_losing_alpha() {
-        for version in [1, 3] {
+        for version in [1, 3, 4] {
             check_staged_optics(version);
         }
     }
@@ -1547,7 +1549,7 @@ mod tests {
 
     #[test]
     fn masked_highlights_cannot_feed_float_bloom_or_appear_in_the_preview() {
-        for version in [1, 3] {
+        for version in [1, 3, 4] {
             check_masked_highlights(version);
         }
     }
