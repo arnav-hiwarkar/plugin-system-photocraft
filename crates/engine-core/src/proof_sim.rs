@@ -98,7 +98,7 @@ impl HdrPreview {
         self.highlight_compression || (self.exposure == 0.0 && self.gamma == 1.0)
     }
     /// One encoded channel value through the 32-bit preview's exposure and gamma.
-    fn apply(&self, v: f32) -> f32 {
+    pub(crate) fn apply(&self, v: f32) -> f32 {
         if self.is_identity() {
             return v;
         }

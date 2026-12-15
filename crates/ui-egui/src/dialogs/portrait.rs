@@ -127,7 +127,7 @@ impl Portrait {
                 if matches!(offer.settings, Settings::Mend { .. }) {
                     ui.label(tl!("Select damage plus clean surroundings. Only the painted area is repaired."));
                 } else if offer.required.optics {
-                    ui.label(tl!("Uses selected pixels only, in linear light. Choose an sRGB or Display P3 area up to 9,437,184 pixels."));
+                    ui.label(tl!("Uses selected pixels only, in linear light. The selection bounds can cover up to 9,437,184 pixels at 8 bits or 2,097,152 pixels across 128 tiles at 16 or 32 bits."));
                 } else if matches!(offer.settings, Settings::Grade { .. }) {
                     ui.label(tl!("Applies a color table to the selected pixels. Preserves opacity."));
                 } else if offer.required.field_v1 {
@@ -570,7 +570,7 @@ impl Portrait {
         self.reveal = true;
         self.changed = result.changed;
         self.show_before = false;
-        if self.before.is_none() && !before.is_empty() {
+        if !before.is_empty() {
             self.before = Some(Thumbnail::Pixels(result.size, before));
         }
         self.closeup = closeup.map(|(size, pixels)| Thumbnail::Pixels(size, pixels));

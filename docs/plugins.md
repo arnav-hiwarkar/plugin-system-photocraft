@@ -36,13 +36,18 @@ Recipe API 1.1 can add a portable brush pack and a bounded vector field. The fie
 
 ### Optical grades
 
-An optical Grade runs ordered passes in linear light on the selected RGB8 target. Review shows the resolved color space. An embedded profile must parse and match sRGB or Display P3 under the editor’s color comparison. For an untagged document choose built-in sRGB or Display P3 as the RGB working space. A file-based working space is unavailable for untagged optics. Changing the embedded profile or switching the untagged working space requires fresh review.
+An optical Grade runs ordered passes in linear light. Review shows the layer depth and resolved color space. A change to the format, embedded profile or untagged working space requires fresh review.
 
-Keep the selection bounds between 2 and 8,192 pixels on each side and at most 9,437,184 pixels in total. Package budgets can further limit the area. No reference layers are read. Pixels with zero combined selection and paint coverage supply no color to the optical passes. Partial coverage blends the result with the source. Layer opacity and pixel alpha stay intact.
+- **8-bit and 16-bit RGB** support sRGB and Display P3. An embedded profile must parse and match one of those spaces under the editor’s color comparison. Untagged documents use the built-in sRGB or Display P3 working space. File-based working spaces are unavailable for untagged optics.
+- **32-bit float RGB** requires an embedded linear sRGB profile. The editor preserves finite results outside the 0–1 display range. The stack accepts associated input RGB within ±65,504 and alpha from 0 to 1. Exposure and gamma affect the preview only.
+
+Keep the selection bounds between 2 and 8,192 pixels on each side. The 8-bit limit is 9,437,184 pixels. Higher depths use CPU only and allow up to 2,097,152 pixels in the bounding rectangle across at most 128 tiles. Each high-depth preview reads the current approved crop anew. Other packages still require 8-bit RGB.
+
+No reference layers are read. Pixels with zero combined selection and paint coverage supply no color to the optical passes. Partial coverage blends in linear light. The dialog applies the monitor and proof transform to private preview images. Apply adopts the staged native RGB samples in one undo step and leaves alpha intact. Save as `.pcraft` to retain the layer depth and profile.
 
 ### Preview a Portrait field or Grade on the GPU
 
-Desktop builds with the optional `plugin-gpu` feature show **Try GPU for preview** after you enable Grade (including optics) or a Portrait package with a color field. It starts unchecked. Choose **Preview** after changing it. **Last preview** reports CPU, GPU or CPU fallback for the displayed result. Apply uses that staged result. Importing another package clears the choice.
+Desktop builds with the optional `plugin-gpu` feature show **Try GPU for preview** after you enable an 8-bit Grade (including optics) or a Portrait package with a color field. It starts unchecked. Choose **Preview** after changing it. **Last preview** reports CPU, GPU or CPU fallback for the displayed result. Apply uses that staged result. Importing another package clears the choice.
 
 Every successful GPU preview is checked against the same full-resolution selection, references, settings and brush mask on CPU. Any different RGB byte switches both preview and Apply to CPU. The default comparison stops at the first mismatch. Select **Show detailed GPU differences** to count all differing pixels and report the largest RGB channel difference. This experimental mode incurs both rendering costs. Larger selections than 2,097,152 pixels by bounding rectangle use CPU alone. A GPU fallback without a comparison does not establish a match.
 

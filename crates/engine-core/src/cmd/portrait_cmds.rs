@@ -1,3 +1,5 @@
+mod native_optics;
+
 use crate::color_cmds::ColorExt;
 use craft_brush_pack::{EXAMPLE_PACK, Pack, StrokePoint};
 use craft_plugin_lab::optics::Primaries;
@@ -104,7 +106,7 @@ fn brush_refusal(e: craft_brush_pack::Refusal) -> EngineError {
     }
 }
 
-/// Menu state: one 8-bit RGB pixel layer whose pixels may change, edited through its composite.
+/// Menu state for package review on an editable RGB raster.
 fn enabled(s: &Session) -> std::result::Result<(), String> {
     let d = s.active().ok_or("no document open")?;
     if crate::float_cmds::floating(d).is_some() {
@@ -116,8 +118,8 @@ fn enabled(s: &Session) -> std::result::Result<(), String> {
     if d.channel_view.target != crate::channel_cmds::ChannelTarget::Composite || crate::mask_view_cmds::current(d).is_some() {
         return Err("Select the composite pixel layer for plugins".into());
     }
-    if d.doc.mode != ColorMode::Rgb || d.doc.depth != SampleType::U8 {
-        return Err(format!("This plugin works on 8-bit RGB images (this one is {:?} {:?})", d.doc.mode, d.doc.depth));
+    if d.doc.mode != ColorMode::Rgb {
+        return Err("Choose an RGB image for plugins.".into());
     }
     let l = crate::active_layer_of(s)?;
     if !matches!(l.content, LayerContent::Raster(_)) {
@@ -143,6 +145,7 @@ fn stroke_bounds(strokes: &[Vec<StrokePoint>]) -> Rect {
 
 #[derive(Debug, PartialEq)]
 struct Target {
+    format: PixelFormat,
     doc: DocId,
     profile: Option<OpticalProfile>,
     layer: LayerId,
@@ -171,7 +174,7 @@ enum OpticalProfile {
 }
 
 impl OpticalProfile {
-    fn primaries(&self) -> Result<Primaries> {
+    fn primaries(&self, depth: SampleType) -> Result<Primaries> {
         use craft_cms::Builtin;
         let parsed;
         let profile = match self {
@@ -181,6 +184,12 @@ impl OpticalProfile {
             }
             Self::Working(space) => space.profile(),
         };
+        if depth == SampleType::F32 {
+            if matches!(self, Self::Embedded(_)) && profile.same_colors(Builtin::LinearSrgb.profile()) {
+                return Ok(Primaries::Rec709);
+            }
+            return Err(refuse("32-bit optics requires an embedded linear sRGB profile."));
+        }
         if profile.same_colors(Builtin::Srgb.profile()) {
             Ok(Primaries::Rec709)
         } else if profile.same_colors(Builtin::DisplayP3.profile()) {
@@ -195,6 +204,13 @@ fn target(s: &Session, references: [Option<LayerId>; 2], optics: bool) -> Result
     enabled(s).map_err(refuse)?;
     let d = s.active().ok_or(EngineError::NoDocument)?;
     let layer = crate::active_layer_of(s).map_err(refuse)?;
+    let format = layer.surface().ok_or_else(|| refuse("Select a pixel layer."))?.format();
+    if format.mode != ColorMode::Rgb || format.sample != d.doc.depth {
+        return Err(refuse("Choose an RGB raster matching the document depth."));
+    }
+    if format.sample != SampleType::U8 && !optics {
+        return Err(refuse("This package requires 8-bit RGB. Use an optical Grade for higher depths."));
+    }
     let mut chosen = [None; 2];
     if references[1].is_some() && (references[0].is_none() || references[0] == references[1]) {
         return Err(refuse("Choose two different reference layers."));
@@ -216,6 +232,8 @@ fn target(s: &Session, references: [Option<LayerId>; 2], optics: bool) -> Result
         None
     } else if let Some(bytes) = &d.doc.icc_profile {
         Some(OpticalProfile::Embedded(bytes.clone()))
+    } else if format.sample == SampleType::F32 {
+        return Err(refuse("32-bit optics requires an embedded linear sRGB profile."));
     } else {
         let space = s
             .color()
@@ -225,6 +243,7 @@ fn target(s: &Session, references: [Option<LayerId>; 2], optics: bool) -> Result
         Some(OpticalProfile::Working(space))
     };
     Ok(Target {
+        format,
         profile,
         chosen,
         doc: d.doc.id,
@@ -247,6 +266,7 @@ pub struct Review {
 }
 
 pub struct Enabled {
+    depth: SampleType,
     space: Option<Primaries>,
     grant: Grant<Target>,
     references: [Option<LayerId>; 2],
@@ -495,6 +515,7 @@ struct Paint {
 }
 
 pub struct Job {
+    hdr: Option<crate::proof_sim::HdrPreview>,
     space: Option<Primaries>,
     budget: Option<craft_plugin_review::PortraitBudget>,
     mode: RenderMode,
@@ -517,7 +538,8 @@ pub struct Job {
 impl Job {
     #[must_use]
     pub fn with_gpu_preview(mut self) -> Self {
-        if matches!(&self.operation, Operation::Color(pass, grade) if pass.field.is_some() || grade.is_some()) {
+        if self.surface.format().sample == SampleType::U8 && matches!(&self.operation, Operation::Color(pass, grade) if pass.field.is_some() || grade.is_some())
+        {
             self.mode = RenderMode::TryGpu;
         }
         self
@@ -539,6 +561,7 @@ impl Job {
 
     pub fn render(self) -> std::result::Result<Preview, String> {
         let Self {
+            hdr,
             space,
             budget,
             layer,
@@ -592,6 +615,9 @@ impl Job {
                 pass.admit(w, h)?;
                 if program.as_ref().and_then(BoundProgram::optics).is_some() {
                     craft_plugin_lab::optics::Stack::admit(w, h)?;
+                    if surface.format().sample != SampleType::U8 && (w * h > 2_097_152 || area.tile_count() > 128) {
+                        return Err("Choose at most 2,097,152 pixels across at most 128 tiles for high-depth optics.".into());
+                    }
                 }
             }
             Operation::Repair(mend) => mend.admit(w, h)?,
@@ -610,6 +636,43 @@ impl Job {
         } else {
             Some(brush.coverage_until(w, h, &strokes, [area.x0 as f32, area.y0 as f32], cancelled).map_err(|e| brush_refusal(e).to_string())?)
         };
+        if surface.format().sample != SampleType::U8 {
+            let Operation::Color(_, Some(program)) = &operation else {
+                return Err("Higher depths require an optical Grade.".into());
+            };
+            let native = native_optics::Crop {
+                surface: &surface,
+                hdr,
+                area,
+                selection: selection.as_ref(),
+                paint: paint.as_ref(),
+                space: space.ok_or("Review the optical profile.")?,
+                stack: program.optics().ok_or("Higher depths require an optical Grade.")?,
+            }
+            .render(cancelled)?;
+            photocraft_raster::spill::check_since(scratch)?;
+            if cancelled() {
+                return Err("Preview cancelled.".into());
+            }
+            return Ok(Preview {
+                layer,
+                area,
+                params,
+                request,
+                touched: native.touched,
+                changed: native.changed,
+                replacement: Replacement::Pixels(native.staged),
+                size: native.size,
+                rgba: native.after,
+                before: native.before,
+                closeup: native.closeup,
+                frozen: None,
+                paint: None,
+                backend: PreviewBackend::Cpu,
+                parity: None,
+                donors,
+            });
+        }
         let mut coverage = Vec::new();
         let mut pixels = Vec::new();
         let mut samples = references.each_ref().map(|source| source.as_ref().map(|_| Vec::new()));
@@ -920,7 +983,7 @@ impl Review {
             Some(pack) => pack,
             None => Pack::load(EXAMPLE_PACK, &HOST).map_err(brush_refusal)?,
         };
-        Ok(Enabled { space: self.space, grant, references, copy, preview: None, pending: None, pack, offer: self.offer })
+        Ok(Enabled { depth: self.target.format.sample, space: self.space, grant, references, copy, preview: None, pending: None, pack, offer: self.offer })
     }
 }
 
@@ -949,7 +1012,7 @@ impl Session {
     pub fn review_portrait(&self) -> std::result::Result<Review, String> {
         let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV8)?;
         let target = target(self, [None; 2], offer.required.optics).map_err(|e| e.to_string())?;
-        let space = target.profile.as_ref().map(OpticalProfile::primaries).transpose().map_err(|e| e.to_string())?;
+        let space = target.profile.as_ref().map(|p| p.primaries(target.format.sample)).transpose().map_err(|e| e.to_string())?;
         if matches!(offer.settings, Settings::Mend { .. }) {
             flat_target(self, target.layer).map_err(|e| e.to_string())?;
         }
@@ -957,9 +1020,15 @@ impl Session {
         let mut label = format!("{} · {} (#{}) · revision {}", d.doc.name, crate::active_layer_of(self)?.name, target.layer.0, d.revision);
         if let Some(space) = space {
             label.push_str(match space {
+                Primaries::Rec709 if target.format.sample == SampleType::F32 => " · linear sRGB",
                 Primaries::Rec709 => " · sRGB",
                 Primaries::DisplayP3 => " · Display P3",
                 _ => return Err("Unsupported optical profile.".into()),
+            });
+            label.push_str(match target.format.sample {
+                SampleType::U8 => " · 8-bit",
+                SampleType::U16 => " · 16-bit CPU",
+                SampleType::F32 => " · 32-bit float CPU",
             });
         }
         let mut references = Vec::new();
@@ -987,7 +1056,8 @@ impl Session {
 
 impl Enabled {
     pub fn offers_gpu_preview(&self) -> bool {
-        cfg!(all(feature = "plugin-gpu", not(target_arch = "wasm32")))
+        self.depth == SampleType::U8
+            && cfg!(all(feature = "plugin-gpu", not(target_arch = "wasm32")))
             && (matches!(self.offer.settings, Settings::Grade { .. })
                 || (matches!(self.offer.settings, Settings::Portrait { .. }) && self.offer.field.is_some()))
     }
@@ -1073,10 +1143,6 @@ impl Enabled {
         let LayerContent::Raster(surf) = &l.content else {
             return Err(refuse(format!("\"{name}\" is not a pixel layer: rasterize it first")));
         };
-        let format = surf.format();
-        if format.mode != ColorMode::Rgb || format.sample != SampleType::U8 {
-            return Err(refuse(format!("\"{name}\" does not hold 8-bit RGB pixels")));
-        }
         let frozen = previous.and_then(|Preview { area, frozen, donors, paint, .. }| {
             frozen.filter(|_| doc.selection.is_some() || stroke_bounds(&req.strokes).intersect(&current.bounds) == area).map(|input| Frozen {
                 area,
@@ -1120,6 +1186,7 @@ impl Enabled {
         let request = Arc::new(AtomicBool::new(false));
         self.pending = Some(request.clone());
         Ok(Job {
+            hdr: s.color().hdr_preview(doc),
             space: self.space,
             budget: self.offer.portrait_budget(),
             mode: RenderMode::Cpu,
@@ -1192,7 +1259,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(refuse("preview does not match the reviewed operation")),
     };
     let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
-    plain_rgb(doc.layer(layer).ok_or(EngineError::NoLayer(layer))?)?.region_health(area).map_err(refuse)?;
+    if staged.format() != current.format {
+        return Err(refuse("Raster format changed. Review again."));
+    }
+    doc.layer(layer).and_then(Layer::surface).ok_or(EngineError::NoLayer(layer))?.region_health(area).map_err(refuse)?;
     staged.region_health(area).map_err(refuse)?;
     for id in references.into_iter().flatten() {
         plain_rgb(doc.layer(id).ok_or(EngineError::NoLayer(id))?)?.region_health(area).map_err(refuse)?;
@@ -1205,7 +1275,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let tiles = staged.tiles().map(|(&key, tile)| (key, Arc::clone(tile)));
         let destination = if copy {
             let source = doc.layer_mut(layer).ok_or(EngineError::NoLayer(layer))?;
-            let mut result = plain_rgb(source)?.clone();
+            let mut result = source.surface().ok_or(EngineError::NoLayer(layer))?.clone();
             result.put_tiles(tiles);
             source.visible = false;
             let name = format!("{} · {label}", source.name);
@@ -1333,6 +1403,94 @@ mod tests {
             assert!(enabled.apply(&mut s).is_err());
             assert_eq!(pixels(&s), before);
         }
+    }
+
+    fn optical_package() -> Vec<u8> {
+        use craft_plugin_review::recipe::{
+            Recipe,
+            optics::{Optics, Pass},
+        };
+        let mut recipe = Recipe::new("org.example.optics", [1, 0, 0], Settings::Grade { contrast: 1.0, saturation: 1.0, strength: 1.0 }).unwrap();
+        recipe.optics = Some(Optics { version: 1, passes: vec![Pass::Bloom { radius: 2, threshold: 0.0, knee: 0.0, gain: 0.25, tint: [1.0; 3] }] });
+        recipe.pack().unwrap()
+    }
+
+    #[test]
+    fn native_optics_applies_the_staged_samples_and_roundtrips_without_losing_alpha() {
+        for (depth, format, profile) in [(16, PixelFormat::RGBA16, craft_cms::Builtin::DisplayP3), (32, PixelFormat::RGBA32F, craft_cms::Builtin::LinearSrgb)] {
+            let mut s = session(depth);
+            let bounds = Rect::new(0, 0, W, H);
+            s.edit("source", |doc, active| {
+                doc.icc_profile = Some(profile.profile().to_bytes());
+                let mut source = Surface::new(format);
+                source.fill_rect(bounds, &[if depth == 32 { 1.4 } else { 0.513 }, 0.3421, 0.121, 0.45678]);
+                source.fill_rect(Rect::new(8, 8, 9, 9), &[0.6, 0.5, 0.4, 0.0]);
+                *active = Some(doc.insert_above(*active, Layer::new("source", LayerContent::Raster(source))));
+                Ok(())
+            })
+            .unwrap();
+            s.execute("select.rect", json!({"x":4,"y":4,"width":20,"height":16})).unwrap();
+            let original = pixels(&s);
+            s.import_plugin_for_review(&optical_package()).unwrap();
+            let mut enabled = s.review_portrait().unwrap().enable(&s).unwrap();
+            assert!(!enabled.offers_gpu_preview());
+            let preview = enabled.preview(&s, &json!({})).unwrap();
+            assert!(preview.changed > 0);
+            let Replacement::Pixels(staged) = &preview.replacement else { panic!() };
+            let expected = staged.read_region(bounds);
+            assert_eq!(pixels(&s), original);
+            enabled.apply(&mut s).unwrap();
+            let after = pixels(&s);
+            assert_eq!(after, expected);
+            let center = (10 * W as usize + 10) * 4;
+            assert!(after[center] > original[center]);
+            assert!(after[center..center + 3].iter().any(|v| (v * 255.0).fract() != 0.0));
+            for (i, (a, b)) in original.chunks_exact(4).zip(after.chunks_exact(4)).enumerate() {
+                assert_eq!(a[3], b[3]);
+                if a[3] == 0.0 || i < W as usize * 3 {
+                    assert_eq!(a, b);
+                }
+            }
+            let d = s.active().unwrap();
+            let saved = photocraft_format::save_to_bytes(&d.doc, &Default::default()).unwrap();
+            let reopened = photocraft_format::load_from_bytes(&saved).unwrap();
+            assert_eq!(reopened.layer(d.active_layer.unwrap()).unwrap().surface().unwrap().read_region(bounds), after);
+            s.execute("edit.undo", json!({})).unwrap();
+            assert_eq!(pixels(&s), original);
+        }
+    }
+
+    #[test]
+    fn masked_highlights_cannot_feed_float_bloom_or_appear_in_the_preview() {
+        let mut s = session(32);
+        let hole = Rect::new(8, 8, 9, 9);
+        s.edit("masked source", |doc, active| {
+            doc.icc_profile = Some(craft_cms::Builtin::LinearSrgb.profile().to_bytes());
+            let mut selection = Surface::new(PixelFormat::GRAY8);
+            selection.fill_rect(Rect::new(4, 4, 16, 16), &[1.0]);
+            selection.fill_rect(hole, &[0.0]);
+            doc.selection = Some(selection);
+            let mut source = Surface::new(PixelFormat::RGBA32F);
+            source.fill_rect(Rect::new(4, 4, 16, 16), &[0.0, 0.0, 0.0, 1.0]);
+            source.fill_rect(hole, &[20.0, 20.0, 20.0, 1.0]);
+            *active = Some(doc.insert_above(*active, Layer::new("source", LayerContent::Raster(source))));
+            Ok(())
+        })
+        .unwrap();
+        s.import_plugin_for_review(&optical_package()).unwrap();
+        let mut enabled = s.review_portrait().unwrap().enable(&s).unwrap();
+        let preview = enabled.preview(&s, &json!({})).unwrap();
+        assert_eq!(preview.changed, 0);
+        let at = 4 * (4 * preview.size[0] + 4);
+        assert_eq!(&preview.before[at..at + 4], &[0; 4]);
+        assert_eq!(&preview.rgba[at..at + 4], &[0; 4]);
+        s.edit("change profile", |doc, _| {
+            doc.icc_profile = Some(craft_cms::Builtin::Srgb.profile().to_bytes());
+            Ok(())
+        })
+        .unwrap();
+        assert!(enabled.controls(&s).is_err());
+        assert!(s.review_portrait().is_err());
     }
 
     #[test]
