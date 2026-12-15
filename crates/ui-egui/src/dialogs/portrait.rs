@@ -86,6 +86,9 @@ impl Portrait {
                 ui.label(format!("SHA-256  {}", offer.status.digest));
                 ui.label(review.label.as_str());
                 ui.label(tl!(offer.permission));
+                if let Some(summary) = offer.field_summary() {
+                    ui.label(summary);
+                }
                 if matches!(offer.settings, Settings::Mend { .. }) {
                     ui.label(tl!("Select damage plus clean surroundings. Only the painted area is repaired."));
                 } else if matches!(offer.settings, Settings::Grade { .. }) {
