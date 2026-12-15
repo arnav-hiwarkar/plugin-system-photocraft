@@ -919,7 +919,6 @@ fn command_uses_ambient_path(id: &str, params: &Value) -> bool {
         | "brush.presets.importImage"
         | "gradient.presets.importGrd"
         | "shape.presets.importCsh"
-        | "plugin.install"
         | "swatches.import"
         | "style.presets.importAsl"
         | "layer.layerStyle.contours.load"
@@ -937,7 +936,6 @@ fn command_uses_ambient_path(id: &str, params: &Value) -> bool {
         }
         // Toolbar presets: a .tbr read or written by path.
         "edit.toolbar" => params.get("path").is_some() || ["loadPreset", "savePreset"].iter().any(|k| params.get(*k).and_then(|v| v.get("path")).is_some()),
-        "plugin.reload" => true,
         _ => false,
     }
 }

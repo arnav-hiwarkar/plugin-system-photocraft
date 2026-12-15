@@ -20,7 +20,6 @@ pub(crate) mod invoke;
 mod items;
 pub mod native_menu;
 pub mod parity;
-pub mod plugin_ui;
 mod state;
 pub mod view_cmds;
 pub mod workspace_ui;

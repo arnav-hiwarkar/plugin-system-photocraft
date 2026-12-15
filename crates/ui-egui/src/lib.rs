@@ -210,7 +210,6 @@ pub use input::window_keys;
 pub use menus::enable_rules;
 pub use menus::native_menu;
 pub use menus::parity;
-pub use menus::plugin_ui;
 pub use menus::view_cmds;
 pub use menus::workspace_ui;
 pub use panels::actions;

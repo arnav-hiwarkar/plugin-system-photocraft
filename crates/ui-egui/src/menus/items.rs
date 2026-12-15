@@ -263,7 +263,6 @@ pub fn base_rows(app: &PhotocraftApp) -> Vec<Row> {
             rows.insert(at, e);
         }
     }
-    crate::plugin_ui::rows(app, &mut rows);
     if let Some(mask) = app.session.active().and_then(|s| s.active_layer.and_then(|id| s.doc.layer(id))).and_then(|l| l.mask.as_ref())
         && let Some(item) = find(&mut rows, "layer.layerMask.enabled")
     {
@@ -526,7 +525,6 @@ pub(crate) fn holdings(app: &PhotocraftApp) -> u64 {
     for workspace in &app.workspaces.set.saved {
         workspace.id.hash(&mut hasher);
     }
-    photocraft_plugins::registry::revision().hash(&mut hasher);
     // Layer › New's Background entry and Layer › Create / Release Clipping Mask.
     app.session.active().is_none_or(|st| st.doc.background().is_some()).hash(&mut hasher);
     crate::shortcut_dispatch::clip_key_releases(app).hash(&mut hasher);

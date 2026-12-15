@@ -18,7 +18,6 @@ use craft::ui::dialog::{DialogId, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamLayout, ParamResult};
 use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::runtime::memory::{MemoryStage, SaveKey};
-use craft::ui::runtime::requests::PathKind;
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::text::NumberField;
 use photocraft_doc::Document;
@@ -174,10 +173,6 @@ pub fn preview_factor(command: &str, params: &Value, k: u32) -> u32 {
     if k <= 1 || full_resolution_preview(command, params) {
         return 1;
     }
-    // A plug-in's pixel lengths are the params its manifest marks `"unit": "px"` (#7524).
-    if command == photocraft_engine::plugin_cmds::RUN {
-        return photocraft_engine::plugin_cmds::preview_factor(params, k);
-    }
     let Some(spec) = photocraft_engine::commands::find(command) else { return k };
     let k = Param::parse_list(spec.params).into_iter().fold(k, |k, p| match p.kind {
         ParamKind::Range { min, .. } if min > 0.0 && is_pixel_param_of(command, &p.key) => match params.get(&p.key).and_then(Value::as_f64) {
@@ -254,7 +249,7 @@ pub const PREVIEWED: &[&str] = &[
 
 /// Whether the dialog of `command` offers the Preview box and a live preview.
 pub(crate) fn previews(command: &str) -> bool {
-    command.starts_with("filter.") || command == "plugin.run" || PREVIEWED.contains(&command)
+    command.starts_with("filter.") || PREVIEWED.contains(&command)
 }
 
 /// Clouds and Difference Clouds with seed 0 (or none) in their values `params`: they draw new clouds
@@ -525,10 +520,6 @@ pub(crate) fn params(app: &mut PhotocraftApp, command: &str, spec: &str) -> Vec<
             if p.key == "seed" && matches!(p.kind, ParamKind::Int { .. }) {
                 p = p.randomize();
             }
-            // Install Plug-in…: pick the .wasm file instead of typing its path (#7531).
-            if command == "plugin.install" && p.key == "path" {
-                p = p.browse(PathKind::open_file(&["wasm"]));
-            }
             p
         })
         .collect();
@@ -738,8 +729,7 @@ fn convert_profile_option_state(app: &PhotocraftApp) -> Option<(bool, bool)> {
 }
 
 /// The editing target the dialog captures when it opens, as the command's `target` parameter: the
-/// targeted filter mask or layer mask, else the selected colour channels. A spec dialog (a plug-in,
-/// a frame) takes a colour target only for several channels.
+/// targeted filter mask or layer mask, else the selected colour channels. A spec dialog (a frame) takes a colour target only for several channels.
 fn captured_target(app: &PhotocraftApp, command: &str, spec_dialog: bool) -> Option<Value> {
     let follows = photocraft_engine::channel_cmds::follows_target(command);
     if app.filter_mask_targeted() && photocraft_engine::channel_cmds::follows_filter_mask(command) && (follows || spec_dialog) {
@@ -774,7 +764,7 @@ fn field_for(param: &Param, value: &Value) -> Option<FieldValue> {
 }
 
 /// Writes the JSON `values` into `fields`: a key with a row as that row's field, any other key
-/// (a plug-in id, the formatting a warp edits) as it is, so it reaches the command.
+/// (the formatting a warp edits) as it is, so it reaches the command.
 fn overlay(params: &[Param], values: &Map<String, Value>, fields: &mut DialogFields) {
     for (key, value) in values {
         let field = match params.iter().find(|p| p.key == *key) {
@@ -1211,7 +1201,7 @@ pub(crate) fn assign_profile_host(app: &PhotocraftApp, mut dialog: HostedParamDi
 }
 
 /// A filter dialog for `command` whose parameters follow `spec` (registry notation) instead of the
-/// command's own; `fixed` params (e.g. a plug-in id) are passed through. It remembers nothing.
+/// command's own; `fixed` params are passed through. It remembers nothing.
 pub fn open_with_spec(app: &mut PhotocraftApp, command: &str, label: &str, spec: &str, fixed: Map<String, Value>) -> DialogId {
     let params = params(app, command, spec);
     let mut fields = DialogFields::new();
@@ -1262,21 +1252,6 @@ pub fn open_smart_edit(app: &mut PhotocraftApp, command: &str, recorded: &Map<St
     let build = builder(app, command, dialog_title(command, spec.label), params, reset, previews(command), true);
     // PLAN: assumed `open_param_unsaved`, as in `open_with_spec`.
     Ok(crate::dialogs::params::open_param_unsaved(app, command, opening, target, build))
-}
-
-/// [`open_smart_edit`] for a dialog generated from `spec` rather than `command`'s engine spec (a plug-in's own
-/// parameters): the `recorded` parameters overlay the spec's defaults. Alt+Cancel restores the defaults and keeps
-/// the recorded keys the dialog does not show (a plug-in's `id`).
-pub fn open_smart_edit_with_spec(app: &mut PhotocraftApp, command: &str, label: &str, spec: &str, recorded: &Map<String, Value>, target: Value) -> DialogId {
-    let params = params(app, command, spec);
-    let hidden: Map<String, Value> = recorded.iter().filter(|(k, _)| !params.iter().any(|p| p.key == **k)).map(|(k, v)| (k.clone(), v.clone())).collect();
-    let mut fixed = DialogFields::new();
-    overlay(&params, &hidden, &mut fixed);
-    let reset = reset_values(&params, &fixed);
-    let mut opening = DialogFields::new();
-    overlay(&params, recorded, &mut opening);
-    let build = builder(app, command, title_of(label), params, reset, previews(command), true);
-    crate::dialogs::params::open_param_unsaved(app, command, opening, target, build)
 }
 
 /// The command parameters of the dialog values `fields`: the plain map, colours as `#rrggbb`,
@@ -2136,12 +2111,7 @@ pub(crate) fn smart_preview_factor(doc: &Document, command: &str, params: &Value
 
 /// Scale the pixel-sized parameters of `command` down by the preview proxy factor `k`, keeping each above its minimum and negative lengths negative.
 fn scale_preview_params(command: &str, params: &mut Value, k: u32) {
-    if command == photocraft_engine::plugin_cmds::RUN {
-        // A plug-in declares its pixel lengths (`"unit": "px"` in its manifest), and only those
-        // are scaled: a 12 px shift previewed 4 times too wide at k = 4, and a unitless param that
-        // happens to be called `size` or `radius` must not be divided (#7524).
-        photocraft_engine::plugin_cmds::scale_for_preview(params, k);
-    } else if k > 1
+    if k > 1
         && let Some(o) = params.as_object_mut()
     {
         let spec = photocraft_engine::commands::find(command).map(|c| Param::parse_list(c.params)).unwrap_or_default();

@@ -38,6 +38,8 @@ pub const SECTIONS: [(&str, &str); 18] = [
 pub const HIDDEN_UNTIL_IMPLEMENTED: &[&str] = &[
     "workspace.enableFloatingDocumentWindowDocking",
     "performance.legacyCompositing",
+    "plugIns.useAdditionalPluginsFolder",
+    "plugIns.additionalPluginsFolder",
     "plugIns.showExtensionPanels",
     "plugIns.allowScriptsToConnect",
     "type.textEngine",

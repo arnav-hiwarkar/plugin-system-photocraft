@@ -212,7 +212,10 @@ pub(crate) fn apply_filter_to_surface_in(
 ) -> Result<Option<photocraft_raster::Surface>> {
     ctx.check()?;
     // Replays bypass command dispatch; nested paths must still obey the requesting session's
-    // authority, including adjustment LUTs and plug-ins, before any resolver can read them.
+    // authority, including adjustment LUTs, before any resolver can read them.
+    if id == "plugin.run" {
+        return Err(EngineError::Other("This saved plug-in filter can no longer run.".into()));
+    }
     crate::jobs::authorize_render_command(id, params)?;
     // The stack owns progress across filters; the operations below only inherit cancellation.
     let cancelled = || ctx.cancelled();
@@ -229,10 +232,6 @@ pub(crate) fn apply_filter_to_surface_in(
     // Image › Adjustments recorded as smart filters (Levels, Curves, Shadows/Highlights… from PSD).
     if let Some(kind) = id.strip_prefix("image.adjustments.") {
         return crate::adjust_cmds::adjust_as_filter(kind, params, surf, None);
-    }
-    // WebAssembly plug-in smart filters (plugin_cmds).
-    if id == crate::plugin_cmds::RUN {
-        return Ok(crate::plugin_cmds::apply_to_surface(id, params, surf, selection, canvas));
     }
     let Some(mut fp) = params_for(id, params) else { return Ok(None) };
     // A map that can no longer be read (moved or deleted since) leaves the pixels alone, like an

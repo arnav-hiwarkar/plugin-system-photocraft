@@ -1028,11 +1028,6 @@ image.applyDataSet
 file.import.variableDataSets
 file.export.dataSetsAsFiles
 variables.list
-plugin.list
-plugin.install
-plugin.remove
-plugin.reload
-plugin.run
 layer.setExpanded
 layer.setEffectsExpanded
 layer.setEffectsVisible

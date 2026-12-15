@@ -1,5 +1,3 @@
-//! #7942 / #7531: path fields of command dialogs get a Browse… button (Artboards to Files'
-//! folder, Install Plug-in…'s .wasm file) that fills the field from the file service.
 use crate::PhotocraftApp;
 use craft::host::{PickKind, Picked, ScriptedFiles};
 use craft::ui::dialog::DialogId;
@@ -35,10 +33,9 @@ fn open(h: &mut Harness<'_, Box<PhotocraftApp>>, command: &str) -> DialogId {
     dialog
 }
 
-/// A folder row asks for a folder and a file row for a `.wasm` file; each answer fills its own row.
 #[test]
 fn browse_asks_the_file_service_and_fills_the_field() {
-    let files = Arc::new(ScriptedFiles::answering([Picked::Paths(vec!["/tmp/exports".into()]), Picked::Paths(vec!["/tmp/blur.wasm".into()])]));
+    let files = Arc::new(ScriptedFiles::answering([Picked::Paths(vec!["/tmp/exports".into()])]));
     let mut h = harness(files.clone());
     h.state_mut().run("file.new", json!({"width": 64, "height": 64})).unwrap();
     h.state_mut().sync_views();
@@ -51,14 +48,7 @@ fn browse_asks_the_file_service_and_fills_the_field() {
     let ctx = h.ctx.clone();
     crate::dialogs::cancel(h.state_mut(), &ctx, folder).unwrap();
 
-    let plugin = open(&mut h, "plugin.install");
-    h.get_by_label("Browse…").click();
-    h.run_steps(4);
-    assert_eq!(field(&h, plugin, "path"), Some(json!("/tmp/blur.wasm")));
-
     let asked = files.requests();
-    assert_eq!(asked.len(), 2);
+    assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].kind, PickKind::Folder);
-    assert_eq!(asked[1].kind, PickKind::Open);
-    assert_eq!(asked[1].filters.iter().flat_map(|f| f.extensions.clone()).collect::<Vec<_>>(), ["wasm"]);
 }

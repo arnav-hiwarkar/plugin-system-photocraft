@@ -39,7 +39,6 @@ photocraft-io = { workspace = true }
 craft-xml = { workspace = true }
 craft-psd = { workspace = true }
 photocraft-format = { workspace = true }
-photocraft-plugins = { workspace = true }
 base64 = "0.22"
 # Decodes Variable Data Set files saved as Mac OS Roman (#13935).
 encoding_rs = { workspace = true }
@@ -90,8 +89,6 @@ photocraft-io = { workspace = true, features = ["testgen"] }
 photocraft-raw = { workspace = true, features = ["testgen"] }
 photocraft-testkit = { workspace = true }
 exr = { version = "1.73", default-features = false }
-# WebAssembly text -> binary for plug-in test modules (Apache-2.0 WITH LLVM-exception).
-wat = "1.228"
 # Synthetic multi-part EXR fixtures for the parts-commands tests.
 
 # Palette PNGs at 1, 2 and 4 bits and with an eXIf chunk for the Color Table index tests

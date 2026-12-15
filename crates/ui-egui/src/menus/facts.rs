@@ -88,8 +88,6 @@ struct SessionFacts {
     actions: (u64, Option<(usize, usize)>, u8),
     /// Edit › Undo's Actions-library or layer-opacity label, including the tool-history routing it follows.
     undo_label: Option<&'static str>,
-    /// The installed plug-ins' revision: a plug-in's menu item needs it installed.
-    plugins: u64,
 }
 
 /// The preferences the rows show.
@@ -254,7 +252,6 @@ impl<'a> RuleFacts<'a> {
                 mask_targeted: s.tools.mask_targeted,
                 actions: (s.actions().list.revision(), s.recording.target, s.recording.playing),
                 undo_label: super::state::undo_menu_label(app),
-                plugins: photocraft_plugins::registry::revision(),
             },
             ui: UiRuleFacts {
                 tool: ui.tool as u64,

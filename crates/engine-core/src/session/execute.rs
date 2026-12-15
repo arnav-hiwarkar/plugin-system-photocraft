@@ -493,11 +493,9 @@ fn makes_selection(params: &Value) -> bool {
     })
 }
 
-/// A Bitmap document holds only black and white, so Photoshop greys out its filters and its
-/// Image › Adjustments, all but Invert (#10484), filter plug-ins included (`plugin.run`; the
-/// other `plugin.*` commands manage plug-ins). Catalogue queries still answer.
+/// A Bitmap document holds only black and white, so Photoshop greys out filters and most adjustments.
 fn bitmap_mode_refusal(s: &Session, id: &str, params: &Value) -> Option<&'static str> {
-    let edits = (id.starts_with("filter.") || id.starts_with("image.adjustments.") || id == "plugin.run")
+    let edits = (id.starts_with("filter.") || id.starts_with("image.adjustments."))
         && id != "image.adjustments.invert"
         && !id.ends_with(".list")
         // Only the Filter Gallery answers `{"list": true}` with its catalogue; other commands ignore it.

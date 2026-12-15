@@ -300,10 +300,6 @@ fn invoke_early_commands(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str,
         return Some(r);
     }
 
-    // Filter › Plug-ins (installed WebAssembly plug-ins, Install Plug-in…).
-    if let Some(r) = crate::plugin_ui::menu(app, id, params) {
-        return Some(r);
-    }
     // History panel menu › History Options… (without params: its dialog).
     if let Some(r) = crate::history_options_ui::menu(app, id, params) {
         return Some(r);

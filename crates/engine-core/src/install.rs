@@ -110,7 +110,6 @@ const TABLES: &[Table] = &[
     ("jobs", crate::jobs::specs),
     ("wia_cmds", crate::wia_cmds::specs),
     ("variables_cmds", crate::variables_cmds::specs),
-    ("plugin_cmds", crate::plugin_cmds::specs),
     ("group_view_cmds", crate::group_view_cmds::specs),
     ("fx_view_cmds", crate::fx_view_cmds::specs),
     ("fx_visibility_cmds", crate::fx_visibility_cmds::specs),
@@ -177,7 +176,6 @@ pub fn register(install: &mut Install) {
     hooks.run_params.push(crate::filters_ext::journal_shape_path);
     hooks.run_params.push(crate::print_cmds::journal_params);
     hooks.after_edit.push(crate::edit_menu_cmds::after_command);
-    hooks.prefs_applied.push(|s| crate::plugin_cmds::sync_prefs(s));
     hooks.document_closing.push(|s, index| {
         if let Some(id) = s.docs.get(index).map(|d| d.doc.id) {
             s.slot_or_default_mut::<SubjectCache>().forget_doc(id);

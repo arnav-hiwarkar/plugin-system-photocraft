@@ -32,7 +32,6 @@ pub(crate) const INCOMPLETE: &[&str] = &[
     "layer.videoLayers.newVideoLayerFromFile",
     "path.stroke",
     "path.transform",
-    "plugin.run",
     "prefs.set",
     "shape.create",
     "shape.edit",
