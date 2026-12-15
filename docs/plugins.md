@@ -52,3 +52,7 @@ Raster programs can use local averages and detail within the selection, a slope 
 adjacent pixels, and brush, selection and opacity values. Radius affects the local
 average. Detail and Tone appear only when the program uses the adjusted source.
 A new stroke changes the final coverage without changing the local average.
+
+### Named plugin variations
+
+After Enable, select a variation under the package controls. Try Blueprint or Charcoal in Impression, or import Duet for a portable grade. Choices replace the package sliders and colors together and leave the current mask and native settings intact. Refine the controls and run Preview before Apply.

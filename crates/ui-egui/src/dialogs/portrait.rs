@@ -137,6 +137,16 @@ impl Portrait {
                     }
                 });
                 egui::ScrollArea::vertical().max_height(115.0).show(ui, |ui| {
+                    if !enabled.package().variations.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(tl!("Variations"));
+                            for choice in &enabled.package().variations {
+                                if ui.add_enabled(choice.values() != self.values.as_slice(), egui::Button::new(choice.name.as_str())).clicked() {
+                                    self.dirty |= choice.select(&mut self.values);
+                                }
+                            }
+                        });
+                    }
                     self.dirty |= enabled.package().edit_srgb(&mut self.values, |label, rgb| {
                         ui.horizontal(|ui| {
                             let changed = ui.color_edit_button_srgb(rgb).changed();
