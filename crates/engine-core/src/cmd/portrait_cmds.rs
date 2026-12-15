@@ -3,7 +3,7 @@ use craft_plugin_lab::{
     mend::{Mend, Sample},
     portrait::{Pass, Selection},
 };
-use craft_plugin_review::{BoundProgram, Cancellation, Capabilities, Grant, Offer, reference::Reference};
+use craft_plugin_review::{Adapter, BoundProgram, Cancellation, Grant, Offer, reference::Reference};
 pub use craft_plugin_review::{Control, PreviewTask, Settings};
 use photocraft_color::{ColorMode, SampleType};
 use photocraft_doc::{BlendMode, DocId, Layer, LayerContent, LayerId, PixelFormat};
@@ -513,22 +513,7 @@ impl Session {
     }
 
     pub fn review_portrait(&self) -> std::result::Result<Review, String> {
-        let offer = self.plugin_review.offer_one_of(
-            &[Reference::Portrait, Reference::Grade, Reference::Mend],
-            Capabilities {
-                field_v1: true,
-                field_v2: true,
-                field_v3: true,
-                variations: true,
-                outputs: false,
-                raster: true,
-                sliders: true,
-                colors: true,
-                lut: true,
-                mask_paint: true,
-                pressure: true,
-            },
-        )?;
+        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV1)?;
         let target = target(self).map_err(|e| e.to_string())?;
         if matches!(offer.settings, Settings::Mend { .. }) {
             flat_target(self, target.layer).map_err(|e| e.to_string())?;
