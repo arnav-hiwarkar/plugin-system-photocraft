@@ -1341,11 +1341,21 @@ mod tests {
         d.doc.layer(d.active_layer.unwrap()).unwrap().surface().unwrap().read_region(Rect::new(0, 0, W, H))
     }
 
+    fn stride(px: &[f32]) -> usize {
+        let count = (W * H) as usize;
+        assert_eq!(px.len() % count, 0);
+        let channels = px.len() / count;
+        assert!(matches!(channels, 3 | 4));
+        channels
+    }
+
     fn roughness(px: &[f32], r: Rect) -> f32 {
+        let channels = stride(px);
         let mut sum = 0.0;
         for y in r.y0..r.y1 {
             for x in r.x0 + 1..r.x1 {
-                let (a, b) = (((y * W + x) * 3) as usize, ((y * W + x - 1) * 3) as usize);
+                let a = (y * W + x) as usize * channels;
+                let b = a - channels;
                 sum += (px[a] - px[b]).abs();
             }
         }
@@ -1356,6 +1366,7 @@ mod tests {
     fn smooths_inside_the_selection_only_and_undoes_in_one_step() {
         let mut s = session(8);
         let before = pixels(&s);
+        let channels = stride(&before);
         let inside = Rect::new(10, 8, 30, 22);
         s.execute("select.rect", json!({"x": inside.x0, "y": inside.y0, "width": inside.width(), "height": inside.height()})).unwrap();
         retouch(&mut s, json!({"detail": 10})).unwrap();
@@ -1365,8 +1376,8 @@ mod tests {
         for y in 0..H {
             for x in 0..W {
                 if !(inside.x0 - 1..inside.x1 + 1).contains(&x) || !(inside.y0 - 1..inside.y1 + 1).contains(&y) {
-                    let i = ((y * W + x) * 3) as usize;
-                    assert_eq!(after[i..i + 3], before[i..i + 3], "({x},{y}) is outside the selection");
+                    let i = (y * W + x) as usize * channels;
+                    assert_eq!(after[i..i + channels], before[i..i + channels], "({x},{y}) is outside the selection");
                 }
             }
         }
@@ -1381,7 +1392,8 @@ mod tests {
         retouch(&mut s, json!({"detail": 0, "brush": "hard-liner", "strokes": [[[5, 15, 1.0], [35, 15, 1.0]]]})).unwrap();
         let after = pixels(&s);
         assert!(roughness(&after, Rect::new(5, 14, 35, 17)) < roughness(&before, Rect::new(5, 14, 35, 17)));
-        assert_eq!(after[..3 * W as usize * 5], before[..3 * W as usize * 5], "rows far from the stroke stay");
+        let edge = stride(&before) * W as usize * 5;
+        assert_eq!(after[..edge], before[..edge], "rows far from the stroke stay");
     }
 
     #[test]
