@@ -1,7 +1,7 @@
 use craft::ui::contract::Bind;
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
-use photocraft_engine::portrait_cmds::{Control, Enabled, Preview, PreviewTask, Review, Settings};
+use photocraft_engine::portrait_cmds::{Control, Enabled, Preview, PreviewBackend, PreviewTask, Review, Settings};
 use serde_json::json;
 
 use crate::PhotocraftApp;
@@ -25,6 +25,8 @@ struct Portrait {
     detail: f32,
     tone: f32,
     preview: Option<egui::TextureHandle>,
+    gpu: bool,
+    backend: Option<PreviewBackend>,
     before: Option<egui::TextureHandle>,
     show_before: bool,
     copy: bool,
@@ -205,11 +207,21 @@ impl Portrait {
                     self.dirty |= ui.add(egui::Slider::new(&mut self.tone, 0.0..=200.0).text(tl!("Tone")).suffix("%")).changed();
                 }
             }
+            if self.enabled.as_ref().is_some_and(Enabled::offers_gpu_preview) {
+                self.dirty |= ui.checkbox(&mut self.gpu, tl!("Try GPU for field preview")).changed();
+            }
             if ui.button(tl!("Preview")).clicked() {
                 self.action = Some(Action::Preview);
                 self.dirty = true;
             }
             if self.preview.is_some() {
+                if let Some(backend) = self.backend {
+                    ui.label(match backend {
+                        PreviewBackend::Cpu => tl!("Last preview · CPU"),
+                        PreviewBackend::Gpu => tl!("Last preview · GPU field"),
+                        PreviewBackend::CpuFallback => tl!("Last preview · CPU fallback"),
+                    });
+                }
                 self.paint_mask(ui);
                 if self.dirty {
                     ui.label(tl!("Preview again to see the new settings and brush mask."));
@@ -387,6 +399,7 @@ impl Portrait {
         let enabled = self.enabled.as_mut().ok_or("Enable the package first.")?;
         let result = enabled.accept(session, preview).map_err(|e| e.to_string())?;
         self.extent = result.extent();
+        self.backend = Some(result.backend);
         self.changed = result.changed;
         self.show_before = false;
         self.before = (!result.before.is_empty()).then(|| {
@@ -447,6 +460,7 @@ impl Portrait {
                     }
                 };
                 let job = enabled.start_with(session, &params, &self.values).map_err(|e| e.to_string())?;
+                let job = if self.gpu { job.with_gpu_preview() } else { job };
                 let wake = ctx.clone();
                 self.running = Some(PreviewTask::start(move || job.render(), move || wake.request_repaint())?);
             }

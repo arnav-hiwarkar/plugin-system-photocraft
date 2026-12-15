@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [features]
+plugin-gpu = ["dep:craft-pixel-gpu"]
 # Exposes the allocation failpoints (`allocation::fail_next_for_test`) to other engine crates' tests; only dev-dependencies turn it on.
 failpoints = []
 
@@ -68,6 +69,7 @@ unicode-normalization = "0.1"
 chrono = { workspace = true, features = ["wasmbind"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+craft-pixel-gpu = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "2c5f73168db4c8e998ad8ffa1ddb64284fc56a5e", optional = true }
 tempfile = "3"
 # Quick Export's assets folder is named after the user's Documents folder as the platform says it (a
 # Windows known folder moved off the profile, the XDG documents directory). Already in the lock file.

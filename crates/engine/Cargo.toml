@@ -13,6 +13,7 @@ workspace = true
 path = "src/facade.rs"
 
 [features]
+plugin-gpu = ["photocraft-engine-core/plugin-gpu"]
 # Real-file corpus tests (opt-in; `cargo xtask test-corpus`). Fail when the corpus is missing.
 corpus = ["photocraft-engine-vector/corpus"]
 

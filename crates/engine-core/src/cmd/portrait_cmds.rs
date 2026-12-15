@@ -314,6 +314,7 @@ fn repair_surface(area: Rect, samples: &[Sample], cancellation: &Cancellation) -
 }
 
 pub struct Job {
+    gpu_requested: bool,
     layer: LayerId,
     bounds: Rect,
     params: Value,
@@ -329,8 +330,14 @@ pub struct Job {
 }
 
 impl Job {
+    #[must_use]
+    pub fn with_gpu_preview(mut self) -> Self {
+        self.gpu_requested = matches!(&self.operation, Operation::Color(pass, None) if pass.field.is_some());
+        self
+    }
+
     pub fn render(self) -> std::result::Result<Preview, String> {
-        let Self { layer, bounds, params, operation, frozen, surface, reference, selection, brush, strokes, cancellation, request } = self;
+        let Self { layer, bounds, params, operation, frozen, surface, reference, selection, brush, strokes, cancellation, request, gpu_requested } = self;
         let cancelled = || cancellation.is_cancelled();
         if cancelled() {
             return Err("Preview cancelled.".into());
@@ -417,6 +424,7 @@ impl Job {
             photocraft_raster::spill::check_since(scratch)?;
         }
         let mut before = Vec::new();
+        let mut backend = PreviewBackend::Cpu;
         let mut closeup = None;
         let (touched, changed, replacement, size, rgba) = match operation {
             Operation::Color(pass, program) => {
@@ -431,7 +439,21 @@ impl Job {
                         selection
                     }
                 };
-                let output = selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled)?;
+                let output = if gpu_requested {
+                    #[cfg(all(feature = "plugin-gpu", not(target_arch = "wasm32")))]
+                    {
+                        let output = selection.render_using(&pass, paint.as_ref(), grade.as_ref(), Some(&craft_pixel_gpu::Gpu), cancelled)?;
+                        backend = if output.accelerated { PreviewBackend::Gpu } else { PreviewBackend::CpuFallback };
+                        output
+                    }
+                    #[cfg(any(not(feature = "plugin-gpu"), target_arch = "wasm32"))]
+                    {
+                        backend = PreviewBackend::CpuFallback;
+                        selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled)?
+                    }
+                } else {
+                    selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled)?
+                };
                 closeup = selection.comparison(&output, 92);
                 if selection.reusable() {
                     input = Some(selection);
@@ -452,7 +474,7 @@ impl Job {
                 (patch.samples.len(), patch.samples.len(), Replacement::Repair(repair), patch.size, patch.thumbnail)
             }
         };
-        Ok(Preview { layer, area, params, request, touched, changed, replacement, size, rgba, before, closeup, frozen: input })
+        Ok(Preview { layer, area, params, request, touched, changed, replacement, size, rgba, before, closeup, frozen: input, backend })
     }
 }
 
@@ -492,7 +514,15 @@ fn comparison(area: Rect, pixels: &[[u8; 4]], mask: &[u8], samples: &[Sample], f
     Some(([2 * w, h], result))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewBackend {
+    Cpu,
+    Gpu,
+    CpuFallback,
+}
+
 pub struct Preview {
+    pub backend: PreviewBackend,
     request: Arc<()>,
     layer: LayerId,
     area: Rect,
@@ -621,6 +651,10 @@ impl Session {
 }
 
 impl Enabled {
+    pub fn offers_gpu_preview(&self) -> bool {
+        cfg!(all(feature = "plugin-gpu", not(target_arch = "wasm32"))) && matches!(self.offer.settings, Settings::Portrait { .. }) && self.offer.field.is_some()
+    }
+
     pub fn controls(&self, s: &Session) -> Result<Settings> {
         let current = target(s, self.reference).inspect_err(|_| self.grant.cancel())?;
         self.grant.check(&s.plugin_review, &current).map_err(refuse)
@@ -711,6 +745,7 @@ impl Enabled {
         let request = Arc::new(());
         self.pending = Some(request.clone());
         Ok(Job {
+            gpu_requested: false,
             layer,
             bounds: doc.bounds(),
             params: p.clone(),
