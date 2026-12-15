@@ -4,8 +4,14 @@ The former WebAssembly filter host and its install, list, remove, reload and run
 
 Saved smart filters retain their recorded parameters. Trying to render or edit a legacy plug-in filter reports an error. Remove or disable the filter to continue without it.
 
-The engine accepts package bytes through `Session::import_plugin_for_review`. Use `compare_plugin_receipt` to compare a test line, `plugin_review_status` to read the result and `clear_plugin_review` to discard it. Review belongs to one session. Even a match leaves the package off. No menu or automation command imports, enables or executes packages.
+The engine accepts package bytes through `Session::import_plugin_for_review`. Use `compare_plugin_receipt` to compare a test line, `plugin_review_status` to read the result and `clear_plugin_review` to discard it. Review belongs to one session. Even a match leaves the package off.
 
-## Portrait Retouch (bundled reference plugin)
+## Portrait Retouch
 
-Filter › Plugins › Portrait Retouch… (`filter.plugins.portraitRetouch`) is compiled in and uses the Craft extension kit's retouch algorithm (`craft_plugin_lab::portrait::Retouch`) and brush presets (`craft_brush_pack`). It is not a package and nothing is loaded at run time. Detail and Tone (0–200 %, 100 leaves the image as it is) and Radius (1–8 px) act inside the selection; paint the selection in Quick Mask to use the pressure brush. Automation can also pass `strokes` (lists of `[x, y, pressure]` in document pixels) painted with the `soft-airbrush` or `hard-liner` preset, clipped to any selection. The dialog's Preview runs on a private copy of the document and OK is one history step. It refuses, with the reason, images that are not 8-bit RGB, layers that are not pixel layers, a mask or channel target, Quick Mask, and areas outside the kit's size limits. Alpha is never written.
+1. Select an area on an unlocked 8-bit RGB pixel layer. For a pressure-painted selection, paint in Quick Mask and exit it first.
+2. Open **Filter › Plugins › Portrait Retouch…**. On desktop, choose a Portrait `.craftplugin` file or select **Import bundled Portrait**. Both paths review the package and leave it Off.
+3. Review the ID, version, SHA-256 digest, requested permission, document and layer. Choose **Enable for this selection** to allow a private preview and one application.
+4. Adjust **Radius** (1–8 pixels), **Detail** and **Tone** (0–200%, with 100% neutral). The initial values come from the package. Choose **Preview** to see a scaled view of the layer within the selection bounds. Preview again after changing a control.
+5. **Apply** commits the full-resolution result as one undo step and preserves opacity. **Cancel** discards the preview. Reimporting or changing the target, including a selection edit followed by Undo, requires fresh consent.
+
+The package supplies data for the kit’s built-in retouch operation. Direct calls to `filter.plugins.portraitRetouch` cannot grant consent or repeat an edit. A native host can use `Session::review_portrait` after importing bytes, present the offer, and call `Review::enable` on explicit consent. `Enabled::preview` also accepts `strokes` (lists of `[x, y, pressure]` points in document pixels) and a `brush` preset of `soft-airbrush` or `hard-liner`. Strokes are clipped to any selection. `Enabled::apply` consumes the preview and grant.

@@ -131,9 +131,7 @@ pub(crate) fn ensure_filter_preview(app: &mut PhotocraftApp, idx: usize, ctx: &e
     let st = app.session.documents().get(idx)?;
     let bounds = st.doc.bounds();
     // Fade previews at full size: it blends one area, like OK does, and has no proxy (#8230).
-    // Portrait Retouch previews at full size too: the kit's area limit is in document pixels, so a
-    // proxy would preview an area that OK then refuses.
-    let k = if cmd == FADE || cmd == photocraft_engine::portrait_cmds::ID { 1 } else { direct_filter_preview_factor(app, &st.doc, &cmd, &params) };
+    let k = if cmd == FADE { 1 } else { direct_filter_preview_factor(app, &st.doc, &cmd, &params) };
     let request = crate::filter_dialog::FilterPreviewKey {
         doc: st.doc.id,
         revision: st.revision,

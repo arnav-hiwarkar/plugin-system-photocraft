@@ -427,11 +427,6 @@ pub(crate) fn params(app: &mut PhotocraftApp, command: &str, spec: &str) -> Vec<
             if command == "layer.new.artboardFromLayers" && matches!(p.key.as_str(), "background" | "color") {
                 return false;
             }
-            // Portrait Retouch masks with the selection in the dialog (paint it in Quick Mask with the
-            // pressure brush); pressure strokes and their preset come from automation only.
-            if command == photocraft_engine::portrait_cmds::ID && matches!(p.key.as_str(), "strokes" | "brush") {
-                return false;
-            }
             !(matches!(
                 command,
                 "edit.fade" | "edit.findAndReplaceText" | "edit.defineBrushPreset" | "edit.defineCustomShape" | "edit.autoAlignLayers" | "edit.autoBlendLayers"
@@ -1087,6 +1082,9 @@ pub fn open_previewing(app: &mut PhotocraftApp, command: &str) -> Result<DialogI
 }
 
 fn open_as(app: &mut PhotocraftApp, command: &str, preview: bool) -> Result<DialogId, String> {
+    if command == photocraft_engine::portrait_cmds::ID {
+        return super::portrait::open(app);
+    }
     let spec = photocraft_engine::commands::find(command).ok_or_else(|| format!("{command} has no dialog"))?;
     let params = params(app, command, spec.params);
     let mut fields = fields(app, command, &params);
