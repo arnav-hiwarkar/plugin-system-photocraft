@@ -84,7 +84,6 @@ cmd/pattern_fill_cmds	store
 cmd/perspective_crop_cmds	image
 cmd/photo_cmds	image
 cmd/pick_cmds	paint
-cmd/plugin_cmds	image
 cmd/preset_import_cmds	store
 cmd/print_cmds	files
 cmd/rasterize_style_cmds	vector

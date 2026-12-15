@@ -12,7 +12,7 @@ workspace = true
 failpoints = []
 
 [dependencies]
-craft-plugin-review = { path = "../../../plugins-craft-extensions/crates/craft-plugin-review" }
+craft-plugin-review = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "065f8654d5e67e97f479fb93b95c87c197f82bd0" }
 craft-tracked = { workspace = true }
 # `#[derive(PlainData)]` for the session areas held in `Tracked`.
 craft-ui-macros = { workspace = true }
