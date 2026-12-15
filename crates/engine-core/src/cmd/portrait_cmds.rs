@@ -5,6 +5,7 @@ use craft_plugin_review::{Cancellation, Capabilities, Grant, Offer, Settings, re
 use photocraft_color::{ColorMode, SampleType};
 use photocraft_doc::{DocId, LayerContent, LayerId};
 use photocraft_geom::Rect;
+use photocraft_raster::Surface;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -17,9 +18,6 @@ pub const ID: &str = "filter.plugins.portraitRetouch";
 const NAME: &str = "Portrait Retouch";
 /// Brush presets the host offers to the pack: PhotoCraft paints masks and reads pen pressure.
 const HOST: [&str; 2] = ["mask.paint", "input.pressure"];
-/// The kit's limits on one side of the retouched area, in pixels.
-const MIN_SIDE: u32 = 2;
-const MAX_SIDE: u32 = craft_brush_pack::MAX_MASK_SIDE as u32;
 /// Most strokes one run takes.
 const MAX_STROKES: usize = 64;
 
@@ -172,11 +170,11 @@ pub struct Enabled {
 
 pub struct Job {
     layer: LayerId,
-    area: Rect,
+    bounds: Rect,
     params: Value,
     pass: Pass,
-    pixels: Vec<[u8; 4]>,
-    coverage: Vec<u8>,
+    surface: Surface,
+    selection: Option<Surface>,
     brush: craft_brush_pack::Brush,
     strokes: Vec<Vec<StrokePoint>>,
     cancellation: Cancellation,
@@ -185,19 +183,63 @@ pub struct Job {
 
 impl Job {
     pub fn render(self) -> std::result::Result<Preview, String> {
-        let Self { layer, area, params, pass, pixels, mut coverage, brush, strokes, cancellation, request } = self;
-        if cancellation.is_cancelled() {
+        let Self { layer, bounds, params, pass, surface, selection, brush, strokes, cancellation, request } = self;
+        let cancelled = || cancellation.is_cancelled();
+        if cancelled() {
             return Err("Preview cancelled.".into());
         }
-        let (w, h) = (area.width() as usize, area.height() as usize);
-        if !strokes.is_empty() {
-            let mask = brush.coverage(w, h, &strokes, [area.x0 as f32, area.y0 as f32]).map_err(|e| brush_refusal(e).to_string())?;
-            for (c, m) in coverage.iter_mut().zip(mask.data()) {
-                *c = ((u16::from(*c) * u16::from(*m) + 127) / 255) as u8;
+        let scratch = photocraft_raster::spill::read_error_generation();
+        let solid = selection.as_ref().and_then(Surface::known_solid_selection);
+        let wanted = match &selection {
+            Some(sel) => {
+                sel.scratch_health()?;
+                solid.unwrap_or_else(|| sel.content_bounds())
             }
+            None => stroke_bounds(&strokes),
+        };
+        let area = wanted.intersect(&bounds);
+        if area.is_empty() {
+            return Err("The selection is outside the image.".into());
         }
-
-        let output = pass.render(area.width() as usize, &pixels, &coverage, || cancellation.is_cancelled())?;
+        let (w, h) = (area.width() as usize, area.height() as usize);
+        pass.admit(w, h)?;
+        let paint = if strokes.is_empty() {
+            None
+        } else {
+            Some(brush.coverage_until(w, h, &strokes, [area.x0 as f32, area.y0 as f32], cancelled).map_err(|e| brush_refusal(e).to_string())?)
+        };
+        let mut coverage = Vec::new();
+        let mut pixels = Vec::new();
+        let memory = "Not enough memory for a private preview. Choose a smaller area.";
+        coverage.try_reserve_exact(w * h).map_err(|_| memory)?;
+        pixels.try_reserve_exact(w * h).map_err(|_| memory)?;
+        let mask = selection.as_ref().filter(|_| solid.is_none());
+        for first in (0..h).step_by(64) {
+            if cancelled() {
+                return Err("Preview cancelled.".into());
+            }
+            let end = (first + 64).min(h);
+            let rect = Rect::new(area.x0, area.y0 + first as i32, area.x1, area.y0 + end as i32);
+            if let Some(sel) = mask {
+                if sel.format().channels() != 1 {
+                    return Err("Expected a single-channel selection.".into());
+                }
+                if sel.format().sample == SampleType::U8 {
+                    let bytes = sel.try_to_interleaved(rect).map_err(|e| format!("Cannot read the selection. {e}"))?;
+                    coverage.extend_from_slice(&bytes);
+                } else {
+                    let values = sel.try_read_region(rect).map_err(|e| format!("Cannot read the selection. {e}"))?;
+                    coverage.extend(values.into_iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+                }
+            } else {
+                coverage.resize(w * end, 255);
+            }
+            pixels.resize(w * end, [0; 4]);
+            surface.read_rgba8_into(rect, &mut pixels[w * first..]);
+        }
+        surface.region_health(area)?;
+        photocraft_raster::spill::check_since(scratch)?;
+        let output = pass.render_masked(w, &pixels, &coverage, paint.as_ref(), cancelled)?;
         Ok(Preview { layer, area, params, request, touched: output.touched, rgb: output.rgb, size: output.size, rgba: output.thumbnail })
     }
 }
@@ -300,38 +342,15 @@ impl Enabled {
         let req = request(p, settings)?;
         let layer = current.layer;
         let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
-        let scratch = photocraft_raster::spill::read_error_generation();
         let brush = match req.brush.as_deref() {
             Some(name) => self.pack.brush(name).map_err(brush_refusal)?,
             None => self.pack.brushes().first().ok_or_else(|| refuse("the pack contains no brushes"))?,
         };
         let pass = Pass { radius: req.radius, detail_gain: req.detail, tone_gain: req.tone, field: self.field.clone() };
 
-        let selection = doc.selection.as_ref();
-        let wanted = match selection {
-            Some(sel) => sel.content_bounds(),
-            None if !req.strokes.is_empty() => stroke_bounds(&req.strokes),
-            None => return Err(refuse("select the skin to retouch first, or paint it in Quick Mask")),
-        };
-        let area = wanted.intersect(&doc.bounds());
-        if area.is_empty() {
-            return Err(refuse("the selection is outside the image"));
+        if doc.selection.is_none() && req.strokes.is_empty() {
+            return Err(refuse("select the skin to retouch first, or paint it in Quick Mask"));
         }
-        let (w, h) = (area.width(), area.height());
-        if !(MIN_SIDE..=MAX_SIDE).contains(&w) || !(MIN_SIDE..=MAX_SIDE).contains(&h) {
-            return Err(refuse(format!("it retouches areas of {MIN_SIDE}–{MAX_SIDE} pixels a side; this one is {w} × {h}. Select a smaller area")));
-        }
-        let (w, h) = (w as usize, h as usize);
-        pass.admit(w, h).map_err(refuse)?;
-        let cover: Vec<u8> = match selection {
-            Some(sel) => sel
-                .try_read_region(area)
-                .map_err(|e| refuse(format!("cannot read the selection. {e}")))?
-                .iter()
-                .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
-                .collect(),
-            None => vec![255; w * h],
-        };
         let l = doc.layer(layer).ok_or(EngineError::NoLayer(layer))?;
         let name = &l.name;
         let LayerContent::Raster(surf) = &l.content else {
@@ -341,21 +360,15 @@ impl Enabled {
         if format.mode != ColorMode::Rgb || format.sample != SampleType::U8 {
             return Err(refuse(format!("\"{name}\" does not hold 8-bit RGB pixels")));
         }
-        let mut rgba = Vec::new();
-        rgba.try_reserve_exact(w * h).map_err(|_| refuse("not enough memory for a private copy. Choose a smaller area"))?;
-        rgba.resize(w * h, [0; 4]);
-        surf.read_rgba8_into(area, &mut rgba);
-        surf.region_health(area).map_err(refuse)?;
-        photocraft_raster::spill::check_since(scratch).map_err(refuse)?;
         let request = Arc::new(());
         self.pending = Some(request.clone());
         Ok(Job {
             layer,
-            area,
+            bounds: doc.bounds(),
             params: p.clone(),
             pass,
-            pixels: rgba,
-            coverage: cover,
+            surface: surf.clone(),
+            selection: doc.selection.clone(),
             brush: brush.clone(),
             strokes: req.strokes,
             cancellation: self.grant.cancellation(),
@@ -391,17 +404,13 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let surf = doc.layer_mut(layer).and_then(|l| l.surface_mut()).ok_or(EngineError::NoLayer(layer))?;
         let n = surf.format().channels();
         let w = area.width() as usize;
-        for (i, rows) in rgb.chunks(w * 64).enumerate() {
-            let y = area.y0 + (i * 64) as i32;
-            let rect = Rect::new(area.x0, y, area.x1, y + (rows.len() / w) as i32);
-            let mut samples = surf.try_read_region(rect).map_err(|e| refuse(format!("cannot read the layer. {e}")))?;
-            for (px, color) in samples.chunks_exact_mut(n).zip(rows) {
-                for c in 0..3 {
-                    px[c] = f32::from(color[c]) / 255.0;
-                }
+        surf.try_write_rows_with(area, |y, x, dst| {
+            let first = (y - area.y0) as usize * w + (x - area.x0) as usize;
+            for (pixel, color) in dst.chunks_exact_mut(n).zip(&rgb[first..]) {
+                pixel[..3].copy_from_slice(color);
             }
-            surf.try_write_region(rect, &samples).map_err(|e| refuse(format!("cannot write the preview. {e}")))?;
-        }
+        })
+        .map_err(|e| refuse(format!("cannot write the preview. {e}")))?;
         Ok(json!({ "layer": layer.0, "area": [area.x0, area.y0, area.x1, area.y1], "maskedPixels": touched }))
     })
 }
@@ -416,7 +425,7 @@ pub fn specs() -> Vec<CommandSpec> {
         params: r##"{"detail":0..200=40,"tone":0..200=100,"radius":1..8=3,"brush":string?,"strokes":json?}"##,
         enabled,
         run,
-        journal: true,
+        journal: false,
     }]
 }
 
@@ -474,6 +483,7 @@ mod tests {
         let inside = Rect::new(10, 8, 30, 22);
         s.execute("select.rect", json!({"x": inside.x0, "y": inside.y0, "width": inside.width(), "height": inside.height()})).unwrap();
         retouch(&mut s, json!({"detail": 10})).unwrap();
+        assert!(!s.journal.iter().any(|(id, _)| id == ID));
         let after = pixels(&s);
         assert!(roughness(&after, inside) < roughness(&before, inside));
         for y in 0..H {

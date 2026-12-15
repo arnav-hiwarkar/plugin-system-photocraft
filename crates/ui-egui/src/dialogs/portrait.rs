@@ -76,6 +76,9 @@ impl Portrait {
                 if offer.required.mask_paint {
                     ui.label(tl!("Includes a brush pack for painting coverage."));
                 }
+                if offer.required.pressure {
+                    ui.label(tl!("Uses pen pressure while you paint the preview mask."));
+                }
                 if ui.button(tl!("Enable for this selection")).clicked() {
                     self.action = Some(Action::Enable);
                 }
