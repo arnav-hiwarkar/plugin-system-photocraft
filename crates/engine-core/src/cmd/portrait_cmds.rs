@@ -318,14 +318,66 @@ fn repair_surface(area: Rect, samples: &[Sample], cancellation: &Cancellation) -
     Ok(surface)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenderMode {
+    Cpu,
+    TryGpu,
+    Compare,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Parity {
+    CpuOnlyForSize,
+    Compared { differing: usize, max_delta: u8 },
+}
+
+fn compare_rgb(gpu: &[[u8; 3]], cpu: &[[u8; 3]], cancelled: impl Fn() -> bool) -> std::result::Result<Parity, String> {
+    if gpu.len() != cpu.len() {
+        return Err("Preview sizes differ. Try CPU only.".into());
+    }
+    let mut differing = 0;
+    let mut max_delta = 0;
+    for (a, b) in gpu.chunks(4096).zip(cpu.chunks(4096)) {
+        if cancelled() {
+            return Err("Preview cancelled.".into());
+        }
+        for (a, b) in a.iter().zip(b) {
+            if a != b {
+                differing += 1;
+                for (left, right) in a.iter().zip(b) {
+                    max_delta = max_delta.max(left.abs_diff(*right));
+                }
+            }
+        }
+    }
+    Ok(Parity::Compared { differing, max_delta })
+}
+
+pub struct ReferencePreview {
+    pub size: [usize; 2],
+    pub rgba: Vec<u8>,
+}
+
+fn reference_preview(pixels: &[[u8; 4]], width: usize, height: usize) -> ReferencePreview {
+    let step = width.max(height).div_ceil(144);
+    let size = [width.div_ceil(step), height.div_ceil(step)];
+    let mut rgba = Vec::with_capacity(size[0] * size[1] * 4);
+    for row in pixels.chunks_exact(width).step_by(step) {
+        for pixel in row.iter().step_by(step) {
+            rgba.extend_from_slice(pixel);
+        }
+    }
+    ReferencePreview { size, rgba }
+}
+
 pub struct Job {
     budget: Option<craft_plugin_review::PortraitBudget>,
-    gpu_requested: bool,
+    mode: RenderMode,
     layer: LayerId,
     bounds: Rect,
     params: Value,
     operation: Operation,
-    frozen: Option<(Rect, Selection)>,
+    frozen: Option<(Rect, Selection, Vec<ReferencePreview>)>,
     surface: Surface,
     references: [Option<Surface>; 2],
     selection: Option<Surface>,
@@ -338,13 +390,23 @@ pub struct Job {
 impl Job {
     #[must_use]
     pub fn with_gpu_preview(mut self) -> Self {
-        self.gpu_requested = matches!(&self.operation, Operation::Color(pass, grade) if pass.field.is_some() || grade.is_some());
+        if matches!(&self.operation, Operation::Color(pass, grade) if pass.field.is_some() || grade.is_some()) {
+            self.mode = RenderMode::TryGpu;
+        }
         self
     }
 
+    #[must_use]
+    pub fn with_gpu_comparison(self) -> Self {
+        let mut job = self.with_gpu_preview();
+        if job.mode == RenderMode::TryGpu {
+            job.mode = RenderMode::Compare;
+        }
+        job
+    }
+
     pub fn render(self) -> std::result::Result<Preview, String> {
-        let Self { budget, layer, bounds, params, operation, frozen, surface, references, selection, brush, strokes, cancellation, request, gpu_requested } =
-            self;
+        let Self { budget, layer, bounds, params, operation, frozen, surface, references, selection, brush, strokes, cancellation, request, mode } = self;
         let cancelled = || cancellation.is_cancelled();
         if cancelled() {
             return Err("Preview cancelled.".into());
@@ -384,9 +446,9 @@ impl Job {
         } else {
             Some(brush.coverage_until(w, h, &strokes, [area.x0 as f32, area.y0 as f32], cancelled).map_err(|e| brush_refusal(e).to_string())?)
         };
-        let mut input = match frozen {
-            Some((previous, input)) if previous == area && matches!(&operation, Operation::Color(..)) => Some(input),
-            _ => None,
+        let (mut input, mut donors) = match frozen {
+            Some((previous, input, donors)) if previous == area && matches!(&operation, Operation::Color(..)) => (Some(input), donors),
+            _ => (None, Vec::new()),
         };
         let mut coverage = Vec::new();
         let mut pixels = Vec::new();
@@ -451,6 +513,7 @@ impl Job {
         }
         let mut before = Vec::new();
         let mut backend = PreviewBackend::Cpu;
+        let mut parity = None;
         let mut closeup = None;
         let (touched, changed, replacement, size, rgba) = match operation {
             Operation::Color(pass, program) => {
@@ -459,6 +522,12 @@ impl Job {
                     Some(cached) => cached,
                     None => {
                         let mut selection = Selection::from_rgba8(w, pixels, coverage)?;
+                        for donor in samples.iter().flatten() {
+                            if cancelled() {
+                                return Err("Preview cancelled.".into());
+                            }
+                            donors.push(reference_preview(donor, w, h));
+                        }
                         let [first, second] = samples;
                         if let Some(pixels) = first {
                             selection = selection.with_reference(pixels)?;
@@ -469,7 +538,10 @@ impl Job {
                         selection
                     }
                 };
-                let output = if gpu_requested {
+                let mut output = if mode == RenderMode::Compare && w * h > 2_097_152 {
+                    parity = Some(Parity::CpuOnlyForSize);
+                    selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled)?
+                } else if mode != RenderMode::Cpu {
                     #[cfg(all(feature = "plugin-gpu", not(target_arch = "wasm32")))]
                     {
                         let output = selection.render_using(&pass, paint.as_ref(), grade.as_ref(), Some(&craft_pixel_gpu::Gpu), cancelled)?;
@@ -484,6 +556,15 @@ impl Job {
                 } else {
                     selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled)?
                 };
+                if mode == RenderMode::Compare && output.accelerated {
+                    let cpu = selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled)?;
+                    let comparison = compare_rgb(&output.rgb, &cpu.rgb, cancelled)?;
+                    if matches!(comparison, Parity::Compared { max_delta: 2.., .. }) {
+                        output = cpu;
+                        backend = PreviewBackend::CpuFallback;
+                    }
+                    parity = Some(comparison);
+                }
                 closeup = selection.comparison(&output, 92);
                 if selection.reusable() {
                     input = Some(selection);
@@ -504,7 +585,7 @@ impl Job {
                 (patch.samples.len(), patch.samples.len(), Replacement::Repair(repair), patch.size, patch.thumbnail)
             }
         };
-        Ok(Preview { layer, area, params, request, touched, changed, replacement, size, rgba, before, closeup, frozen: input, backend })
+        Ok(Preview { layer, area, params, request, touched, changed, replacement, size, rgba, before, closeup, frozen: input, backend, parity, donors })
     }
 }
 
@@ -552,7 +633,9 @@ pub enum PreviewBackend {
 }
 
 pub struct Preview {
+    pub donors: Vec<ReferencePreview>,
     pub backend: PreviewBackend,
+    pub parity: Option<Parity>,
     request: Arc<()>,
     layer: LayerId,
     area: Rect,
@@ -739,7 +822,7 @@ impl Enabled {
     }
 
     pub fn start_with(&mut self, s: &Session, p: &Value, values: &[f32]) -> Result<Job> {
-        let frozen = self.preview.take().and_then(|p| p.frozen.map(|f| (p.area, f)));
+        let frozen = self.preview.take().and_then(|p| p.frozen.map(|f| (p.area, f, p.donors)));
         self.pending = None;
         if p.as_object().is_none_or(|fields| {
             fields.keys().any(|key| !matches!(key.as_str(), "detail" | "tone" | "radius" | "strength" | "reach" | "texture" | "strokes" | "brush"))
@@ -795,7 +878,7 @@ impl Enabled {
         self.pending = Some(request.clone());
         Ok(Job {
             budget: self.offer.portrait_budget(),
-            gpu_requested: false,
+            mode: RenderMode::Cpu,
             layer,
             bounds: doc.bounds(),
             params: p.clone(),
