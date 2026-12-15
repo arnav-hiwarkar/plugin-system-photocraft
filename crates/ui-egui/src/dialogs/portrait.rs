@@ -233,6 +233,10 @@ impl StackDialog for Portrait {
     }
 
     fn show(&mut self, ui: &mut egui::Ui, _stack: &DialogStack) -> Option<DialogResult<Enabled>> {
+        let injected = craft::ui::runtime::windows::WindowHost::of(ui.ctx()).injected_pass();
+        if injected {
+            ui.disable();
+        }
         let mut ready = self.ready();
         let shown = FormDialog::new(tl!("Portrait Retouch").to_string(), Bind::bound(&mut ready))
             .alt_resets(false)
@@ -244,6 +248,10 @@ impl StackDialog for Portrait {
                 *ready = self.ready();
                 *ready
             });
+        if injected {
+            self.action = None;
+            return None;
+        }
         if shown.accepted.is_some() && self.ready() {
             return self.enabled.take().map(DialogResult::Ok);
         }
@@ -252,11 +260,14 @@ impl StackDialog for Portrait {
 }
 
 pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let automated = app.automation_input || app.control_invoked || app.programmatic_playback || app.session.authorize.is_some();
     if let Some(result) = app.framework.dialogs.take::<Portrait>() {
-        if let DialogResult::Ok(enabled) = result
-            && let Err(e) = enabled.apply(&mut app.session)
-        {
-            crate::notices::error(app, e.to_string());
+        if let DialogResult::Ok(enabled) = result {
+            if automated {
+                crate::notices::error(app, tl!("Apply Portrait Retouch yourself in the editor window.").to_string());
+            } else if let Err(e) = enabled.apply(&mut app.session) {
+                crate::notices::error(app, e.to_string());
+            }
         }
         ctx.request_repaint();
         return;
@@ -280,6 +291,10 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     let Some(action) = dialog.action.take() else { return };
+    if automated {
+        dialog.error = Some(tl!("Review and enable Portrait Retouch yourself in the editor window.").to_string());
+        return;
+    }
     ctx.request_repaint();
     #[cfg(not(target_arch = "wasm32"))]
     if matches!(action, Action::Choose) {
