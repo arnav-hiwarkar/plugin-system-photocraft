@@ -30,7 +30,7 @@ struct Portrait {
     before: Option<egui::TextureHandle>,
     show_before: bool,
     copy: bool,
-    reference: Option<usize>,
+    references: [Option<usize>; 2],
     scope: Option<String>,
     error: Option<String>,
     running: Option<PreviewTask<Preview>>,
@@ -56,6 +56,10 @@ pub(super) fn open(app: &mut PhotocraftApp) -> Result<DialogId, String> {
         return Err(tl!("Select the area to retouch first. You can paint a selection in Quick Mask.").into());
     }
     Ok(app.framework.dialogs.open(Portrait::default()))
+}
+
+fn reference_title(slot: usize) -> &'static str {
+    if slot == 0 { tl!("Read only · Reference 1") } else { tl!("Read only · Reference 2") }
 }
 
 impl Portrait {
@@ -111,19 +115,29 @@ impl Portrait {
                 }
                 if offer.required.reference {
                     ui.strong(tl!("Read and write only the selected pixels on the target above."));
-                    ui.label(tl!("Choose a read-only reference for the same selection. Maximum selection bounds are 4,194,304 pixels."));
-                    if review.references().next().is_none() {
-                        ui.label(tl!("No other eligible layer. Add a visible top-level RGB8 Normal pixel layer at full opacity without masks, clipping or styles and import again."));
+                    let count = if offer.required.second_reference {
+                        ui.label(tl!("Choose two different read-only layers for the same selection. Maximum selection bounds are 2,097,152 pixels."));
+                        2
                     } else {
-                        egui::ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
-                            for (index, label) in review.references().enumerate() {
-                                if ui.button(label).clicked() {
-                                    self.reference = Some(index);
+                        ui.label(tl!("Choose a read-only reference for the same selection. Maximum selection bounds are 4,194,304 pixels."));
+                        1
+                    };
+                    if review.references().count() < count {
+                        ui.label(tl!("Too few eligible layers. Add visible top-level RGB8 Normal pixel layers at full opacity without masks, clipping or styles and import again."));
+                    } else {
+                        for slot in 0..count {
+                            let title = reference_title(slot);
+                            let chosen = self.references[slot].and_then(|index| review.references().nth(index));
+                            ui.strong(format!("{title}  {}", chosen.unwrap_or(tl!("Choose a layer"))));
+                            egui::ScrollArea::vertical().id_salt(("reference", slot)).max_height(100.0).show(ui, |ui| {
+                                for (index, label) in review.references().enumerate() {
+                                    let mut selected = self.references[slot] == Some(index);
+                                    let available = self.references[1 - slot] != Some(index);
+                                    if ui.add_enabled(available, egui::Checkbox::new(&mut selected, format!("{title} · {label}"))).changed() {
+                                        self.references[slot] = selected.then_some(index);
+                                    }
                                 }
-                            }
-                        });
-                        if let Some(label) = self.reference.and_then(|index| review.references().nth(index)) {
-                            ui.strong(format!("{}  {label}", tl!("Read only")));
+                            });
                         }
                     }
                 } else if review.can_copy() {
@@ -136,7 +150,7 @@ impl Portrait {
                 } else if !matches!(offer.settings, Settings::Mend { .. }) {
                     ui.label(tl!("Apply changes the selected layer. A new copy requires a visible unlinked top-level Normal layer without clipping, masks or styles at full opacity."));
                 }
-                let ready = !offer.required.reference || self.reference.is_some();
+                let ready = (!offer.required.reference || self.references[0].is_some()) && (!offer.required.second_reference || self.references[1].is_some());
                 if ui.add_enabled(ready, egui::Button::new(tl!("Enable for this selection"))).clicked() {
                     self.action = Some(Action::Enable);
                 }
@@ -443,10 +457,19 @@ impl Portrait {
                 if session.active().is_none_or(|d| d.doc.selection.is_none()) {
                     return Err(tl!("Select an area and import again.").into());
                 }
-                if let Some(index) = self.reference {
-                    review.choose_reference(index).map_err(|e| e.to_string())?;
-                    let label = review.references().nth(index).ok_or("Choose a listed reference layer.")?;
-                    self.scope = Some(format!("{}  {}\n{}  {label}", tl!("Read and write"), review.label, tl!("Read only")));
+                if let [Some(first), second] = self.references {
+                    review.choose_reference(first).map_err(|e| e.to_string())?;
+                    if let Some(index) = second {
+                        review.choose_second_reference(index).map_err(|e| e.to_string())?;
+                    }
+                    let mut scope = format!("{}  {}", tl!("Read and write"), review.label);
+                    for (slot, choice) in self.references.iter().enumerate() {
+                        if let Some(index) = choice {
+                            let label = review.references().nth(*index).ok_or("Choose a listed reference layer.")?;
+                            scope.push_str(&format!("\n{}  {label}", reference_title(slot)));
+                        }
+                    }
+                    self.scope = Some(scope);
                 }
                 let enabled = review.enable_for(session, self.copy).map_err(|e| e.to_string())?;
                 match enabled.controls(session).map_err(|e| e.to_string())? {

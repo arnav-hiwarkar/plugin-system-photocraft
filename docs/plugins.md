@@ -32,15 +32,15 @@ Desktop builds with the optional `plugin-gpu` feature show **Try GPU for field p
 
 Native hosts can check `Enabled::offers_gpu_preview()` and opt in per job with `job.with_gpu_preview().render()`. Read `Preview::backend` after acceptance. Package settings and command parameters cannot opt in.
 
-### Use a second layer in a Portrait recipe
+### Use reference layers in a Portrait recipe
 
-Select an area on the layer you want to change. Import a Portrait package that asks for a reference. Check the target name and layer number, then choose a different layer from the read-only list. Even a list with one entry requires a choice. Check the name and number beside **Read only** before choosing **Enable for this selection**.
+Select an area on the layer you want to change. Import a Portrait package that asks for a reference. Check the target name and layer number, then choose a different layer from the read-only list. Even a list with one entry requires a choice. For recipes requesting two references, choose a different layer in each list. Clear a choice to make that layer available in the other list. Check each name and number beside **Read only** before choosing **Enable for this selection**.
 
-Both layers must be visible top-level RGB8 pixel layers in the same document, in Normal mode at full opacity and fill, without masks, clipping, channel exclusions, advanced blending or styles. The target must allow pixel edits. The selection’s bounding rectangle can cover at most 4,194,304 pixels. Narrow a sparse selection if its edges are far apart.
+All layers must be visible top-level RGB8 pixel layers in the same document, in Normal mode at full opacity and fill, without masks, clipping, channel exclusions, advanced blending or styles. The target must allow pixel edits. The selection’s bounding rectangle can cover at most 4,194,304 pixels with one reference or 2,097,152 with two. Narrow a sparse selection if its edges are far apart.
 
-Preview reads the two layers at matching document coordinates. Unselected and fully transparent reference pixels supply no color. Painting a mask narrows the output. **Apply** changes only the target, preserves its opacity and takes one undo step. The reference stays unchanged. Copy output is unavailable for these recipes. Cancel discards the preview. After changing either layer or the selection, even if you undo the change, import and choose again.
+Preview reads all layers at matching document coordinates. Unselected and fully transparent reference pixels supply no color. Painting a mask narrows the output. **Apply** changes only the target, preserves its opacity and takes one undo step. References stay unchanged. Copy output is unavailable for these recipes. Cancel discards the preview. After changing any layer or the selection, even if you undo the change, import and choose again.
 
-Native hosts should present `Review::references()` in order and pass the chosen zero-based index to `Review::choose_reference` before enabling. Each choice belongs to that review. Preview and Apply recheck both layers. The reference input cache belongs to the enabled selection and cannot be supplied through command parameters.
+Native hosts should present `Review::references()` in order and pass the chosen zero-based index to `Review::choose_reference`. When `required.second_reference` is set, also call `Review::choose_second_reference` with the other index before enabling. Each choice belongs to that review. Preview and Apply recheck all layers. The reference input cache belongs to the enabled selection and cannot be supplied through command parameters.
 
 ### Position a point on the preview
 
