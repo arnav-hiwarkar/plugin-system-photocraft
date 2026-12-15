@@ -27,6 +27,7 @@ struct Portrait {
     running: Option<PreviewTask<Preview>>,
     extent: [f32; 4],
     brushes: Vec<String>,
+    values: Vec<f32>,
     brush: usize,
     pressure: f32,
     drawing: bool,
@@ -89,6 +90,24 @@ impl Portrait {
                 ui.label(tl!("Rendering a private preview… Cancel to discard it."));
                 ui.spinner();
                 return;
+            }
+            if let Some(enabled) = &self.enabled
+                && !self.values.is_empty()
+            {
+                ui.horizontal(|ui| {
+                    ui.label(tl!("Package controls"));
+                    if ui.button(tl!("Reset controls")).clicked() {
+                        for (control, value) in enabled.package_controls().iter().zip(&mut self.values) {
+                            *value = control.default;
+                        }
+                        self.dirty = true;
+                    }
+                });
+                egui::ScrollArea::vertical().max_height(115.0).show(ui, |ui| {
+                    for (control, value) in enabled.package_controls().iter().zip(&mut self.values) {
+                        self.dirty |= ui.add(egui::Slider::new(value, control.min..=control.max).text(control.label.as_str())).changed();
+                    }
+                });
             }
             let radius = ui.add(egui::Slider::new(&mut self.radius, 1..=8).text(tl!("Radius")).suffix(" px"));
             let detail = ui.add(egui::Slider::new(&mut self.detail, 0.0..=200.0).text(tl!("Detail")).suffix("%"));
@@ -210,13 +229,14 @@ impl Portrait {
                 }
                 let enabled = review.enable(session).map_err(|e| e.to_string())?;
                 (self.radius, self.detail, self.tone) = enabled.controls(session).map_err(|e| e.to_string())?;
+                self.values = enabled.package_controls().iter().map(|c| c.default).collect();
                 self.brushes = enabled.brushes().map(str::to_owned).collect();
                 self.enabled = Some(enabled);
             }
             Action::Preview => {
                 let enabled = self.enabled.as_mut().ok_or("Enable Portrait first.")?;
                 let params = json!({"radius":self.radius,"detail":self.detail,"tone":self.tone,"strokes":self.strokes,"brush":self.brushes.get(self.brush)});
-                let job = enabled.start(session, &params).map_err(|e| e.to_string())?;
+                let job = enabled.start_with(session, &params, &self.values).map_err(|e| e.to_string())?;
                 let wake = ctx.clone();
                 self.running = Some(PreviewTask::start(move || job.render(), move || wake.request_repaint())?);
             }

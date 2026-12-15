@@ -1,7 +1,7 @@
 use craft_brush_pack::{EXAMPLE_PACK, Pack, StrokePoint};
 use craft_plugin_lab::portrait::Pass;
-pub use craft_plugin_review::PreviewTask;
 use craft_plugin_review::{Cancellation, Capabilities, Grant, Offer, Settings, reference::Reference};
+pub use craft_plugin_review::{Control, PreviewTask};
 use photocraft_color::{ColorMode, SampleType};
 use photocraft_doc::{DocId, LayerContent, LayerId};
 use photocraft_geom::Rect;
@@ -165,7 +165,7 @@ pub struct Enabled {
     preview: Option<Preview>,
     pending: Option<Arc<()>>,
     pack: Pack,
-    field: Option<craft_plugin_review::recipe::Field>,
+    custom: Vec<Control>,
 }
 
 pub struct Job {
@@ -279,7 +279,7 @@ impl Review {
             Some(pack) => pack,
             None => Pack::load(EXAMPLE_PACK, &HOST).map_err(brush_refusal)?,
         };
-        Ok(Enabled { grant, preview: None, pending: None, pack, field: resources.field.cloned() })
+        Ok(Enabled { grant, preview: None, pending: None, pack, custom: self.offer.controls })
     }
 }
 
@@ -296,7 +296,7 @@ impl Session {
     }
 
     pub fn review_portrait(&self) -> std::result::Result<Review, String> {
-        let offer = self.plugin_review.offer_with(Reference::Portrait, Capabilities { field_v1: true, mask_paint: true, pressure: true })?;
+        let offer = self.plugin_review.offer_with(Reference::Portrait, Capabilities::ALL)?;
         let target = target(self).map_err(|e| e.to_string())?;
         let d = self.active().ok_or("no document open")?;
         let label = format!("{} · {} · revision {}", d.doc.name, crate::active_layer_of(self)?.name, d.revision);
@@ -331,7 +331,16 @@ impl Enabled {
         Ok(self.preview.insert(rendered))
     }
 
+    pub fn package_controls(&self) -> &[Control] {
+        &self.custom
+    }
+
     pub fn start(&mut self, s: &Session, p: &Value) -> Result<Job> {
+        let defaults: Vec<_> = self.custom.iter().map(|control| control.default).collect();
+        self.start_with(s, p, &defaults)
+    }
+
+    pub fn start_with(&mut self, s: &Session, p: &Value, values: &[f32]) -> Result<Job> {
         self.preview = None;
         self.pending = None;
         if p.as_object().is_none_or(|fields| fields.keys().any(|key| !matches!(key.as_str(), "detail" | "tone" | "radius" | "strokes" | "brush"))) {
@@ -346,7 +355,8 @@ impl Enabled {
             Some(name) => self.pack.brush(name).map_err(brush_refusal)?,
             None => self.pack.brushes().first().ok_or_else(|| refuse("the pack contains no brushes"))?,
         };
-        let pass = Pass { radius: req.radius, detail_gain: req.detail, tone_gain: req.tone, field: self.field.clone() };
+        let field = self.grant.field_with(&s.plugin_review, &current, values).map_err(refuse)?;
+        let pass = Pass { radius: req.radius, detail_gain: req.detail, tone_gain: req.tone, field };
 
         if doc.selection.is_none() && req.strokes.is_empty() {
             return Err(refuse("select the skin to retouch first, or paint it in Quick Mask"));
