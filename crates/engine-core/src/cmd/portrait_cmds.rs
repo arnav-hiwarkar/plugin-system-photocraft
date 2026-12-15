@@ -620,7 +620,7 @@ impl Session {
     }
 
     pub fn review_portrait(&self) -> std::result::Result<Review, String> {
-        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV4)?;
+        let offer = self.plugin_review.offer_for(Adapter::PhotoSelectionV5)?;
         let target = target(self, None).map_err(|e| e.to_string())?;
         if matches!(offer.settings, Settings::Mend { .. }) {
             flat_target(self, target.layer).map_err(|e| e.to_string())?;
