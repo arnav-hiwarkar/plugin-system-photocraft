@@ -16,6 +16,25 @@ enum Action {
     Preview,
 }
 
+enum Thumbnail {
+    Pixels([usize; 2], Vec<u8>),
+    Uploaded(egui::TextureHandle),
+}
+
+impl Thumbnail {
+    fn texture(&mut self, ctx: &egui::Context, name: &str, options: egui::TextureOptions) -> egui::TextureHandle {
+        match self {
+            Self::Uploaded(texture) => texture.clone(),
+            Self::Pixels(size, pixels) => {
+                let image = egui::ColorImage::from_rgba_unmultiplied(*size, pixels);
+                let texture = ctx.load_texture(name, image, options);
+                *self = Self::Uploaded(texture.clone());
+                texture
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Portrait {
     review: Option<Review>,
@@ -29,7 +48,7 @@ struct Portrait {
     compare: bool,
     report: Option<String>,
     reveal: bool,
-    before: Option<egui::TextureHandle>,
+    before: Option<Thumbnail>,
     show_before: bool,
     copy: bool,
     references: [Option<usize>; 2],
@@ -42,7 +61,7 @@ struct Portrait {
     values: Vec<f32>,
     grade: Option<f32>,
     repair: Option<(usize, f32, f32)>,
-    closeup: Option<egui::TextureHandle>,
+    closeup: Option<Thumbnail>,
     inspect: bool,
     changed: usize,
     brush: usize,
@@ -342,14 +361,15 @@ impl Portrait {
         }
         if handle.is_none()
             && !self.dirty
-            && let Some(closeup) = &self.closeup
+            && let Some(closeup) = &mut self.closeup
         {
             let label = if self.repair.is_some() { tl!("Compare the last stroke up close") } else { tl!("Compare the strongest change up close") };
             ui.checkbox(&mut self.inspect, label);
             if self.inspect {
                 self.show_before = false;
                 ui.label(tl!("Before (left) and after (right)"));
-                ui.add(egui::Image::from_texture(closeup).fit_to_exact_size(closeup.size_vec2() * 2.0).alt_text(tl!("Before (left) and after (right)")));
+                let closeup = closeup.texture(ui.ctx(), "Plugin comparison", egui::TextureOptions::NEAREST);
+                ui.add(egui::Image::from_texture(&closeup).fit_to_exact_size(closeup.size_vec2() * 2.0).alt_text(tl!("Before (left) and after (right)")));
                 self.drawing = false;
                 return;
             }
@@ -357,7 +377,9 @@ impl Portrait {
         if handle.is_none() && self.before.is_some() {
             ui.checkbox(&mut self.show_before, tl!("Show original pixels"));
         }
-        let Some(texture) = (if self.show_before { self.before.as_ref() } else { self.preview.as_ref() }) else { return };
+        let original =
+            if self.show_before { self.before.as_mut().map(|image| image.texture(ui.ctx(), "Plugin source", egui::TextureOptions::LINEAR)) } else { None };
+        let Some(texture) = original.as_ref().or(self.preview.as_ref()) else { return };
         let response =
             ui.add(egui::Image::from_texture(texture).max_size(egui::vec2(380.0, 244.0)).sense(egui::Sense::click_and_drag()).alt_text(if handle.is_some() {
                 tl!("Position the selected control on the preview.")
@@ -432,8 +454,8 @@ impl Portrait {
                 if let Some(p) = stroke.first() {
                     ui.painter().circle_filled(to_screen(p), 2.0, color);
                 }
-                for pair in stroke.windows(2) {
-                    ui.painter().line_segment([to_screen(&pair[0]), to_screen(&pair[1])], egui::Stroke::new(1.5, color));
+                if stroke.len() > 1 {
+                    ui.painter().add(egui::Shape::line(stroke.iter().map(to_screen).collect(), egui::Stroke::new(1.5, color)));
                 }
             }
         }
@@ -449,8 +471,11 @@ impl Portrait {
             && self.running.is_none()
     }
 
-    fn completed(&mut self, session: &photocraft_engine::Session, ctx: &egui::Context, preview: Preview) -> Result<(), String> {
+    fn completed(&mut self, session: &photocraft_engine::Session, ctx: &egui::Context, mut preview: Preview) -> Result<(), String> {
         let enabled = self.enabled.as_mut().ok_or("Enable the package first.")?;
+        let rgba = std::mem::take(&mut preview.rgba);
+        let before = std::mem::take(&mut preview.before);
+        let closeup = preview.closeup.take();
         let result = enabled.accept(session, preview).map_err(|e| e.to_string())?;
         for ((_, texture), donor) in self.donors.iter_mut().zip(&result.donors) {
             if texture.is_none() {
@@ -478,16 +503,16 @@ impl Portrait {
         self.reveal = true;
         self.changed = result.changed;
         self.show_before = false;
-        self.before = (!result.before.is_empty()).then(|| {
-            let image = egui::ColorImage::from_rgba_unmultiplied(result.size, &result.before);
-            ctx.load_texture("Plugin source", image, egui::TextureOptions::LINEAR)
-        });
-        self.closeup = result.closeup.as_ref().map(|(size, pixels)| {
-            let image = egui::ColorImage::from_rgba_unmultiplied(*size, pixels);
-            ctx.load_texture("Plugin comparison", image, egui::TextureOptions::NEAREST)
-        });
-        let image = egui::ColorImage::from_rgba_unmultiplied(result.size, &result.rgba);
-        self.preview = Some(ctx.load_texture("Portrait Retouch", image, egui::TextureOptions::LINEAR));
+        if self.before.is_none() && !before.is_empty() {
+            self.before = Some(Thumbnail::Pixels(result.size, before));
+        }
+        self.closeup = closeup.map(|(size, pixels)| Thumbnail::Pixels(size, pixels));
+        let image = egui::ColorImage::from_rgba_unmultiplied(result.size, &rgba);
+        if let Some(texture) = &mut self.preview {
+            texture.set(image, egui::TextureOptions::LINEAR);
+        } else {
+            self.preview = Some(ctx.load_texture("Portrait Retouch", image, egui::TextureOptions::LINEAR));
+        }
         self.dirty = false;
         Ok(())
     }
