@@ -1,7 +1,7 @@
 use craft_brush_pack::{EXAMPLE_PACK, Pack, StrokePoint};
 use craft_plugin_lab::portrait::Pass;
-use craft_plugin_review::{Cancellation, Capabilities, Grant, Offer, Settings, reference::Reference};
-pub use craft_plugin_review::{Control, PreviewTask};
+use craft_plugin_review::{Cancellation, Capabilities, Grant, Offer, recipe::Grade, reference::Reference};
+pub use craft_plugin_review::{Control, PreviewTask, Settings};
 use photocraft_color::{ColorMode, SampleType};
 use photocraft_doc::{DocId, LayerContent, LayerId};
 use photocraft_geom::Rect;
@@ -56,8 +56,10 @@ fn point(v: &Value) -> Option<StrokePoint> {
 }
 
 fn request(p: &Value, settings: Settings) -> Result<Request> {
-    let Settings::Portrait { radius, detail_gain, tone_gain } = settings else {
-        return Err(refuse("choose a Portrait package"));
+    let (radius, detail_gain, tone_gain) = match settings {
+        Settings::Portrait { radius, detail_gain, tone_gain } if p.get("strength").is_none() => (radius, detail_gain, tone_gain),
+        Settings::Grade { .. } if ["detail", "tone", "radius"].iter().all(|key| p.get(*key).is_none()) => (1, 1.0, 1.0),
+        _ => return Err(refuse("use the controls for the reviewed package")),
     };
     let detail = number(p, "detail", f64::from(detail_gain) * 100.0, 0.0, 200.0)? as f32 / 100.0;
     let tone = number(p, "tone", f64::from(tone_gain) * 100.0, 0.0, 200.0)? as f32 / 100.0;
@@ -173,6 +175,7 @@ pub struct Job {
     bounds: Rect,
     params: Value,
     pass: Pass,
+    grade: Option<Grade>,
     surface: Surface,
     selection: Option<Surface>,
     brush: craft_brush_pack::Brush,
@@ -183,7 +186,7 @@ pub struct Job {
 
 impl Job {
     pub fn render(self) -> std::result::Result<Preview, String> {
-        let Self { layer, bounds, params, pass, surface, selection, brush, strokes, cancellation, request } = self;
+        let Self { layer, bounds, params, pass, grade, surface, selection, brush, strokes, cancellation, request } = self;
         let cancelled = || cancellation.is_cancelled();
         if cancelled() {
             return Err("Preview cancelled.".into());
@@ -239,7 +242,7 @@ impl Job {
         }
         surface.region_health(area)?;
         photocraft_raster::spill::check_since(scratch)?;
-        let output = pass.render_masked(w, &pixels, &coverage, paint.as_ref(), cancelled)?;
+        let output = pass.render_color(w, &pixels, &coverage, paint.as_ref(), grade.as_ref(), cancelled)?;
         Ok(Preview { layer, area, params, request, touched: output.touched, rgb: output.rgb, size: output.size, rgba: output.thumbnail })
     }
 }
@@ -274,8 +277,12 @@ impl Review {
             return Err(refuse("the target changed. Import again to review the current selection"));
         }
         let grant = s.plugin_review.enable(&self.offer, current).map_err(refuse)?;
-        let resources = grant.portrait(&s.plugin_review, &self.target).map_err(refuse)?;
-        let pack = match resources.brushes {
+        let brushes = match self.offer.settings {
+            Settings::Portrait { .. } => grant.portrait(&s.plugin_review, &self.target).map_err(refuse)?.brushes,
+            Settings::Grade { .. } => None,
+            _ => return Err(refuse("choose a Portrait or Grade package")),
+        };
+        let pack = match brushes {
             Some(pack) => pack,
             None => Pack::load(EXAMPLE_PACK, &HOST).map_err(brush_refusal)?,
         };
@@ -284,6 +291,11 @@ impl Review {
 }
 
 impl Session {
+    pub fn import_bundled_grade(&mut self) -> std::result::Result<Review, String> {
+        self.plugin_review.import(Reference::Grade.bundled())?;
+        self.review_portrait()
+    }
+
     pub fn import_bundled_portrait(&mut self) -> std::result::Result<Review, String> {
         self.plugin_review.import(Reference::Portrait.bundled())?;
         self.review_portrait()
@@ -296,7 +308,7 @@ impl Session {
     }
 
     pub fn review_portrait(&self) -> std::result::Result<Review, String> {
-        let offer = self.plugin_review.offer_with(Reference::Portrait, Capabilities::ALL)?;
+        let offer = self.plugin_review.offer_one_of(&[Reference::Portrait, Reference::Grade], Capabilities::ALL)?;
         let target = target(self).map_err(|e| e.to_string())?;
         let d = self.active().ok_or("no document open")?;
         let label = format!("{} · {} · revision {}", d.doc.name, crate::active_layer_of(self)?.name, d.revision);
@@ -305,12 +317,9 @@ impl Session {
 }
 
 impl Enabled {
-    pub fn controls(&self, s: &Session) -> Result<(usize, f32, f32)> {
-        let settings = self.grant.check(&s.plugin_review, &target(s)?).map_err(refuse)?;
-        let Settings::Portrait { radius, detail_gain, tone_gain } = settings else {
-            return Err(refuse("choose a Portrait package"));
-        };
-        Ok((radius, detail_gain * 100.0, tone_gain * 100.0))
+    pub fn controls(&self, s: &Session) -> Result<Settings> {
+        let current = target(s).inspect_err(|_| self.grant.cancel())?;
+        self.grant.check(&s.plugin_review, &current).map_err(refuse)
     }
 
     pub fn brushes(&self) -> impl Iterator<Item = &str> {
@@ -343,8 +352,9 @@ impl Enabled {
     pub fn start_with(&mut self, s: &Session, p: &Value, values: &[f32]) -> Result<Job> {
         self.preview = None;
         self.pending = None;
-        if p.as_object().is_none_or(|fields| fields.keys().any(|key| !matches!(key.as_str(), "detail" | "tone" | "radius" | "strokes" | "brush"))) {
-            return Err(bad("use only detail, tone, radius, brush and strokes for this selection"));
+        if p.as_object().is_none_or(|fields| fields.keys().any(|key| !matches!(key.as_str(), "detail" | "tone" | "radius" | "strength" | "strokes" | "brush")))
+        {
+            return Err(bad("use only the package settings, brush and strokes for this selection"));
         }
         let current = target(s)?;
         let settings = self.grant.check(&s.plugin_review, &current).map_err(refuse)?;
@@ -355,11 +365,18 @@ impl Enabled {
             Some(name) => self.pack.brush(name).map_err(brush_refusal)?,
             None => self.pack.brushes().first().ok_or_else(|| refuse("the pack contains no brushes"))?,
         };
-        let field = self.grant.field_with(&s.plugin_review, &current, values).map_err(refuse)?;
+        let (field, grade) = match settings {
+            Settings::Grade { contrast, saturation, strength } => {
+                let strength = number(p, "strength", f64::from(strength), 0.0, 1.0)? as f32;
+                let table = self.grant.grade(&s.plugin_review, &current, values, Settings::Grade { contrast, saturation, strength }).map_err(refuse)?;
+                (None, Some(table))
+            }
+            _ => (self.grant.field_with(&s.plugin_review, &current, values).map_err(refuse)?, None),
+        };
         let pass = Pass { radius: req.radius, detail_gain: req.detail, tone_gain: req.tone, field };
 
         if doc.selection.is_none() && req.strokes.is_empty() {
-            return Err(refuse("select the skin to retouch first, or paint it in Quick Mask"));
+            return Err(refuse("select the pixels first, or paint it in Quick Mask"));
         }
         let l = doc.layer(layer).ok_or(EngineError::NoLayer(layer))?;
         let name = &l.name;
@@ -377,6 +394,7 @@ impl Enabled {
             bounds: doc.bounds(),
             params: p.clone(),
             pass,
+            grade,
             surface: surf.clone(),
             selection: doc.selection.clone(),
             brush: brush.clone(),
@@ -409,8 +427,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     if p != &params {
         return Err(refuse("settings changed. Preview again"));
     }
-    grant.finish(&s.plugin_review, &target(s)?).map_err(refuse)?;
-    s.edit(NAME, move |doc, _| {
+    let current = target(s)?;
+    let label = if matches!(grant.check(&s.plugin_review, &current).map_err(refuse)?, Settings::Grade { .. }) { "Color Grade" } else { NAME };
+    grant.finish(&s.plugin_review, &current).map_err(refuse)?;
+    s.edit(label, move |doc, _| {
         let surf = doc.layer_mut(layer).and_then(|l| l.surface_mut()).ok_or(EngineError::NoLayer(layer))?;
         let n = surf.format().channels();
         let w = area.width() as usize;
@@ -429,10 +449,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
 pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec {
         id: ID,
-        label: "Portrait Retouch…",
+        label: "Portrait Retouch or Color Grade…",
         menu: &["Filter", "Plugins"],
         shortcut: None,
-        params: r##"{"detail":0..200=40,"tone":0..200=100,"radius":1..8=3,"brush":string?,"strokes":json?}"##,
+        params: r##"{"detail":0..200=40,"tone":0..200=100,"radius":1..8=3,"strength":0..1?,"brush":string?,"strokes":json?}"##,
         enabled,
         run,
         journal: false,

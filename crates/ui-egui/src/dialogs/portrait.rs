@@ -1,7 +1,7 @@
 use craft::ui::contract::Bind;
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
-use photocraft_engine::portrait_cmds::{Enabled, Preview, PreviewTask, Review};
+use photocraft_engine::portrait_cmds::{Enabled, Preview, PreviewTask, Review, Settings};
 use serde_json::json;
 
 use crate::PhotocraftApp;
@@ -10,6 +10,7 @@ enum Action {
     #[cfg(not(target_arch = "wasm32"))]
     Choose,
     Bundle,
+    Grade,
     Enable,
     Preview,
 }
@@ -28,6 +29,7 @@ struct Portrait {
     extent: [f32; 4],
     brushes: Vec<String>,
     values: Vec<f32>,
+    grade: Option<f32>,
     brush: usize,
     pressure: f32,
     drawing: bool,
@@ -63,6 +65,9 @@ impl Portrait {
                 if ui.button(tl!("Import bundled Portrait")).clicked() {
                     self.action = Some(Action::Bundle);
                 }
+                if ui.button(tl!("Import bundled Grade")).clicked() {
+                    self.action = Some(Action::Grade);
+                }
             });
             if let Some(review) = &self.review {
                 let offer = review.package();
@@ -71,7 +76,9 @@ impl Portrait {
                 ui.label(format!("SHA-256  {}", offer.status.digest));
                 ui.label(review.label.as_str());
                 ui.label(tl!(offer.permission));
-                if offer.required.field_v1 {
+                if matches!(offer.settings, Settings::Grade { .. }) {
+                    ui.label(tl!("Applies a color table to the selected pixels. Preserves opacity."));
+                } else if offer.required.field_v1 {
                     ui.label(tl!("Applies a custom color field inside the mask."));
                 }
                 if offer.required.mask_paint {
@@ -109,11 +116,15 @@ impl Portrait {
                     }
                 });
             }
-            let radius = ui.add(egui::Slider::new(&mut self.radius, 1..=8).text(tl!("Radius")).suffix(" px"));
-            let detail = ui.add(egui::Slider::new(&mut self.detail, 0.0..=200.0).text(tl!("Detail")).suffix("%"));
-            let tone = ui.add(egui::Slider::new(&mut self.tone, 0.0..=200.0).text(tl!("Tone")).suffix("%"));
-            if radius.changed() || detail.changed() || tone.changed() {
-                self.dirty = true;
+            if let Some(strength) = &mut self.grade {
+                self.dirty |= ui.add(egui::Slider::new(strength, 0.0..=1.0).text(tl!("Grade strength"))).changed();
+            } else {
+                let radius = ui.add(egui::Slider::new(&mut self.radius, 1..=8).text(tl!("Radius")).suffix(" px"));
+                let detail = ui.add(egui::Slider::new(&mut self.detail, 0.0..=200.0).text(tl!("Detail")).suffix("%"));
+                let tone = ui.add(egui::Slider::new(&mut self.tone, 0.0..=200.0).text(tl!("Tone")).suffix("%"));
+                if radius.changed() || detail.changed() || tone.changed() {
+                    self.dirty = true;
+                }
             }
             if ui.button(tl!("Preview")).clicked() {
                 self.action = Some(Action::Preview);
@@ -221,21 +232,31 @@ impl Portrait {
         match action {
             #[cfg(not(target_arch = "wasm32"))]
             Action::Choose => return Ok(()),
+            Action::Grade => self.imported(session.import_bundled_grade()),
             Action::Bundle => self.imported(session.import_bundled_portrait()),
             Action::Enable => {
-                let review = self.review.take().ok_or("Import a Portrait package first.")?;
+                let review = self.review.take().ok_or("Import a Portrait or Grade package first.")?;
                 if session.active().is_none_or(|d| d.doc.selection.is_none()) {
                     return Err(tl!("Select an area and import again.").into());
                 }
                 let enabled = review.enable(session).map_err(|e| e.to_string())?;
-                (self.radius, self.detail, self.tone) = enabled.controls(session).map_err(|e| e.to_string())?;
+                match enabled.controls(session).map_err(|e| e.to_string())? {
+                    Settings::Portrait { radius, detail_gain, tone_gain } => {
+                        (self.radius, self.detail, self.tone) = (radius, detail_gain * 100.0, tone_gain * 100.0);
+                    }
+                    Settings::Grade { strength, .. } => self.grade = Some(strength),
+                    _ => return Err(tl!("Choose a Portrait or Grade package.").into()),
+                }
                 self.values = enabled.package_controls().iter().map(|c| c.default).collect();
                 self.brushes = enabled.brushes().map(str::to_owned).collect();
                 self.enabled = Some(enabled);
             }
             Action::Preview => {
                 let enabled = self.enabled.as_mut().ok_or("Enable Portrait first.")?;
-                let params = json!({"radius":self.radius,"detail":self.detail,"tone":self.tone,"strokes":self.strokes,"brush":self.brushes.get(self.brush)});
+                let params = match self.grade {
+                    Some(strength) => json!({"strength":strength,"strokes":self.strokes,"brush":self.brushes.get(self.brush)}),
+                    None => json!({"radius":self.radius,"detail":self.detail,"tone":self.tone,"strokes":self.strokes,"brush":self.brushes.get(self.brush)}),
+                };
                 let job = enabled.start_with(session, &params, &self.values).map_err(|e| e.to_string())?;
                 let wake = ctx.clone();
                 self.running = Some(PreviewTask::start(move || job.render(), move || wake.request_repaint())?);
@@ -258,7 +279,7 @@ impl StackDialog for Portrait {
             ui.disable();
         }
         let mut ready = self.ready();
-        let shown = FormDialog::new(tl!("Portrait Retouch").to_string(), Bind::bound(&mut ready))
+        let shown = FormDialog::new(tl!("Portrait Retouch or Color Grade").to_string(), Bind::bound(&mut ready))
             .alt_resets(false)
             .ok_label(tl!("Apply").to_string())
             .ok_enabled(self.ready())
@@ -321,14 +342,14 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         use craft::host::{PickKind, PickRequest, Picked};
         *dialog = Portrait::default();
         let Some(serial) = app.framework.dialogs.open_serial(dialog_id("photocraft.portrait")) else { return };
-        let request = PickRequest::new(PickKind::Open, "file").filter("Portrait", &["craftplugin"]);
+        let request = PickRequest::new(PickKind::Open, "file").filter("Plugin package", &["craftplugin"]);
         if let Err(e) = app.ask_file(request, move |app, picked| {
             if app.framework.dialogs.open_serial(dialog_id("photocraft.portrait")) != Some(serial) {
                 return Ok(json!(null));
             }
             let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>() else { return Ok(json!(null)) };
-            let Picked::Paths(paths) = picked else { return Err("Choose a local Portrait file.".into()) };
-            let [path] = paths.as_slice() else { return Err("Choose one Portrait file.".into()) };
+            let Picked::Paths(paths) = picked else { return Err("Choose a local plugin file.".into()) };
+            let [path] = paths.as_slice() else { return Err("Choose one plugin file.".into()) };
             dialog.imported(app.session.import_portrait_file(path));
             Ok(json!(null))
         }) {
