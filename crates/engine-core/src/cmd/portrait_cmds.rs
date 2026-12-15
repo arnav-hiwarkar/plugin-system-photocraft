@@ -515,7 +515,17 @@ impl Session {
     pub fn review_portrait(&self) -> std::result::Result<Review, String> {
         let offer = self.plugin_review.offer_one_of(
             &[Reference::Portrait, Reference::Grade, Reference::Mend],
-            Capabilities { field_v1: true, field_v2: true, field_v3: true, sliders: true, colors: true, lut: true, mask_paint: true, pressure: true },
+            Capabilities {
+                field_v1: true,
+                field_v2: true,
+                field_v3: true,
+                outputs: false,
+                sliders: true,
+                colors: true,
+                lut: true,
+                mask_paint: true,
+                pressure: true,
+            },
         )?;
         let target = target(self).map_err(|e| e.to_string())?;
         if matches!(offer.settings, Settings::Mend { .. }) {
