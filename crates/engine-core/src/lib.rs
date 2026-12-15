@@ -95,6 +95,7 @@ pub use cmd::brush_preset_cmds;
 pub use cmd::channel_cmds;
 pub use cmd::color_cmds;
 pub use cmd::color_to_alpha_cmds;
+pub use cmd::portrait_cmds;
 pub use cmd::contour_lib_cmds;
 pub use cmd::cutout_cmds;
 pub use cmd::distort_cmds;

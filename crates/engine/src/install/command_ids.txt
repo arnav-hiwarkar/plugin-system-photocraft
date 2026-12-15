@@ -170,6 +170,7 @@ filter.other.hsbHsl
 filter.video.deInterlace
 filter.video.ntscColors
 filter.other.colorToAlpha
+filter.plugins.portraitRetouch
 filter.filterGallery
 filter.gallery.coloredPencil
 filter.gallery.cutout

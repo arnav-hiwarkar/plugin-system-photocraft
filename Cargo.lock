@@ -1523,6 +1523,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-brush-pack"
+version = "0.1.0"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=065f8654d5e67e97f479fb93b95c87c197f82bd0#065f8654d5e67e97f479fb93b95c87c197f82bd0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "craft-cloud-ui"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=a7dccb62a08887643d84b1e85b37834d6ffc2de0#a7dccb62a08887643d84b1e85b37834d6ffc2de0"
@@ -1861,6 +1870,11 @@ dependencies = [
  "kurbo 0.13.1",
  "serde",
 ]
+
+[[package]]
+name = "craft-glow-host"
+version = "0.1.0"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=065f8654d5e67e97f479fb93b95c87c197f82bd0#065f8654d5e67e97f479fb93b95c87c197f82bd0"
 
 [[package]]
 name = "craft-heif"
@@ -2254,6 +2268,15 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=a7dccb62a08887643d84b1e85b37834d6ffc2de0#a7dccb62a08887643d84b1e85b37834d6ffc2de0"
 dependencies = [
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-plugin-lab"
+version = "0.1.0"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=065f8654d5e67e97f479fb93b95c87c197f82bd0#065f8654d5e67e97f479fb93b95c87c197f82bd0"
+dependencies = [
+ "craft-brush-pack",
+ "craft-glow-host",
 ]
 
 [[package]]
@@ -6979,11 +7002,13 @@ dependencies = [
  "chrono",
  "craft",
  "craft-affinity",
+ "craft-brush-pack",
  "craft-cms",
  "craft-develop-model",
  "craft-file-formats",
  "craft-image-codecs",
  "craft-pcraft-format",
+ "craft-plugin-lab",
  "craft-plugin-review",
  "craft-print",
  "craft-psd",
