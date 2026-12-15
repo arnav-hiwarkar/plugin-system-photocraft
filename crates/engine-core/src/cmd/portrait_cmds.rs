@@ -10,7 +10,10 @@ use photocraft_doc::{BlendMode, DocId, Layer, LayerContent, LayerId, PixelFormat
 use photocraft_geom::{Rect, TILE_SIZE, TileCoord};
 use photocraft_raster::Surface;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use crate::commands::CommandSpec;
 use crate::{EngineError, Result, Session};
@@ -203,7 +206,7 @@ pub struct Enabled {
     grant: Grant<Target>,
     references: [Option<LayerId>; 2],
     preview: Option<Preview>,
-    pending: Option<Arc<()>>,
+    pending: Option<Arc<AtomicBool>>,
     pack: Pack,
     offer: Offer,
     copy: bool,
@@ -256,7 +259,7 @@ fn copy_target(s: &Session, id: LayerId) -> Result<()> {
     Ok(())
 }
 
-fn color_surface(source: &Surface, area: Rect, output: &ColorOutput, cancellation: &Cancellation) -> std::result::Result<Surface, String> {
+fn color_surface(source: &Surface, area: Rect, output: &ColorOutput, cancelled: impl Fn() -> bool) -> std::result::Result<Surface, String> {
     let mut surface = source.snapshot_tiles(Rect::EMPTY);
     let rgb = &output.rgb;
     let channels = surface.format().channels();
@@ -267,7 +270,7 @@ fn color_surface(source: &Surface, area: Rect, output: &ColorOutput, cancellatio
     let mut spans = Vec::with_capacity(TILE_SIZE as usize);
     let mut top = area.y0;
     while top < area.y1 {
-        if cancellation.is_cancelled() {
+        if cancelled() {
             return Err("Preview cancelled.".into());
         }
         let bottom = top.saturating_add(TILE_SIZE - top.rem_euclid(TILE_SIZE)).min(area.y1);
@@ -282,7 +285,7 @@ fn color_surface(source: &Surface, area: Rect, output: &ColorOutput, cancellatio
             while let Some(next) = pending.next_if(|next| tile(next.start) <= tile(end - 1) + 1) {
                 end = end.max(next.end);
             }
-            if cancellation.is_cancelled() {
+            if cancelled() {
                 return Err("Preview cancelled.".into());
             }
             let rect = Rect::new(area.x0 + span.start as i32, top, area.x0 + end as i32, bottom);
@@ -310,12 +313,12 @@ fn color_surface(source: &Surface, area: Rect, output: &ColorOutput, cancellatio
     Ok(surface)
 }
 
-fn repair_surface(area: Rect, samples: &[Sample], cancellation: &Cancellation) -> std::result::Result<Surface, String> {
+fn repair_surface(area: Rect, samples: &[Sample], cancelled: impl Fn() -> bool) -> std::result::Result<Surface, String> {
     let mut surface = Surface::new(PixelFormat::RGBA8);
     let coord = |sample: &Sample| TileCoord::containing(area.x0 + i32::from(sample.x), area.y0 + i32::from(sample.y));
     let mut tiles = 0;
     for group in samples.chunk_by(|a, b| coord(a) == coord(b)) {
-        if cancellation.is_cancelled() {
+        if cancelled() {
             return Err("Preview cancelled.".into());
         }
         let key = coord(&group[0]);
@@ -427,7 +430,7 @@ pub struct Job {
     brush: craft_brush_pack::Brush,
     strokes: Vec<Vec<StrokePoint>>,
     cancellation: Cancellation,
-    request: Arc<()>,
+    request: Arc<AtomicBool>,
 }
 
 impl Job {
@@ -448,7 +451,7 @@ impl Job {
         job
     }
 
-    pub fn render_interruptible(mut self, stop: Arc<std::sync::atomic::AtomicBool>) -> std::result::Result<Preview, String> {
+    pub fn render_interruptible(mut self, stop: Arc<AtomicBool>) -> std::result::Result<Preview, String> {
         self.cancellation = self.cancellation.for_request(stop)?;
         self.render()
     }
@@ -472,7 +475,7 @@ impl Job {
             request,
             mode,
         } = self;
-        let cancelled = || cancellation.is_cancelled();
+        let cancelled = || request.load(Ordering::Acquire) || cancellation.is_cancelled();
         if cancelled() {
             return Err("Preview cancelled.".into());
         }
@@ -505,6 +508,9 @@ impl Job {
         match &operation {
             Operation::Color(pass, _) => pass.admit(w, h)?,
             Operation::Repair(mend) => mend.admit(w, h)?,
+        }
+        if cancelled() {
+            return Err("Preview cancelled.".into());
         }
         let (mut input, mut donors, previous_paint) = match frozen {
             Some(cached) => (Some(cached.input), cached.donors, cached.paint),
@@ -623,6 +629,9 @@ impl Job {
                 } else {
                     selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled)?
                 };
+                if cancelled() {
+                    return Err("Preview cancelled.".into());
+                }
                 if output.accelerated {
                     let cpu = selection.render(&pass, paint.as_ref(), grade.as_ref(), cancelled)?;
                     let comparison = compare_rgb(&output.rgb, &cpu.rgb, mode == RenderMode::Compare, cancelled)?;
@@ -636,7 +645,7 @@ impl Job {
                 if selection.reusable() {
                     input = Some(selection);
                 }
-                let staged = color_surface(&surface, area, &output, &cancellation)?;
+                let staged = color_surface(&surface, area, &output, cancelled)?;
                 before = output.before;
                 photocraft_raster::spill::check_since(scratch)?;
                 (output.touched, output.changed, Replacement::Pixels(staged), output.size, output.thumbnail)
@@ -644,11 +653,14 @@ impl Job {
             Operation::Repair(mend) => {
                 drop(surface);
                 let patch = mend.render(w, &pixels, &coverage, paint.as_ref(), cancelled)?;
+                if cancelled() {
+                    return Err("Preview cancelled.".into());
+                }
                 if let Some(point) = strokes.last().and_then(|stroke| stroke.last()) {
                     closeup = comparison(area, &pixels, &coverage, &patch.samples, *point);
                 }
                 drop((pixels, coverage, paint.take()));
-                let repair = repair_surface(area, &patch.samples, &cancellation)?;
+                let repair = repair_surface(area, &patch.samples, cancelled)?;
                 photocraft_raster::spill::check_since(scratch)?;
                 (patch.samples.len(), patch.samples.len(), Replacement::Repair(repair), patch.size, patch.thumbnail)
             }
@@ -708,7 +720,7 @@ pub struct Preview {
     pub donors: Vec<ReferencePreview>,
     pub backend: PreviewBackend,
     pub parity: Option<Parity>,
-    request: Arc<()>,
+    request: Arc<AtomicBool>,
     layer: LayerId,
     area: Rect,
     touched: usize,
@@ -895,8 +907,10 @@ impl Enabled {
     }
 
     pub fn start_with(&mut self, s: &Session, p: &Value, values: &[f32]) -> Result<Job> {
+        if let Some(previous) = self.pending.take() {
+            previous.store(true, Ordering::Release);
+        }
         let previous = self.preview.take();
-        self.pending = None;
         if p.as_object().is_none_or(|fields| {
             fields.keys().any(|key| !matches!(key.as_str(), "detail" | "tone" | "radius" | "strength" | "reach" | "texture" | "strokes" | "brush"))
         }) {
@@ -977,7 +991,7 @@ impl Enabled {
             }
         }
         let surface = surf.snapshot_tiles(region);
-        let request = Arc::new(());
+        let request = Arc::new(AtomicBool::new(false));
         self.pending = Some(request.clone());
         Ok(Job {
             budget: self.offer.portrait_budget(),
