@@ -6,6 +6,10 @@ Saved smart filters retain their recorded parameters. Trying to render or edit a
 
 The engine accepts package bytes through `Session::import_plugin_for_review`. Use `compare_plugin_receipt` to compare a test line, `plugin_review_status` to read the result and `clear_plugin_review` to discard it. Review belongs to one session. Even a match leaves the package off.
 
+## Package controls
+
+**Filter → Plugins → Plugin Package…** opens the host's review. Enable for the selected target to edit package controls. With **Chromapath**, try the Path curve, the Tint pad and the Finish dial. Search includes headings and hints across all tabs. **Reset visible** restores matching scalar defaults. An author can declare groups, numeric controls and canvases. Only PhotoCraft manages the dialog, target permissions and final edit. Color pickers and brush tools retain their native behavior.
+
 ## Keep the original and compare previews
 
 For single-layer Portrait or Grade, turn on **Apply to a new raster copy** before Enable. This option requires a selection on a visible, unlinked top-level Normal raster at full opacity without clipping, masks, video or layer effects. Apply places a new corrected raster immediately above the source and hides the original. Its pixels stay intact. Undo removes the copy and restores visibility in one step. With the option off, Apply changes the selected layer. The destination cannot be changed by replaying command parameters.

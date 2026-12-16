@@ -56,7 +56,7 @@ fn pan_drag(pan: egui::Vec2, delta: egui::Vec2, size: egui::Vec2, zoom: f32) -> 
 }
 
 fn pane(ui: &mut egui::Ui, id: &'static str, height: f32, body: impl FnOnce(&mut egui::Ui)) {
-    egui::ScrollArea::vertical().id_salt(id).max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt(id).max_height(height).auto_shrink([false, id == "review"]).show(ui, |ui| {
         body(ui);
         if let Some(focus) = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id))
             && focus.gained_focus()
@@ -134,7 +134,10 @@ impl Portrait {
 
     fn body(&mut self, ui: &mut egui::Ui) {
         if self.enabled.is_none() {
-            ui.label(tl!("Off"));
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(tl!("Off"));
+                ui.label(tl!("Review a package before enabling it for this selection."));
+            });
             ui.horizontal_wrapped(|ui| {
                 #[cfg(not(target_arch = "wasm32"))]
                 if ui.button(tl!("Choose .craftplugin…")).clicked() {
@@ -358,7 +361,7 @@ impl Portrait {
             pane(ui, "review", max_height.min(680.0), |ui| self.body(ui));
             return;
         }
-        let key = egui::Id::new("photocraft.selection.layout");
+        let key = egui::Id::unique("photocraft.selection.layout");
         let mut layout = ui.ctx().data(|data| data.get_temp::<Workspace>(key)).unwrap_or_default();
         let width = max_width * layout.width / 100.0;
         let width = width.max(max_width.min(420.0));
