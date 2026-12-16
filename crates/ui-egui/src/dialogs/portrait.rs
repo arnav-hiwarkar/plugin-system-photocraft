@@ -11,6 +11,8 @@ enum Action {
     #[cfg(not(target_arch = "wasm32"))]
     Choose,
     Bundle,
+    Diffusion,
+    Discard,
     Grade,
     Mend,
     Enable,
@@ -70,6 +72,7 @@ fn pane(ui: &mut egui::Ui, id: &'static str, height: f32, body: impl FnOnce(&mut
 
 #[derive(Default)]
 struct Portrait {
+    high_depth: bool,
     review: Option<Review>,
     enabled: Option<Enabled>,
     action: Option<Action>,
@@ -116,7 +119,8 @@ pub(super) fn open(app: &mut PhotocraftApp) -> Result<DialogId, String> {
     if app.session.active().is_none_or(|d| d.doc.selection.is_none()) {
         return Err(tl!("Select the area to retouch first. You can paint a selection in Quick Mask.").into());
     }
-    Ok(app.framework.dialogs.open(Portrait::default()))
+    let high_depth = app.session.active().is_some_and(|d| d.doc.depth != photocraft_color::SampleType::U8);
+    Ok(app.framework.dialogs.open(Portrait { high_depth, ..Portrait::default() }))
 }
 
 fn reference_title(slot: usize) -> &'static str {
@@ -124,8 +128,12 @@ fn reference_title(slot: usize) -> &'static str {
 }
 
 impl Portrait {
+    fn reset(&mut self) {
+        *self = Self { high_depth: self.high_depth, ..Self::default() };
+    }
+
     fn imported(&mut self, review: Result<Review, String>) {
-        *self = Self::default();
+        self.reset();
         match review {
             Ok(review) => self.review = Some(review),
             Err(error) => self.error = Some(error),
@@ -143,6 +151,12 @@ impl Portrait {
                 if ui.button(tl!("Choose .craftplugin…")).clicked() {
                     self.action = Some(Action::Choose);
                 }
+                if ui.button(tl!("Import bundled Diffusion")).clicked() {
+                    self.action = Some(Action::Diffusion);
+                }
+                if self.high_depth {
+                    return;
+                }
                 if ui.button(tl!("Import bundled Portrait")).clicked() {
                     self.action = Some(Action::Bundle);
                 }
@@ -153,6 +167,11 @@ impl Portrait {
                     self.action = Some(Action::Grade);
                 }
             });
+            if self.high_depth {
+                ui.label(tl!("Choose an optical Grade for 16-bit or float RGB. Diffusion adds warm light around highlights."));
+            } else if self.review.is_none() {
+                ui.label(tl!("Diffusion softens highlights. Portrait adjusts detail, Mend repairs painted areas and Grade changes color."));
+            }
             if let Some(review) = &self.review {
                 let offer = review.package();
                 let [a, b, c] = offer.status.version;
@@ -230,6 +249,11 @@ impl Portrait {
             }
             if self.copy {
                 ui.strong(tl!("Output to a new copy. Original will be hidden."));
+            }
+            if self.running.is_none() && ui.button(tl!("Disable and discard preview")).clicked() {
+                self.dirty = true;
+                self.action = Some(Action::Discard);
+                return;
             }
             if self.running.is_some() {
                 ui.label(tl!("Rendering a private preview…"));
@@ -749,6 +773,8 @@ impl Portrait {
             }
             None => backend.to_owned(),
         };
+        let [_, _, width, height] = self.extent;
+        let report = format!("{report} · {} {width} × {height}", tl!("Full-resolution area"));
         announce(ctx, report.clone(), Politeness::Polite);
         self.report = Some(report);
         self.reveal = true;
@@ -771,6 +797,12 @@ impl Portrait {
         match action {
             #[cfg(not(target_arch = "wasm32"))]
             Action::Choose => return Ok(()),
+            Action::Diffusion => self.imported(session.import_bundled_diffusion()),
+            Action::Discard => {
+                session.clear_plugin_review();
+                self.reset();
+                announce(ctx, tl!("Package disabled. Preview discarded.").to_string(), Politeness::Polite);
+            }
             Action::Mend => self.imported(session.import_bundled_mend()),
             Action::Grade => self.imported(session.import_bundled_grade()),
             Action::Bundle => self.imported(session.import_bundled_portrait()),
@@ -779,12 +811,19 @@ impl Portrait {
                 if session.active().is_none_or(|d| d.doc.selection.is_none()) {
                     return Err(tl!("Select an area and import again.").into());
                 }
+                let destination = if self.copy {
+                    tl!("Read selection and create a copy · one undo")
+                } else if matches!(review.package().settings, Settings::Mend { .. }) {
+                    tl!("Read selection and add a repair layer · one undo")
+                } else {
+                    tl!("Read and write selection · one undo")
+                };
+                let mut scope = format!("{destination}  {}", review.label);
                 if let [Some(first), second] = self.references {
                     review.choose_reference(first).map_err(|e| e.to_string())?;
                     if let Some(index) = second {
                         review.choose_second_reference(index).map_err(|e| e.to_string())?;
                     }
-                    let mut scope = format!("{}  {}", tl!("Read and write"), review.label);
                     for (slot, choice) in self.references.iter().enumerate() {
                         if let Some(index) = choice {
                             let label = review.references().nth(*index).ok_or("Choose a listed reference layer.")?;
@@ -793,8 +832,8 @@ impl Portrait {
                             self.donors.push((title, None));
                         }
                     }
-                    self.scope = Some(scope);
                 }
+                self.scope = Some(scope);
                 let enabled = review.enable_for(session, self.copy).map_err(|e| e.to_string())?;
                 match enabled.controls(session).map_err(|e| e.to_string())? {
                     Settings::Portrait { radius, detail_gain, tone_gain } => {
@@ -806,6 +845,7 @@ impl Portrait {
                 }
                 self.values = enabled.package().defaults();
                 self.brushes = enabled.brushes().map(str::to_owned).collect();
+                announce(ctx, format!("{} · {destination}", tl!("Enabled for this selection only")), Politeness::Polite);
                 self.enabled = Some(enabled);
             }
             Action::Preview => {
@@ -943,6 +983,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>() else { return };
+    dialog.high_depth = app.session.active().is_some_and(|d| d.doc.depth != photocraft_color::SampleType::U8);
     if let Some(enabled) = &dialog.enabled
         && let Err(e) = enabled.controls(&app.session)
     {
@@ -987,7 +1028,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     if matches!(action, Action::Choose) {
         use craft::host::{PickKind, PickRequest, Picked};
-        *dialog = Portrait::default();
+        dialog.reset();
         let Some(serial) = app.framework.dialogs.open_serial(dialog_id("photocraft.portrait")) else { return };
         let request = PickRequest::new(PickKind::Open, "file").filter("Plugin package", &["craftplugin"]);
         if let Err(e) = app.ask_file(request, move |app, picked| {
@@ -1019,6 +1060,41 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
 mod tests {
     use super::pan_drag;
     use egui::vec2;
+
+    #[test]
+    fn high_depth_package_picker_keeps_review_off_until_keyboard_consent_and_can_discard() {
+        use super::{PhotocraftApp, open};
+        use egui_kittest::{Harness, kittest::Queryable};
+        use serde_json::json;
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width":40,"height":30,"mode":"rgb","depth":16})).unwrap();
+        app.run("layer.new.layer", json!({"name":"Highlights"})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let revision = app.session.active().unwrap().revision;
+        let mut h = Harness::builder()
+            .with_context(app.ctx().clone())
+            .with_size(vec2(1440.0, 1000.0))
+            .build_ui_state(|ui, app: &mut Box<PhotocraftApp>| crate::dialogs::run(app, ui), app);
+        open(h.state_mut()).unwrap();
+        h.run_steps(3);
+        assert!(h.query_by_label("Import bundled Mend").is_none());
+        assert!(h.query_by_label("Enable for this selection").is_none());
+        for label in ["Import bundled Diffusion", "Enable for this selection", "Disable and discard preview"] {
+            h.get_by_label(label).focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Space);
+            h.run_steps(3);
+            if label == "Import bundled Diffusion" {
+                assert!(!h.state().session.plugin_review_status().unwrap().enabled);
+                assert!(h.query_by_label("Disable and discard preview").is_none());
+            }
+        }
+        assert!(h.state().session.plugin_review_status().is_none());
+        assert!(h.query_by_label("Import bundled Diffusion").is_some());
+        assert!(h.query_by_label("Enable for this selection").is_none());
+        assert_eq!(h.state().session.active().unwrap().revision, revision);
+    }
 
     #[test]
     fn pan_tracks_the_drag_in_screen_space_and_stops_at_the_crop() {

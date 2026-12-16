@@ -999,6 +999,20 @@ impl Session {
         self.review_portrait()
     }
 
+    pub fn import_bundled_diffusion(&mut self) -> std::result::Result<Review, String> {
+        use craft_plugin_review::recipe::{
+            Recipe,
+            optics::{Optics, Pass},
+        };
+        let mut recipe = Recipe::new("org.photocraft.diffusion", [1, 0, 0], Settings::Grade { contrast: 1.0, saturation: 1.0, strength: 0.75 })?;
+        recipe.optics = Some(Optics {
+            version: 4,
+            passes: vec![Pass::Diffusion { radius: 12, threshold: 0.15, knee: 0.08, gain: 0.6, tint: [1.0, 0.85, 0.65], perceptual: false }],
+        });
+        self.plugin_review.import(&recipe.pack()?)?;
+        self.review_portrait()
+    }
+
     pub fn import_bundled_grade(&mut self) -> std::result::Result<Review, String> {
         self.plugin_review.import(Reference::Grade.bundled())?;
         self.review_portrait()
@@ -1573,6 +1587,58 @@ mod tests {
             let reopened = photocraft_format::load_from_bytes(&saved).unwrap();
             assert_eq!(reopened.layer(d.active_layer.unwrap()).unwrap().surface().unwrap().read_region(bounds), after);
             s.execute("edit.undo", json!({})).unwrap();
+            assert_eq!(pixels(&s), original);
+        }
+    }
+
+    #[test]
+    fn bundled_diffusion_requires_consent_and_undo_restores_the_reopened_source() {
+        for (depth, format, profile) in [
+            (8, PixelFormat::RGBA8, craft_cms::Builtin::Srgb),
+            (16, PixelFormat::RGBA16, craft_cms::Builtin::DisplayP3),
+            (32, PixelFormat::RGBA32F, craft_cms::Builtin::LinearSrgb),
+        ] {
+            let mut source = session(depth);
+            let id = source
+                .edit("Light", |doc, active| {
+                    doc.icc_profile = Some(profile.profile().to_bytes());
+                    let mut raster = Surface::new(format);
+                    raster.fill_rect(doc.bounds(), &[0.65, 0.54, 0.46, 0.85]);
+                    let id = doc.insert_above(*active, Layer::new("Light", LayerContent::Raster(raster)));
+                    *active = Some(id);
+                    Ok(id)
+                })
+                .unwrap();
+            let saved = photocraft_format::save_to_bytes(&source.active().unwrap().doc, &Default::default()).unwrap();
+            let mut s = crate::session();
+            s.add_document(photocraft_format::load_from_bytes(&saved).unwrap(), None);
+            s.execute("layer.select", json!({"layer":id.0})).unwrap();
+            s.execute("select.rect", json!({"x":3,"y":3,"width":32,"height":22})).unwrap();
+            let original = pixels(&s);
+            let review = s.import_bundled_diffusion().unwrap();
+            assert!(review.package().required.optics && !review.package().status.enabled);
+            assert!(s.execute(ID, json!({})).is_err());
+            let mut revoked = review.enable_for(&s, true).unwrap();
+            revoked.preview(&s, &json!({})).unwrap();
+            s.clear_plugin_review();
+            assert!(revoked.apply(&mut s).is_err());
+            assert_eq!(pixels(&s), original);
+            let mut enabled = s.import_bundled_diffusion().unwrap().enable_for(&s, true).unwrap();
+            let preview = enabled.preview(&s, &json!({"strength":0.6})).unwrap();
+            assert!(preview.changed > 0);
+            let Replacement::Pixels(staged) = &preview.replacement else { panic!() };
+            let expected = staged.read_region(Rect::new(0, 0, W, H));
+            enabled.apply(&mut s).unwrap();
+            let d = s.active().unwrap();
+            let copy = d.active_layer.unwrap();
+            assert_ne!(copy, id);
+            assert!(!d.doc.layer(id).unwrap().visible);
+            assert_eq!(pixels(&s), expected);
+            assert_ne!(expected, original);
+            s.execute("edit.undo", json!({})).unwrap();
+            let d = s.active().unwrap();
+            assert!(d.doc.layer(copy).is_none());
+            assert!(d.doc.layer(id).unwrap().visible);
             assert_eq!(pixels(&s), original);
         }
     }

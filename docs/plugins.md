@@ -46,6 +46,12 @@ Recipe API 1.1 can add a portable brush pack and a bounded vector field. The fie
 
 ### Optical grades
 
+To try an optical Grade without a file, select an area with bright details and choose **Filter → Plugins → Plugin Package… → Import bundled Diffusion**. On 16-bit and float RGB documents the picker hides the 8-bit-only examples. Diffusion spreads warm light around highlights. Import leaves it off.
+
+1. Check the target, profile and permission. Choose a new raster copy if available, then **Enable for this selection**. The inspector keeps the target and destination visible.
+2. Adjust **Grade strength**, choose **Preview** and compare the original. The report gives the full-resolution crop dimensions. Paint to narrow the effect and preview again.
+3. Choose **Apply** to commit one edit or **Disable and discard preview** to return to the picker without changing the document. Stop a running preview first. Disabling clears the review, masks and staged result. Selecting the same package again requires fresh consent.
+
 The v15 adapter accepts API 1.35 gradient contours. **TraceLight** follows luminance. **Cutline** follows alpha and adds a halo. **NeonWeave** combines smoothing, isolated edges and two diffusion passes. Set three colors and direction in Studio. After enabling in the editor, adjust gain, threshold and softness. Cutline follows alpha within the approved crop. The boundary of a mask can contribute a contour. Only the selected pixels receive color. The original alpha footprint stays fixed.
 
 The v14 selection adapter accepts API 1.34 Lens and Grain. Try **Porthole** for distortion and colored fringes or **SilverDust** for repeatable grain. The lens center follows the selection crop. Holes in the selection contribute no source color. Alpha is unchanged. Check fine grain on the applied result at actual size, since the dialog magnifies a thumbnail.
