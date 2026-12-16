@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock};
 
 pub(super) struct Crop<'a> {
     pub surface: &'a Surface,
-    pub display: Option<&'a craft_cms::Transform>,
+    pub display: Option<Arc<craft_cms::Transform>>,
     pub hdr: Option<crate::proof_sim::HdrPreview>,
     pub area: Rect,
     pub selection: Option<&'a Surface>,
@@ -26,6 +26,7 @@ pub(super) struct Samples {
 }
 
 pub(super) struct Output {
+    pub highlights: Option<HighlightReview>,
     pub range_proof: Option<RangeProof>,
     pub samples: Samples,
     pub replacement: Replacement,
@@ -53,7 +54,7 @@ impl LinearRange {
         Self { below_black: 0, above_white: 0, extrema: None, blocks: vec![[f32::INFINITY, f32::NEG_INFINITY]; len] }
     }
 
-    fn record(&mut self, index: usize, [r, g, b, _]: [f32; 4]) {
+    fn record(&mut self, index: usize, [r, g, b, _]: [f32; 4]) -> f32 {
         let low = r.min(g).min(b);
         let high = r.max(g).max(b);
         self.below_black += usize::from(low < 0.0);
@@ -64,6 +65,7 @@ impl LinearRange {
         let block = &mut self.blocks[index];
         block[0] = block[0].min(low);
         block[1] = block[1].max(high);
+        high
     }
 
     pub fn blocks(&self) -> impl Iterator<Item = Option<[f32; 2]>> + '_ {
@@ -88,11 +90,39 @@ impl RangeProof {
         Self { size, block_side, pixels: 0, before: LinearRange::new(len), after: LinearRange::new(len) }
     }
 
-    fn record(&mut self, x: usize, y: usize, original: [f32; 4], result: [f32; 4]) {
+    fn record(&mut self, x: usize, y: usize, original: [f32; 4], result: [f32; 4]) -> f32 {
         let index = (y / self.block_side) * self.size[0] + x / self.block_side;
         self.pixels += 1;
-        self.before.record(index, original);
-        self.after.record(index, result);
+        self.before.record(index, original).max(self.after.record(index, result))
+    }
+}
+
+pub struct HighlightReview {
+    pub position: [i32; 2],
+    pub size: [usize; 2],
+    pair: Vec<[f32; 4]>,
+    display: Option<Arc<craft_cms::Transform>>,
+}
+
+impl HighlightReview {
+    pub fn rgba(&self, stops: f32, rolloff: bool, stop: impl Fn() -> bool) -> Result<Vec<u8>, String> {
+        if !(-16.0..=16.0).contains(&stops) {
+            return Err("Highlight exposure must be between -16 and 16 EV.".into());
+        }
+        let gain = stops.exp2();
+        let mut samples = Vec::with_capacity(self.pair.len() * 4);
+        for chunk in self.pair.chunks(1024) {
+            if stop() {
+                return Err("Preview cancelled.".into());
+            }
+            for &[r, g, b, a] in chunk {
+                let peak = r.max(g).max(b);
+                let scale = if rolloff && peak > 0.5 / gain { (1.0 - 0.25 / (peak * gain)) / peak } else { gain };
+                let encode = |v: f32| linear_to_srgb((v * scale).clamp(0.0, 1.0));
+                samples.extend_from_slice(&[encode(r), encode(g), encode(b), a]);
+            }
+        }
+        display_bytes(samples, self.display.as_deref(), &stop)
     }
 }
 
@@ -299,6 +329,8 @@ impl Crop<'_> {
         let mut touched = 0;
         let mut range_proof = linear.then(|| RangeProof::new(w, h));
         let mut changed = 0;
+        let mut brightest = None;
+        let mut peak = f32::NEG_INFINITY;
         let mut focus = None;
         let mut strongest = 0.0;
         let step = w.max(h).div_ceil(512);
@@ -307,6 +339,7 @@ impl Crop<'_> {
         let mut after = Vec::with_capacity(size[0] * size[1] * 4);
         for (y, row) in frame.chunks_exact_mut(w).enumerate() {
             check()?;
+            let sample_row = y % step == 0;
             for (x, p) in row.iter_mut().enumerate() {
                 let i = y * w + x;
                 let original = source[i];
@@ -327,7 +360,11 @@ impl Crop<'_> {
                         p[c] = if linear { value } else { f32::from(code16(linear_to_srgb(value))) / 65535.0 };
                     }
                     if let Some(proof) = &mut range_proof {
-                        proof.record(x, y, original, *p);
+                        let high = proof.record(x, y, original, *p);
+                        if high > peak {
+                            peak = high;
+                            brightest = Some((x, y));
+                        }
                     }
                     if *p != original {
                         changed += 1;
@@ -338,9 +375,10 @@ impl Crop<'_> {
                         }
                     }
                 }
-                if y % step == 0 && x % step == 0 {
-                    before.extend_from_slice(&thumbnail(original));
-                    after.extend_from_slice(&thumbnail(*p));
+                if sample_row && x % step == 0 {
+                    let input = thumbnail(original);
+                    before.extend_from_slice(&input);
+                    after.extend_from_slice(&if *p == original { input } else { thumbnail(*p) });
                 }
             }
         }
@@ -348,10 +386,14 @@ impl Crop<'_> {
             let i = y * w + x;
             super::NativeChange { position: [area.x0 + x as i32, area.y0 + y as i32], before: source[i], after: frame[i] }
         });
-        let closeup = focus.map(|(x, y)| {
+        let window = |(x, y): (usize, usize)| {
             let (cw, ch) = (w.min(92), h.min(92));
             let left = x.saturating_sub(cw / 2).min(w - cw);
             let top = y.saturating_sub(ch / 2).min(h - ch);
+            (left, top, cw, ch)
+        };
+        let closeup = focus.map(|position| {
+            let (left, top, cw, ch) = window(position);
             let mut pair = Vec::with_capacity(cw * ch * 8);
             for row in top..top + ch {
                 let start = row * w + left;
@@ -363,10 +405,10 @@ impl Crop<'_> {
             }
             ([cw * 2, ch], pair)
         });
-        let before = display_bytes(before, self.display, &stop)?;
-        let after = display_bytes(after, self.display, &stop)?;
+        let before = display_bytes(before, self.display.as_deref(), &stop)?;
+        let after = if changed == 0 { before.clone() } else { display_bytes(after, self.display.as_deref(), &stop)? };
         let closeup = match closeup {
-            Some((size, pair)) => Some((size, display_bytes(pair, self.display, &stop)?)),
+            Some((size, pair)) => Some((size, display_bytes(pair, self.display.as_deref(), &stop)?)),
             None => None,
         };
         let replacement = if let Some(linear) = proposal {
@@ -375,7 +417,35 @@ impl Crop<'_> {
             let staged = self.stage(&source, &frame, check)?;
             if verifying && backend == PreviewBackend::CpuFallback { Replacement::Correction(staged) } else { Replacement::Pixels(staged) }
         };
-        Ok(Output { range_proof, samples: Samples { source, weights }, replacement, backend, parity, touched, changed, size, before, after, closeup, change })
+        let highlights = if let Some((x, y)) = brightest {
+            let (left, top, cw, ch) = window((x, y));
+            let mut pair = Vec::with_capacity(cw * ch * 2);
+            for row in top..top + ch {
+                check()?;
+                let start = row * w + left;
+                for plane in [&source, &frame] {
+                    pair.extend_from_slice(&plane[start..start + cw]);
+                }
+            }
+            Some(HighlightReview { position: [area.x0 + x as i32, area.y0 + y as i32], size: [cw * 2, ch], pair, display: self.display })
+        } else {
+            None
+        };
+        Ok(Output {
+            highlights,
+            range_proof,
+            samples: Samples { source, weights },
+            replacement,
+            backend,
+            parity,
+            touched,
+            changed,
+            size,
+            before,
+            after,
+            closeup,
+            change,
+        })
     }
 
     fn stage(&self, source: &[[f32; 4]], frame: &[[f32; 4]], check: impl Fn() -> Result<(), &'static str>) -> Result<Surface, String> {

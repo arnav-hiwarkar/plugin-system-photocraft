@@ -1,5 +1,5 @@
 mod native_optics;
-pub use native_optics::{LinearRange, RangeProof};
+pub use native_optics::{HighlightReview, LinearRange, RangeProof};
 
 use crate::color_cmds::ColorExt;
 use craft_brush_pack::{EXAMPLE_PACK, Pack, StrokePoint};
@@ -681,7 +681,7 @@ impl Job {
             };
             let native = native_optics::Crop {
                 surface: &surface,
-                display: display.as_deref(),
+                display,
                 hdr,
                 area,
                 selection: selection.as_ref(),
@@ -708,6 +708,7 @@ impl Job {
                 closeup: native.closeup,
                 native_change: native.change,
                 range_proof: native.range_proof,
+                highlights: native.highlights,
                 frozen: Some(Input::Native(native.samples)),
                 paint: paint.map(|mask| Paint { brush, strokes, mask }),
                 backend: native.backend,
@@ -917,6 +918,7 @@ impl Job {
             closeup,
             native_change: None,
             range_proof: None,
+            highlights: None,
             frozen: input,
             paint,
             backend,
@@ -978,6 +980,7 @@ pub struct NativeChange {
 }
 
 pub struct Preview {
+    pub highlights: Option<HighlightReview>,
     pub range_proof: Option<RangeProof>,
     pub native_change: Option<NativeChange>,
     pub donors: Vec<ReferencePreview>,
@@ -2088,12 +2091,33 @@ mod tests {
         let preview = enabled.preview(&s, &json!({})).unwrap();
         let proof = preview.range_proof.as_ref().unwrap();
         assert!(preview.size[0] < 515);
+        let review = preview.highlights.as_ref().unwrap();
+        assert_eq!(review.position, [1, 1]);
+        assert_eq!(review.size, [184, 4]);
+        let at = (review.size[0] + 1) * 4;
+        let clipped = review.rgba(0.0, false, || false).unwrap();
+        let dimmed = review.rgba(-2.0, false, || false).unwrap();
+        let rolled = review.rgba(0.0, true, || false).unwrap();
+        assert_eq!(&clipped[at..at + 4], &[0, 255, 255, 32]);
+        assert_eq!(&dimmed[at..at + 4], &[0, 255, 188, 32]);
+        assert!(rolled[at + 2] < rolled[at + 1] && rolled[at + 1] < 255);
+        assert_eq!(rolled[at + 3], 32);
+        assert!(review.rgba(f32::NAN, true, || false).is_err());
+        assert!(review.rgba(17.0, true, || false).is_err());
+        assert!(review.rgba(0.0, true, || true).is_err());
+        assert_eq!(review.rgba(0.0, false, || false).unwrap(), clipped);
         assert_eq!(proof.before.below_black, 1);
         assert_eq!(proof.before.above_white, 2);
         assert_eq!(proof.before.blocks().next(), Some(Some([-0.5, 4.0])));
         assert_eq!(proof.before.blocks().last(), Some(Some([0.0, 3.0])));
         let Replacement::Pixels(staged) = &preview.replacement else { panic!() };
         let expected = staged.read_region(bounds);
+        let after = at + 92 * 4;
+        for c in 0..3 {
+            let v = expected[(515 + 1) * 4 + c] * 0.25;
+            let encoded = photocraft_color::convert::linear_to_srgb(v.clamp(0.0, 1.0));
+            assert_eq!(dimmed[after + c], (255.0 * encoded).round() as u8);
+        }
         let pixels = expected.chunks_exact(4);
         assert_eq!(proof.pixels, pixels.len());
         assert_eq!(proof.after.above_white, pixels.clone().filter(|p| p[..3].iter().any(|&v| v > 1.0)).count());
@@ -2161,6 +2185,10 @@ mod tests {
         let at = 4 * (4 * preview.size[0] + 4);
         let proof = preview.range_proof.as_ref().unwrap();
         assert_eq!(proof.before.above_white, 0);
+        let review = preview.highlights.as_ref().unwrap();
+        let pair = review.rgba(0.0, true, || false).unwrap();
+        let masked = 4 * (4 * review.size[0] + 4);
+        assert_eq!(&pair[masked..masked + 4], &[0; 4]);
         assert_eq!(proof.before.blocks().nth(at / 4), Some(None));
         assert_eq!(proof.after.blocks().nth(at / 4), Some(None));
         assert_eq!(&preview.before[at..at + 4], &[0; 4]);
