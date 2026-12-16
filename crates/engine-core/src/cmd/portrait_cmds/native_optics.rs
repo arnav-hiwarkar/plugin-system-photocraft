@@ -22,7 +22,7 @@ pub(super) struct Crop<'a> {
 
 pub(super) struct Samples {
     source: Vec<[f32; 4]>,
-    weights: Vec<f32>,
+    weights: Option<Vec<f32>>,
 }
 
 pub(super) struct Output {
@@ -209,8 +209,13 @@ impl Crop<'_> {
             return Err("Invalid optical selection.".into());
         }
         let memory = "Insufficient memory for high-depth optics.";
-        let mut weights = Vec::<f32>::new();
-        weights.try_reserve_exact(w * h).map_err(|_| memory)?;
+        let mut weights = if self.selection.is_some() || self.paint.is_some() {
+            let mut values = Vec::<f32>::new();
+            values.try_reserve_exact(w * h).map_err(|_| memory)?;
+            Some(values)
+        } else {
+            None
+        };
         let mut source = Vec::new();
         source.try_reserve_exact(w * h).map_err(|_| memory)?;
         source.resize(w * h, [0.0; 4]);
@@ -219,6 +224,10 @@ impl Crop<'_> {
             check()?;
             let end = (first + 32).min(h);
             let band = Rect::new(area.x0, area.y0 + first as i32, area.x1, area.y0 + end as i32);
+            let Some(weights) = &mut weights else {
+                self.surface.read_rgba_into(band, &mut source[first * w..end * w]);
+                continue;
+            };
             if let Some(mask) = self.selection {
                 weights.extend(mask.try_read_region(band).map_err(|e| e.to_string())?);
             } else {
@@ -346,6 +355,7 @@ impl Crop<'_> {
                 let alpha = original[3];
                 if alpha > 0.0 {
                     touched += 1;
+                    let weight = weights.as_ref().map_or(1.0, |values| values[i]);
                     for c in 0..3 {
                         let from = decode(original[c]);
                         if p[c] == from * alpha {
@@ -353,7 +363,7 @@ impl Crop<'_> {
                             continue;
                         }
                         let to = p[c] / alpha;
-                        let value = if weights[i] == 1.0 { to } else { from + (to - from) * weights[i] };
+                        let value = if weight == 1.0 { to } else { from + (to - from) * weight };
                         if !value.is_finite() {
                             return Err("Optical result exceeds the raster range.".into());
                         }
@@ -414,7 +424,7 @@ impl Crop<'_> {
         let replacement = if let Some(linear) = proposal {
             Replacement::NativeDraft { linear, values }
         } else {
-            let staged = self.stage(&source, &frame, check)?;
+            let staged = if changed == 0 { self.surface.snapshot_tiles(Rect::EMPTY) } else { self.stage(&source, &frame, check)? };
             if verifying && backend == PreviewBackend::CpuFallback { Replacement::Correction(staged) } else { Replacement::Pixels(staged) }
         };
         let highlights = if let Some((x, y)) = brightest {

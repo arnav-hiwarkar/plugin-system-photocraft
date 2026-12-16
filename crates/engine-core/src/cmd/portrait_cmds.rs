@@ -1865,6 +1865,42 @@ mod tests {
     }
 
     #[test]
+    fn native_optics_solid_crop_matches_explicit_full_coverage_after_retuning() {
+        let render = |explicit: bool| {
+            let mut s = session(32);
+            s.edit("Linear source", |doc, active| {
+                doc.icc_profile = Some(craft_cms::Builtin::LinearSrgb.profile().to_bytes());
+                let mut source = Surface::new(PixelFormat::RGBA32F);
+                source.fill_rect(doc.bounds(), &[1.7, 0.4, 0.1, 0.625]);
+                source.write_pixel(3, 4, &[2.5, 0.3, 0.1, 0.0]);
+                *active = Some(doc.insert_above(*active, Layer::new("Highlights", LayerContent::Raster(source))));
+                let mut mask = Surface::new(PixelFormat::GRAY8);
+                mask.fill_rect(doc.bounds(), &[1.0]);
+                if explicit {
+                    mask.write_pixel(0, 0, &[1.0]);
+                }
+                assert_eq!(mask.known_solid_selection().is_none(), explicit);
+                doc.selection = Some(mask);
+                Ok(())
+            })
+            .unwrap();
+            let original = pixels(&s);
+            s.import_plugin_for_review(&optical_package(1)).unwrap();
+            let mut enabled = s.review_portrait().unwrap().enable(&s).unwrap();
+            enabled.preview(&s, &json!({})).unwrap();
+            let preview = enabled.preview(&s, &json!({"strength":0.6})).unwrap();
+            let display = (preview.before.clone(), preview.rgba.clone(), preview.range_proof.clone());
+            enabled.apply(&mut s).unwrap();
+            let applied = pixels(&s);
+            assert_ne!(applied, original);
+            s.execute("edit.undo", json!({})).unwrap();
+            assert_eq!(pixels(&s), original);
+            (display, applied.into_iter().map(f32::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(render(false), render(true));
+    }
+
+    #[test]
     fn native_optics_applies_the_staged_samples_and_roundtrips_without_losing_alpha() {
         for version in [1, 3, 4, 5, 6, 7] {
             check_staged_optics(version);
