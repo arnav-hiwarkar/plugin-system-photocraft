@@ -94,7 +94,7 @@ impl Crop<'_> {
             }
             [decode(r) * a, decode(g) * a, decode(b) * a, a]
         };
-        let mut frame = self.stack.render(w, h, 1.0, self.space, associated, &stop)?;
+        let mut frame = self.stack.render_indexed_checked([w, h], 1.0, self.space, associated, &stop, None)?;
         let thumbnail = |pixel| thumbnail(pixel, linear, self.hdr);
         let mut touched = 0;
         let mut changed = 0;
