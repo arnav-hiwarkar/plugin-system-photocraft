@@ -332,6 +332,19 @@ fn sample_buffer_keeps_stack_fast_path_and_supports_dynamic_channels() {
     }
 }
 
+#[test]
+fn float_rgba_rows_preserve_hdr_bits_across_tile_edges() {
+    let mut surface = Surface::with_default(PixelFormat::RGBA32F, &[-0.0, 1.5, -0.25, 0.5]);
+    let rect = Rect::new(-3, -1, TILE_SIZE + 3, 2);
+    for x in [-1, 0, TILE_SIZE - 1, TILE_SIZE] {
+        surface.write_pixel(x, 0, &[x as f32, -0.0, 7.25, 0.0]);
+    }
+    let mut pixels = vec![[0.0; 4]; (rect.width() * rect.height()) as usize];
+    surface.read_rgba_into(rect, &mut pixels);
+    let expected = surface.read_region(rect);
+    assert!(pixels.as_flattened().iter().map(|v| v.to_bits()).eq(expected.into_iter().map(f32::to_bits)));
+}
+
 /// Compare sparse reads and converted accessors with the previous allocating path.
 #[test]
 fn zero_alloc_accessors_match_read_region() {

@@ -615,6 +615,7 @@ where
 fn decode_tile_row_rgba(fmt: &PixelFormat, t: &[u8], base: usize, dst: &mut [[f32; 4]], row: &mut Vec<f32>) {
     let n = fmt.channels();
     match (fmt.mode, fmt.sample, fmt.alpha) {
+        (ColorMode::Rgb, SampleType::F32, true) => read_samples(t, fmt.sample, base, dst.as_flattened_mut()),
         (ColorMode::Rgb, SampleType::U8, true) => {
             let src = &t[base..base + dst.len() * 4];
             for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
