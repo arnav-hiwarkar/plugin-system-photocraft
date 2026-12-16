@@ -16,7 +16,13 @@ Portrait and Grade move the last accepted input into the next preview after chec
 
 Each preview computes the full crop so neighborhood reads, field coordinates and GPU comparisons use the same bounds. The worker stages changed tiles privately. Apply rechecks the grant and merges those tiles into the full-resolution layer or its copy in one edit.
 
-**Preview zoom** magnifies the sampled thumbnail up to 8×. Use the two pan sliders to reach the edges, **Center view** to recenter or **Fit** to see the whole selection. The original and result share the same view. Zooming and panning leave the render, mask and point values untouched. Use the close-up comparison to inspect full-resolution samples.
+## Arrange the preview
+
+After **Enable for this selection**, use **Workspace width** and **Height** to resize the floating dialog. Dock the inspector on the left or right. Each side scrolls independently. At narrow widths the controls stack above the preview. **Reset layout** restores the default dimensions, inspector side, divider position and stroke path preference. PhotoCraft remembers these view preferences for the current UI session only. Reopening the dialog requires a fresh review and Enable.
+
+For previews with an original image, turn on **Split comparison** in Paint mask or Pan. Drag the divider or adjust **Original on left**. Both halves share the same crop. Use **Show original pixels** for the entire original. Mend instead offers a close-up after a repair stroke. **Keep stroke paths visible** shows the stroke centerlines after rendering, not the exact coverage of the brush.
+
+Select **Pan** and drag the magnified image to move it without painting. Double-click in Pan to fit. **Preview zoom** magnifies the sampled thumbnail up to 8×. Use the two pan sliders to reach the edges, **Center view** to recenter or **Fit** to see the whole selection. The original and result share the same view. Zooming and panning leave the render, mask and point values untouched. Use the close-up comparison to inspect full-resolution samples.
 
 On desktop, **Stop preview** discards the pending result and keeps the controls and strokes. After stopping or a render error, adjust the settings and choose **Preview** again. A previous thumbnail can still guide edits. Apply stays disabled until a new preview succeeds. **Cancel** closes the dialog and ends consent.
 

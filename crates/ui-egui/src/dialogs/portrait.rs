@@ -36,6 +36,38 @@ impl Thumbnail {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Workspace {
+    width: f32,
+    height: f32,
+    left: bool,
+    divider: f32,
+    traces: bool,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self { width: 85.0, height: 90.0, left: false, divider: 50.0, traces: false }
+    }
+}
+
+fn pan_drag(pan: egui::Vec2, delta: egui::Vec2, size: egui::Vec2, zoom: f32) -> egui::Vec2 {
+    (pan - delta / size * (200.0 / (zoom - 1.0))).clamp(egui::Vec2::splat(-100.0), egui::Vec2::splat(100.0))
+}
+
+fn pane(ui: &mut egui::Ui, id: &'static str, height: f32, body: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::vertical().id_salt(id).max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+        body(ui);
+        if let Some(focus) = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id))
+            && focus.gained_focus()
+            && focus.layer_id == ui.layer_id()
+            && ui.min_rect().contains(focus.rect.center())
+        {
+            focus.scroll_to_me(None);
+        }
+    });
+}
+
 #[derive(Default)]
 struct Portrait {
     review: Option<Review>,
@@ -60,6 +92,9 @@ struct Portrait {
     running: Option<PreviewTask<Preview>>,
     extent: [f32; 4],
     zoom: u8,
+    pan_tool: bool,
+    split: bool,
+    wiping: bool,
     pan: egui::Vec2,
     brushes: Vec<String>,
     values: Vec<f32>,
@@ -183,6 +218,9 @@ impl Portrait {
                 }
             }
         } else {
+            if let Some(enabled) = &self.enabled {
+                ui.strong(enabled.package().status.id.as_str());
+            }
             ui.label(tl!("Enabled for this selection only"));
             if let Some(scope) = &self.scope {
                 ui.label(scope.as_str());
@@ -227,13 +265,10 @@ impl Portrait {
                         })
                         .inner
                     });
-                    for (index, control) in enabled.package_controls().iter().enumerate() {
-                        if enabled.package().control_visible(index, &self.values)
-                            && let Some(value) = self.values.get_mut(index)
-                        {
-                            self.dirty |= ui.push_id(index, |ui| photocraft_engine::portrait_cmds::control_widget!(ui, control, value)).inner;
-                        }
-                    }
+                    let status = &enabled.package().status;
+                    let controls: &[Control] = enabled.package_controls();
+                    let values: &mut [f32] = &mut self.values;
+                    self.dirty |= photocraft_engine::portrait_cmds::control_panel!(ui, ("photocraft.selection", &status.id, &status.digest), controls, values);
                 });
             }
             if let Some((reach, texture, strength)) = &mut self.repair {
@@ -286,7 +321,7 @@ impl Portrait {
                         }
                     });
                 }
-                self.paint_mask(ui);
+
                 if !self.dirty && self.repair.is_none() {
                     if self.changed == 0 {
                         ui.label(if self.copy {
@@ -314,7 +349,75 @@ impl Portrait {
         }
     }
 
-    fn paint_mask(&mut self, ui: &mut egui::Ui) {
+    fn workspace(&mut self, ui: &mut egui::Ui) {
+        let screen = ui.ctx().content_rect().size();
+        let max_width = (screen.x - 90.0).max(260.0);
+        let max_height = (screen.y - 210.0).max(120.0);
+        if self.enabled.is_none() {
+            ui.set_width(max_width.min(480.0));
+            pane(ui, "review", max_height.min(680.0), |ui| self.body(ui));
+            return;
+        }
+        let key = egui::Id::new("photocraft.selection.layout");
+        let mut layout = ui.ctx().data(|data| data.get_temp::<Workspace>(key)).unwrap_or_default();
+        let width = max_width * layout.width / 100.0;
+        let width = width.max(max_width.min(420.0));
+        let height = (max_height * layout.height / 100.0).max(120.0);
+        ui.set_width(width);
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(tl!("Inspector"));
+            ui.add_enabled_ui(width >= 740.0, |ui| {
+                ui.selectable_value(&mut layout.left, true, tl!("Left"));
+                ui.selectable_value(&mut layout.left, false, tl!("Right"));
+            });
+            ui.add(egui::Slider::new(&mut layout.width, 50.0..=100.0).text(tl!("Workspace width")).suffix("%"));
+            ui.add(egui::Slider::new(&mut layout.height, 40.0..=100.0).text(tl!("Height")).suffix("%"));
+            if ui.button(tl!("Reset layout")).clicked() {
+                layout = Workspace::default();
+            }
+        });
+        ui.separator();
+        if width < 740.0 {
+            ui.label(tl!("Inspector above preview. Widen the workspace to dock it beside the image."));
+            pane(ui, "stacked", height, |ui| {
+                self.body(ui);
+                if self.preview.is_some() && self.running.is_none() {
+                    self.paint_mask(ui, &mut layout, height);
+                }
+            });
+        } else {
+            ui.horizontal_top(|ui| {
+                let settings = (width * 0.36).clamp(330.0, 440.0);
+                let canvas = width - settings - ui.spacing().item_spacing.x;
+                for is_inspector in [layout.left, !layout.left] {
+                    let size = egui::vec2(if is_inspector { settings } else { canvas }, height);
+                    ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_width(size.x);
+                        if is_inspector {
+                            pane(ui, "inspector", height, |ui| self.body(ui));
+                        } else if self.preview.is_some() && self.running.is_none() {
+                            pane(ui, "canvas", height, |ui| self.paint_mask(ui, &mut layout, height));
+                        } else {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(height * 0.35);
+                                if self.running.is_some() {
+                                    ui.spinner();
+                                } else if ui.button(tl!("Preview selection")).clicked() {
+                                    self.action = Some(Action::Preview);
+                                    self.dirty = true;
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+        }
+        if ui.is_enabled() {
+            ui.ctx().data_mut(|data| data.insert_temp(key, layout));
+        }
+    }
+
+    fn paint_mask(&mut self, ui: &mut egui::Ui, layout: &mut Workspace, height_limit: f32) {
         let Some(enabled) = &self.enabled else { return };
         let mut points = Control::points(enabled.package_controls());
         points.retain(|point| [point.x, point.y].into_iter().all(|axis| enabled.package().control_visible(axis, &self.values)));
@@ -322,24 +425,30 @@ impl Portrait {
             self.point = None;
             self.moving = false;
         }
-        if !points.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(tl!("Preview tool"));
-                if ui.selectable_label(self.point.is_none(), tl!("Paint mask")).clicked() {
-                    self.point = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tl!("Preview tool"));
+            if ui.selectable_label(self.pan_tool, tl!("Pan")).clicked() {
+                self.pan_tool = true;
+                self.point = None;
+                self.drawing = false;
+                self.moving = false;
+            }
+            if ui.selectable_label(!self.pan_tool && self.point.is_none(), tl!("Paint mask")).clicked() {
+                self.pan_tool = false;
+                self.point = None;
+                self.moving = false;
+            }
+            for point in &points {
+                if ui.selectable_label(self.point == Some(point.x), point.label.as_str()).clicked() {
+                    self.point = Some(point.x);
+                    self.pan_tool = false;
+                    self.drawing = false;
+                    self.inspect = false;
+                    self.show_before = false;
                     self.moving = false;
                 }
-                for point in &points {
-                    if ui.selectable_label(self.point == Some(point.x), point.label.as_str()).clicked() {
-                        self.point = Some(point.x);
-                        self.drawing = false;
-                        self.inspect = false;
-                        self.show_before = false;
-                        self.moving = false;
-                    }
-                }
-            });
-        }
+            }
+        });
         let handle = points.iter().find(|point| self.point == Some(point.x));
         if let Some(point) = handle {
             ui.label(format!("{} · {}", point.label, tl!("Click or drag to position. Release to preview. You can also use the X and Y sliders.")));
@@ -359,6 +468,8 @@ impl Portrait {
                 });
                 ui.label(format!("{}  X {:.2} px  Y {:.2} px", tl!("From selection origin"), *x * width, *y * height));
             }
+        } else if self.pan_tool {
+            ui.label(tl!("Zoom in and drag to pan. Double-click to fit."));
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.label(tl!("Brush"));
@@ -398,7 +509,18 @@ impl Portrait {
             }
         }
         if handle.is_none() && self.before.is_some() {
-            ui.checkbox(&mut self.show_before, tl!("Show original pixels"));
+            ui.horizontal_wrapped(|ui| {
+                if ui.checkbox(&mut self.show_before, tl!("Show original pixels")).changed() {
+                    self.split = false;
+                }
+                if ui.checkbox(&mut self.split, tl!("Split comparison")).changed() {
+                    self.show_before = false;
+                }
+            });
+            if self.split {
+                ui.add(egui::Slider::new(&mut layout.divider, 5.0..=95.0).text(tl!("Original on left")).suffix("%"));
+                ui.label(tl!("Drag the divider to compare. The result is on the right."));
+            }
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(tl!("Preview zoom"));
@@ -413,9 +535,16 @@ impl Portrait {
             ui.add(egui::Slider::new(&mut self.pan.x, -100.0..=100.0).text(tl!("Pan horizontally")).suffix("%"));
             ui.add(egui::Slider::new(&mut self.pan.y, -100.0..=100.0).text(tl!("Pan vertically")).suffix("%"));
         }
-        let original =
-            if self.show_before { self.before.as_mut().map(|image| image.texture(ui.ctx(), "Plugin source", egui::TextureOptions::LINEAR)) } else { None };
-        let Some(texture) = original.as_ref().or(self.preview.as_ref()) else { return };
+        if !self.strokes.is_empty() {
+            ui.checkbox(&mut layout.traces, tl!("Keep stroke paths visible"));
+        }
+        let split = self.split && handle.is_none() && self.before.is_some();
+        let original = if self.show_before || split {
+            self.before.as_mut().map(|image| image.texture(ui.ctx(), "Plugin source", egui::TextureOptions::LINEAR))
+        } else {
+            None
+        };
+        let Some(texture) = original.as_ref().filter(|_| self.show_before).or(self.preview.as_ref()) else { return };
         let [left, top, width, height] = self.extent;
         let extent = egui::vec2(width, height);
         let zoom = 2.0_f32.powi(i32::from(self.zoom));
@@ -424,27 +553,65 @@ impl Portrait {
         let step = (width.max(height) / 384.0).ceil();
         let sample_uv = |p: egui::Vec2| ((p - egui::Vec2::splat(0.5)) / step + egui::Vec2::splat(0.5)) / texture.size_vec2();
         let uv = egui::Rect::from_min_max(sample_uv(offset).to_pos2(), sample_uv(offset + span).to_pos2());
-        let fit = (ui.available_width().min(380.0) / width).min(244.0 / height);
-        let response = ui.add(
-            egui::Image::from_texture(texture)
-                .uv(uv)
-                .maintain_aspect_ratio(false)
-                .fit_to_exact_size(extent * fit)
-                .sense(egui::Sense::click_and_drag())
-                .alt_text(if handle.is_some() {
-                    tl!("Position the selected control on the preview.")
-                } else {
-                    tl!("Selected pixels. Paint here to mask the effect.")
-                }),
-        );
+        let fit = (ui.available_width() / width).min((height_limit - 180.0).max(180.0) / height);
+        let response = ui
+            .vertical_centered(|ui| {
+                ui.add(
+                    egui::Image::from_texture(texture)
+                        .tint(if split { egui::Color32::TRANSPARENT } else { egui::Color32::WHITE })
+                        .uv(uv)
+                        .maintain_aspect_ratio(false)
+                        .fit_to_exact_size(extent * fit)
+                        .sense(egui::Sense::click_and_drag())
+                        .alt_text(if self.pan_tool {
+                            tl!("Drag to pan the magnified selection.")
+                        } else if handle.is_some() {
+                            tl!("Position the selected control on the preview.")
+                        } else {
+                            tl!("Selected pixels. Paint here to mask the effect.")
+                        }),
+                )
+            })
+            .inner;
         let view = response.rect;
         if !view.is_positive() {
             return;
         }
         let rect = egui::Rect::from_min_size(view.min - offset / span * view.size(), view.size() * zoom);
         let painter = ui.painter_at(view);
+        let theme = crate::theme::Tokens::get(ui.ctx());
+        let was_wiping = self.wiping;
+        if split && let Some(source) = original.as_ref() {
+            let x = view.left() + view.width() * layout.divider / 100.0;
+            let mut clip = view;
+            clip.max.x = x;
+            painter.with_clip_rect(clip).image(source.id(), view, uv, egui::Color32::WHITE);
+            clip = view;
+            clip.min.x = x;
+            painter.with_clip_rect(clip).image(texture.id(), view, uv, egui::Color32::WHITE);
+            let line = [egui::pos2(x, view.top()), egui::pos2(x, view.bottom())];
+            painter.line_segment(line, egui::Stroke::new(3.0, theme.field));
+            painter.line_segment(line, egui::Stroke::new(1.0, theme.text));
+            let grip = egui::pos2(x, view.center().y);
+            painter.circle_filled(grip, 6.0, theme.field);
+            painter.circle_stroke(grip, 6.0, egui::Stroke::new(1.5, theme.text));
+            if response.hover_pos().is_some_and(|pos| (pos.x - x).abs() <= 12.0) || self.wiping {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            if response.is_pointer_button_down_on()
+                && !self.drawing
+                && let Some(pos) = response.interact_pointer_pos()
+                && (self.wiping || ui.input(|i| i.pointer.press_origin().is_some_and(|start| (start.x - x).abs() <= 12.0)))
+            {
+                layout.divider = ((pos.x - view.left()) * 100.0 / view.width()).clamp(5.0, 95.0);
+                self.wiping = true;
+            } else {
+                self.wiping = false;
+            }
+        } else {
+            self.wiping = false;
+        }
         if let Some(point) = handle {
-            let theme = crate::theme::Tokens::get(ui.ctx());
             for other in points.iter().filter(|other| other.x != point.x) {
                 if let (Some(x), Some(y)) = (self.values.get(other.x), self.values.get(other.y)) {
                     let center = rect.min + egui::vec2(*x * rect.width(), *y * rect.height());
@@ -477,7 +644,20 @@ impl Portrait {
             return;
         }
         let position = response.interact_pointer_pos().filter(|p| view.contains(*p));
-        if (response.is_pointer_button_down_on() || response.clicked())
+        let divider_gesture = was_wiping
+            || self.wiping
+            || (split && response.clicked() && position.is_some_and(|p| (p.x - view.left() - view.width() * layout.divider / 100.0).abs() <= 12.0));
+        if self.pan_tool && !divider_gesture {
+            if response.double_clicked() {
+                self.zoom = 0;
+                self.pan = egui::Vec2::ZERO;
+            } else if self.zoom > 0 {
+                self.pan = pan_drag(self.pan, response.drag_delta(), view.size(), zoom);
+            }
+        }
+        if !self.pan_tool
+            && !divider_gesture
+            && (response.is_pointer_button_down_on() || response.clicked())
             && let Some(point) = position
         {
             if !self.drawing {
@@ -503,7 +683,7 @@ impl Portrait {
         } else {
             self.drawing = false;
         }
-        if self.dirty {
+        if self.dirty || layout.traces {
             let to_screen = |p: &[f32; 3]| rect.min + egui::vec2((p[0] - left) * rect.width() / width, (p[1] - top) * rect.height() / height);
             let color = ui.visuals().selection.stroke.color;
             for stroke in &self.strokes {
@@ -571,9 +751,7 @@ impl Portrait {
         self.reveal = true;
         self.changed = result.changed;
         self.show_before = false;
-        if !before.is_empty() {
-            self.before = Some(Thumbnail::Pixels(result.size, before));
-        }
+        self.before = (!before.is_empty()).then_some(Thumbnail::Pixels(result.size, before));
         self.closeup = closeup.map(|(size, pixels)| Thumbnail::Pixels(size, pixels));
         let image = egui::ColorImage::from_rgba_unmultiplied(result.size, &rgba);
         if let Some(texture) = &mut self.preview {
@@ -733,18 +911,7 @@ impl StackDialog for Portrait {
                 .to_string(),
             )
             .show(ui, |ui, _, ready| {
-                ui.set_width(400.0);
-                let height = (ui.ctx().content_rect().height() - 190.0).clamp(100.0, 680.0);
-                egui::ScrollArea::vertical().id_salt(("package", self.enabled.is_some(), self.running.is_some())).max_height(height).show(ui, |ui| {
-                    self.body(ui);
-                    if let Some(focus) = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id))
-                        && focus.gained_focus()
-                        && focus.layer_id == ui.layer_id()
-                        && ui.min_rect().contains(focus.rect.center())
-                    {
-                        focus.scroll_to_me(None);
-                    }
-                });
+                self.workspace(ui);
                 *ready = self.ready();
                 *ready
             });
@@ -842,5 +1009,26 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
             dialog.imported(Err(e));
             dialog.reveal = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pan_drag;
+    use egui::vec2;
+
+    #[test]
+    fn pan_tracks_the_drag_in_screen_space_and_stops_at_the_crop() {
+        let size = vec2(480.0, 240.0);
+        let drag = vec2(48.0, -24.0);
+        let origin = egui::Vec2::ZERO;
+        let near = pan_drag(origin, drag, size, 2.0);
+        let far = pan_drag(origin, drag, size, 4.0);
+        assert!(near.x < far.x && far.x < 0.0);
+        assert_eq!(near.x, -near.y);
+        assert_eq!(pan_drag(near, -drag, size, 2.0), origin);
+        let edge = pan_drag(origin, drag * 100.0, size, 4.0);
+        assert_eq!(pan_drag(edge, drag, size, 4.0), edge);
+        assert!(edge.x < near.x && edge.y > near.y);
     }
 }
