@@ -2,7 +2,7 @@ use craft::ui::contract::{Bind, Politeness, announce};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
 use photocraft_engine::color_cmds::ColorExt;
-use photocraft_engine::portrait_cmds::{Control, Enabled, Parity, Preview, PreviewBackend, PreviewTask, Review, Settings};
+use photocraft_engine::portrait_cmds::{Control, Enabled, Parity, Preview, PreviewBackend, PreviewTask, ReferencePreview, Review, Settings};
 use serde_json::json;
 
 use crate::PhotocraftApp;
@@ -17,6 +17,7 @@ enum Action {
     Mend,
     Enable,
     Preview,
+    Verify,
 }
 
 enum Thumbnail {
@@ -69,6 +70,14 @@ fn pane(ui: &mut egui::Ui, id: &'static str, height: f32, body: impl FnOnce(&mut
         }
     });
 }
+#[derive(Default, PartialEq, Eq)]
+enum ReviewState {
+    #[default]
+    Pending,
+    Provisional,
+    Correction,
+    Exact,
+}
 
 #[derive(Default)]
 struct Portrait {
@@ -82,6 +91,12 @@ struct Portrait {
     preview: Option<egui::TextureHandle>,
     display_key: Option<u64>,
     gpu: bool,
+    live: bool,
+    edited: bool,
+    refresh: Option<f64>,
+    obsolete: bool,
+    state: ReviewState,
+    actual_size: bool,
     compare: bool,
     report: Option<String>,
     reveal: bool,
@@ -92,7 +107,7 @@ struct Portrait {
     donors: Vec<(String, Option<egui::TextureHandle>)>,
     scope: Option<String>,
     error: Option<String>,
-    running: Option<PreviewTask<Preview>>,
+    running: Option<PreviewTask<(Preview, Vec<ReferencePreview>)>>,
     extent: [f32; 4],
     zoom: u8,
     pan_tool: bool,
@@ -255,15 +270,6 @@ impl Portrait {
                 self.action = Some(Action::Discard);
                 return;
             }
-            if self.running.is_some() {
-                ui.label(tl!("Rendering a private preview…"));
-                ui.spinner();
-                if ui.button(tl!("Stop preview")).clicked() {
-                    self.running = None;
-                    self.preview_error(ui.ctx(), tl!("Preview stopped. Adjust settings or preview again.").into());
-                }
-                return;
-            }
             if let Some(enabled) = &self.enabled
                 && !self.values.is_empty()
             {
@@ -271,7 +277,7 @@ impl Portrait {
                     ui.label(tl!("Package controls"));
                     if ui.button(tl!("Reset controls")).clicked() {
                         self.values = enabled.package().defaults();
-                        self.dirty = true;
+                        self.edited = true;
                     }
                 });
                 ui.push_id("package controls", |ui| {
@@ -280,12 +286,12 @@ impl Portrait {
                             ui.label(tl!("Variations"));
                             for choice in &enabled.package().variations {
                                 if ui.add_enabled(choice.values() != self.values.as_slice(), egui::Button::new(choice.name.as_str())).clicked() {
-                                    self.dirty |= choice.select(&mut self.values);
+                                    self.edited |= choice.select(&mut self.values);
                                 }
                             }
                         });
                     }
-                    self.dirty |= enabled.package().edit_srgb(&mut self.values, |label, rgb| {
+                    self.edited |= enabled.package().edit_srgb(&mut self.values, |label, rgb| {
                         ui.horizontal(|ui| {
                             let name = ui.label(label);
                             ui.color_edit_button_srgb(rgb).labelled_by(name.id).changed()
@@ -295,41 +301,69 @@ impl Portrait {
                     let status = &enabled.package().status;
                     let controls: &[Control] = enabled.package_controls();
                     let values: &mut [f32] = &mut self.values;
-                    self.dirty |= photocraft_engine::portrait_cmds::control_panel!(ui, ("photocraft.selection", &status.id, &status.digest), controls, values);
+                    self.edited |= photocraft_engine::portrait_cmds::control_panel!(ui, ("photocraft.selection", &status.id, &status.digest), controls, values);
                 });
             }
             if let Some((reach, texture, strength)) = &mut self.repair {
-                self.dirty |= ui.add(egui::Slider::new(reach, 1..=128).text(tl!("Donor reach")).suffix(" px")).changed();
-                self.dirty |= ui.add(egui::Slider::new(texture, 0.0..=1.0).text(tl!("Texture"))).changed();
-                self.dirty |= ui.add(egui::Slider::new(strength, 0.0..=1.0).text(tl!("Repair strength"))).changed();
+                self.edited |= ui.add(egui::Slider::new(reach, 1..=128).text(tl!("Donor reach")).suffix(" px")).changed();
+                self.edited |= ui.add(egui::Slider::new(texture, 0.0..=1.0).text(tl!("Texture"))).changed();
+                self.edited |= ui.add(egui::Slider::new(strength, 0.0..=1.0).text(tl!("Repair strength"))).changed();
                 if self.preview.is_none() {
                     ui.label(tl!("Preview the source, paint the damage and preview again."));
                 }
             } else if let Some(strength) = &mut self.grade {
-                self.dirty |= ui.add(egui::Slider::new(strength, 0.0..=1.0).text(tl!("Grade strength"))).changed();
+                self.edited |= ui.add(egui::Slider::new(strength, 0.0..=1.0).text(tl!("Grade strength"))).changed();
             } else {
                 let inputs = self.enabled.as_ref().and_then(|enabled| enabled.package().field);
                 if inputs.is_none_or(|info| info.reads_mean || info.reads_source) {
-                    self.dirty |= ui.add(egui::Slider::new(&mut self.radius, 1..=8).text(tl!("Radius")).suffix(" px")).changed();
+                    self.edited |= ui.add(egui::Slider::new(&mut self.radius, 1..=8).text(tl!("Radius")).suffix(" px")).changed();
                 }
                 if inputs.is_none_or(|info| info.reads_source) {
-                    self.dirty |= ui.add(egui::Slider::new(&mut self.detail, 0.0..=200.0).text(tl!("Detail")).suffix("%")).changed();
-                    self.dirty |= ui.add(egui::Slider::new(&mut self.tone, 0.0..=200.0).text(tl!("Tone")).suffix("%")).changed();
+                    self.edited |= ui.add(egui::Slider::new(&mut self.detail, 0.0..=200.0).text(tl!("Detail")).suffix("%")).changed();
+                    self.edited |= ui.add(egui::Slider::new(&mut self.tone, 0.0..=200.0).text(tl!("Tone")).suffix("%")).changed();
                 }
             }
             if self.enabled.as_ref().is_some_and(Enabled::offers_gpu_preview) {
-                self.dirty |= ui.checkbox(&mut self.gpu, tl!("Check GPU against CPU")).changed();
-                if self.gpu {
-                    self.dirty |= ui.checkbox(&mut self.compare, tl!("Show detailed GPU differences")).changed();
-                    ui.label(tl!("Experimental. Runs CPU too and uses it for any difference. Above 2,097,152 pixels only CPU runs."));
+                self.edited |= ui.checkbox(&mut self.live, tl!("Live GPU preview")).changed();
+                if self.live {
+                    ui.label(tl!("Adjust controls or paint to refresh. Verify provisional results on CPU before Apply. Unsupported previews use CPU."));
+                } else {
+                    self.edited |= ui.checkbox(&mut self.gpu, tl!("Check GPU against CPU")).changed();
+                    if self.gpu {
+                        self.edited |= ui.checkbox(&mut self.compare, tl!("Show detailed GPU differences")).changed();
+                        ui.label(tl!("Runs CPU too. Above 2,097,152 pixels only CPU runs."));
+                    }
                 }
             }
-            if ui.button(tl!("Preview")).clicked() {
+            if self.running.is_some() {
+                ui.spinner();
+                if ui.button(tl!("Stop preview")).clicked() {
+                    self.running = None;
+                    self.refresh = None;
+                    self.obsolete = false;
+                    self.preview_error(ui.ctx(), tl!("Preview stopped. Adjust settings or preview again.").into());
+                }
+            } else if self.state == ReviewState::Provisional && !self.dirty && !self.edited {
+                if ui.button(tl!("Verify on CPU")).clicked() {
+                    self.action = Some(Action::Verify);
+                    self.dirty = true;
+                }
+            } else if ui.button(tl!("Preview")).clicked() {
                 self.action = Some(Action::Preview);
                 self.dirty = true;
             }
+            if self.state == ReviewState::Correction
+                && !self.dirty
+                && !self.edited
+                && !self.show_before
+                && ui.button(tl!("Accept corrected CPU preview")).clicked()
+                && let Some(enabled) = &mut self.enabled
+            {
+                enabled.acknowledge_correction();
+                self.state = ReviewState::Exact;
+            }
             if self.preview.is_some() {
-                if self.error.is_some() && self.dirty {
+                if self.dirty || self.edited {
                     ui.strong(tl!("Previous preview · Apply unavailable"));
                 }
                 if let Some(report) = &self.report {
@@ -349,7 +383,7 @@ impl Portrait {
                     });
                 }
 
-                if !self.dirty && self.repair.is_none() {
+                if !self.dirty && self.state != ReviewState::Provisional && self.repair.is_none() {
                     if self.changed == 0 {
                         ui.label(if self.copy {
                             tl!("No color changes. Apply will create an identical copy.")
@@ -360,10 +394,10 @@ impl Portrait {
                         ui.label(format!("{} {}", tl!("Changed pixels"), self.changed));
                     }
                 }
-                if self.dirty && ui.button(tl!("Update preview")).clicked() {
+                if self.dirty && self.running.is_none() && !self.live && ui.button(tl!("Update preview")).clicked() {
                     self.action = Some(Action::Preview);
                 }
-                if self.dirty {
+                if self.dirty && !self.live && self.running.is_none() {
                     ui.label(tl!("Preview again to see the new settings and brush mask."));
                 }
             }
@@ -408,7 +442,7 @@ impl Portrait {
             ui.label(tl!("Inspector above preview. Widen the workspace to dock it beside the image."));
             pane(ui, "stacked", height, |ui| {
                 self.body(ui);
-                if self.preview.is_some() && self.running.is_none() {
+                if self.preview.is_some() {
                     self.paint_mask(ui, &mut layout, height);
                 }
             });
@@ -422,7 +456,7 @@ impl Portrait {
                         ui.set_width(size.x);
                         if is_inspector {
                             pane(ui, "inspector", height, |ui| self.body(ui));
-                        } else if self.preview.is_some() && self.running.is_none() {
+                        } else if self.preview.is_some() {
                             pane(ui, "canvas", height, |ui| self.paint_mask(ui, &mut layout, height));
                         } else {
                             ui.vertical_centered(|ui| {
@@ -438,6 +472,21 @@ impl Portrait {
                     });
                 }
             });
+        }
+        if std::mem::take(&mut self.edited) {
+            self.dirty = true;
+            self.state = ReviewState::Pending;
+            if self.running.is_some() {
+                self.obsolete = true;
+                if let Some(enabled) = &mut self.enabled {
+                    enabled.cancel_pending();
+                }
+            }
+            if matches!(self.action, Some(Action::Verify)) {
+                self.action = None;
+            }
+            self.refresh = self.live.then(|| ui.input(|i| i.time) + 0.12);
+            ui.ctx().request_repaint();
         }
         if ui.is_enabled() {
             ui.ctx().data_mut(|data| data.insert_temp(key, layout));
@@ -489,7 +538,7 @@ impl Portrait {
                         let next = ((*x + dx / width).clamp(0.0, 1.0), (*y + dy / height).clamp(0.0, 1.0));
                         if ui.add_enabled(next != (*x, *y), egui::Button::new(label)).clicked() {
                             (*x, *y) = next;
-                            self.dirty = true;
+                            self.edited = true;
                         }
                     }
                 });
@@ -504,15 +553,15 @@ impl Portrait {
                     && ui.button(name.as_str()).on_hover_text(tl!("Next preset for all strokes")).clicked()
                 {
                     self.brush = (self.brush + 1) % self.brushes.len();
-                    self.dirty |= !self.strokes.is_empty();
+                    self.edited |= !self.strokes.is_empty();
                 }
                 if ui.add_enabled(!self.strokes.is_empty(), egui::Button::new(tl!("Undo stroke"))).clicked() {
                     self.strokes.pop();
-                    self.dirty = true;
+                    self.edited = true;
                 }
                 if ui.add_enabled(!self.strokes.is_empty(), egui::Button::new(tl!("Clear strokes"))).clicked() {
                     self.strokes.clear();
-                    self.dirty = true;
+                    self.edited = true;
                 }
             });
             if self.repair.is_some() {
@@ -530,7 +579,9 @@ impl Portrait {
                 self.show_before = false;
                 ui.label(tl!("Before (left) and after (right)"));
                 let closeup = closeup.texture(ui.ctx(), "Plugin comparison", egui::TextureOptions::NEAREST);
-                ui.add(egui::Image::from_texture(&closeup).fit_to_exact_size(closeup.size_vec2() * 2.0).alt_text(tl!("Before (left) and after (right)")));
+                ui.checkbox(&mut self.actual_size, tl!("Actual size · one display pixel per sample"));
+                let scale = if self.actual_size { ui.ctx().pixels_per_point().recip() } else { 2.0 };
+                ui.add(egui::Image::from_texture(&closeup).fit_to_exact_size(closeup.size_vec2() * scale).alt_text(tl!("Before (left) and after (right)")));
                 self.drawing = false;
                 return;
             }
@@ -654,14 +705,14 @@ impl Portrait {
                 && rect.is_positive()
                 && let Some(pos) = response.interact_pointer_pos()
             {
-                self.dirty = true;
+                self.edited = true;
                 let pos = view.clamp(pos);
                 *x = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
                 *y = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
             }
             self.moving = down;
             if released || clicked {
-                self.dirty = true;
+                self.edited = true;
                 self.action = Some(Action::Preview);
             }
             let center = rect.min + egui::vec2(*x * rect.width(), *y * rect.height());
@@ -701,7 +752,7 @@ impl Portrait {
             {
                 if stroke.len() < 256 {
                     stroke.push([x, y, self.pressure.clamp(0.0, 1.0)]);
-                    self.dirty = true;
+                    self.edited = true;
                 } else {
                     self.error = Some(tl!("Stroke limit reached. Lift and start another stroke.").into());
                 }
@@ -710,7 +761,7 @@ impl Portrait {
         } else {
             self.drawing = false;
         }
-        if self.dirty || layout.traces {
+        if self.dirty || self.edited || layout.traces {
             let to_screen = |p: &[f32; 3]| rect.min + egui::vec2((p[0] - left) * rect.width() / width, (p[1] - top) * rect.height() / height);
             let color = ui.visuals().selection.stroke.color;
             for stroke in &self.strokes {
@@ -727,6 +778,10 @@ impl Portrait {
     fn preview_error(&mut self, ctx: &egui::Context, error: String) {
         announce(ctx, error.clone(), Politeness::Polite);
         self.report = None;
+        self.state = ReviewState::Pending;
+        if let Some(enabled) = &mut self.enabled {
+            enabled.cancel_pending();
+        }
         self.reveal = true;
         self.dirty = true;
         self.drawing = false;
@@ -737,7 +792,8 @@ impl Portrait {
     }
 
     fn ready(&self) -> bool {
-        !self.show_before
+        self.state == ReviewState::Exact
+            && !self.show_before
             && !self.moving
             && self.preview.is_some()
             && (self.copy || self.changed > 0)
@@ -746,23 +802,36 @@ impl Portrait {
             && self.running.is_none()
     }
 
-    fn completed(&mut self, session: &photocraft_engine::Session, ctx: &egui::Context, mut preview: Preview) -> Result<(), String> {
+    fn completed(
+        &mut self,
+        session: &photocraft_engine::Session,
+        ctx: &egui::Context,
+        (mut preview, thumbnails): (Preview, Vec<ReferencePreview>),
+    ) -> Result<(), String> {
         let enabled = self.enabled.as_mut().ok_or("Enable the package first.")?;
         let rgba = std::mem::take(&mut preview.rgba);
         let before = std::mem::take(&mut preview.before);
         let closeup = preview.closeup.take();
         let result = enabled.accept(session, preview).map_err(|e| e.to_string())?;
-        for ((_, texture), donor) in self.donors.iter_mut().zip(&result.donors) {
+        for ((_, texture), donor) in self.donors.iter_mut().zip(thumbnails) {
             if texture.is_none() {
                 let image = egui::ColorImage::from_rgba_unmultiplied(donor.size, &donor.rgba);
                 *texture = Some(ctx.load_texture("Read-only reference", image, egui::TextureOptions::LINEAR));
             }
         }
         self.extent = result.extent();
+        self.state = if result.is_provisional() {
+            ReviewState::Provisional
+        } else if result.needs_review() {
+            ReviewState::Correction
+        } else {
+            ReviewState::Exact
+        };
         let backend = match result.backend {
-            PreviewBackend::Cpu => tl!("Last preview · CPU"),
-            PreviewBackend::Gpu => tl!("Last preview · GPU verified against CPU"),
-            PreviewBackend::CpuFallback => tl!("Last preview · GPU requested, rendered on CPU"),
+            PreviewBackend::Provisional => tl!("Provisional GPU preview · Verify on CPU before Apply"),
+            PreviewBackend::Cpu => tl!("Exact preview · CPU"),
+            PreviewBackend::Gpu => tl!("Exact CPU preview · GPU verified"),
+            PreviewBackend::CpuFallback => tl!("Exact CPU preview · GPU fallback"),
         };
         let report = match result.parity {
             Some(Parity::Mismatch) => format!("{backend} · {}", tl!("GPU pixels differed. Using the CPU result.")),
@@ -777,9 +846,13 @@ impl Portrait {
         let report = format!("{report} · {} {width} × {height}", tl!("Full-resolution area"));
         announce(ctx, report.clone(), Politeness::Polite);
         self.report = Some(report);
-        self.reveal = true;
+        self.reveal = !self.live || result.needs_review();
         self.changed = result.changed;
         self.show_before = false;
+        if result.needs_review() {
+            self.split = false;
+            self.inspect = false;
+        }
         self.before = (!before.is_empty()).then_some(Thumbnail::Pixels(result.size, before));
         self.closeup = closeup.map(|(size, pixels)| Thumbnail::Pixels(size, pixels));
         let image = egui::ColorImage::from_rgba_unmultiplied(result.size, &rgba);
@@ -843,12 +916,15 @@ impl Portrait {
                     Settings::Grade { strength, .. } => self.grade = Some(strength),
                     _ => return Err(tl!("Choose a Portrait, Mend or Grade package.").into()),
                 }
+                self.live = enabled.offers_gpu_preview();
                 self.values = enabled.package().defaults();
                 self.brushes = enabled.brushes().map(str::to_owned).collect();
                 announce(ctx, format!("{} · {destination}", tl!("Enabled for this selection only")), Politeness::Polite);
                 self.enabled = Some(enabled);
             }
-            Action::Preview => {
+            Action::Preview | Action::Verify => {
+                self.refresh = None;
+                let verify = matches!(action, Action::Verify);
                 self.dirty = true;
                 let enabled = self.enabled.as_mut().ok_or("Enable the package first.")?;
                 let params = match (self.repair, self.grade) {
@@ -860,8 +936,12 @@ impl Portrait {
                         json!({"radius":self.radius,"detail":self.detail,"tone":self.tone,"strokes":self.strokes,"brush":self.brushes.get(self.brush)})
                     }
                 };
-                let job = enabled.start_with(session, &params, &self.values).map_err(|e| e.to_string())?;
-                let job = if self.gpu && self.compare {
+                let job = if verify { enabled.verify_draft(session) } else { enabled.start_with(session, &params, &self.values) }.map_err(|e| e.to_string())?;
+                let job = if verify {
+                    job
+                } else if self.live {
+                    job.with_gpu_draft()
+                } else if self.gpu && self.compare {
                     job.with_gpu_comparison()
                 } else if self.gpu {
                     job.with_gpu_preview()
@@ -878,9 +958,11 @@ impl Portrait {
                     let proof = color.proof_ref(doc.id).is_some_and(|p| p.enabled);
                     if proof || canvas.transform.is_some() { Some(color.display_transform_for(doc, display).map_err(|e| e.to_string())?) } else { None }
                 };
+                let need_thumbnails = self.donors.iter().any(|(_, texture)| texture.is_none());
                 self.running = Some(PreviewTask::start_interruptible(
                     move |stop| {
                         let mut preview = job.render_interruptible(stop.clone())?;
+                        let mut thumbnails = if need_thumbnails { preview.donors.clone() } else { Vec::new() };
                         if let Some(t) = transform {
                             let convert = |rgba: &mut [u8]| -> Result<(), String> {
                                 let mut row = [0.0f32; 4096];
@@ -905,14 +987,14 @@ impl Portrait {
                             };
                             convert(&mut preview.rgba)?;
                             convert(&mut preview.before)?;
-                            for donor in &mut preview.donors {
+                            for donor in &mut thumbnails {
                                 convert(&mut donor.rgba)?;
                             }
                             if let Some((_, pixels)) = &mut preview.closeup {
                                 convert(pixels)?;
                             }
                         }
-                        Ok(preview)
+                        Ok((preview, thumbnails))
                     },
                     move || wake.request_repaint(),
                 )?);
@@ -929,7 +1011,7 @@ impl StackDialog for Portrait {
         dialog_id("photocraft.portrait")
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, _stack: &DialogStack) -> Option<DialogResult<Enabled>> {
+    fn show(&mut self, ui: &mut egui::Ui, _stack: &DialogStack) -> Option<DialogResult<Self::Result>> {
         let injected = craft::ui::runtime::windows::WindowHost::of(ui.ctx()).injected_pass();
         if injected {
             ui.disable();
@@ -941,7 +1023,11 @@ impl StackDialog for Portrait {
             .ok_label(tl!("Apply").to_string())
             .ok_enabled(self.ready())
             .ok_reason(
-                if self.show_before {
+                if self.state == ReviewState::Provisional {
+                    tl!("Verify the provisional preview on CPU first.")
+                } else if self.state == ReviewState::Correction {
+                    tl!("Review and accept the corrected CPU preview first.")
+                } else if self.show_before {
                     tl!("Switch off Show original pixels to review the result.")
                 } else if self.preview.is_some() && !self.dirty && self.changed == 0 && !self.copy {
                     if self.repair.is_some() {
@@ -1002,6 +1088,9 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         if old != color.display_signature_for(&d.doc, color.main_display) {
             dialog.running = None;
             dialog.display_key = None;
+            dialog.action = None;
+            dialog.obsolete = false;
+            dialog.refresh = None;
             for (_, texture) in &mut dialog.donors {
                 *texture = None;
             }
@@ -1017,11 +1106,26 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if let Some(rx) = &dialog.running {
         let Some(outcome) = rx.poll() else { return };
         dialog.running = None;
+        if std::mem::take(&mut dialog.obsolete) {
+            ctx.request_repaint();
+            return;
+        }
         if let Err(e) = outcome.and_then(|preview| dialog.completed(&app.session, ctx, preview)) {
             dialog.preview_error(ctx, e);
         }
         ctx.request_repaint();
         return;
+    }
+    if dialog.action.is_none()
+        && let Some(deadline) = dialog.refresh
+    {
+        let remaining = deadline - ctx.input(|i| i.time);
+        if remaining > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining.min(0.12)));
+            return;
+        }
+        dialog.refresh = None;
+        dialog.action = Some(Action::Preview);
     }
     let Some(action) = dialog.action.take() else { return };
     if automated {
@@ -1064,6 +1168,25 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
 mod tests {
     use super::pan_drag;
     use egui::vec2;
+
+    #[test]
+    fn apply_requires_a_current_exact_result_in_view() {
+        use super::{Portrait, ReviewState};
+        let ctx = egui::Context::default();
+        let image = egui::ColorImage::from_rgba_unmultiplied([1, 1], &[10, 20, 30, 255]);
+        let mut dialog = Portrait { changed: 1, preview: Some(ctx.load_texture("Result", image, egui::TextureOptions::LINEAR)), ..Default::default() };
+        for state in [ReviewState::Pending, ReviewState::Provisional, ReviewState::Correction] {
+            dialog.state = state;
+            assert!(!dialog.ready());
+        }
+        dialog.state = ReviewState::Exact;
+        assert!(dialog.ready());
+        dialog.show_before = true;
+        assert!(!dialog.ready());
+        dialog.show_before = false;
+        dialog.dirty = true;
+        assert!(!dialog.ready());
+    }
 
     #[test]
     fn high_depth_package_picker_keeps_review_off_until_keyboard_consent_and_can_discard() {

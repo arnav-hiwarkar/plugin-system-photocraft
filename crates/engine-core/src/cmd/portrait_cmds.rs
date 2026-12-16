@@ -272,6 +272,7 @@ pub struct Enabled {
     references: [Option<LayerId>; 2],
     preview: Option<Preview>,
     pending: Option<Arc<AtomicBool>>,
+    display_key: Option<u64>,
     pack: Pack,
     offer: Offer,
     copy: bool,
@@ -283,6 +284,8 @@ enum Operation {
 }
 
 enum Replacement {
+    Draft { rgb: Vec<[u8; 3]>, values: Vec<f32> },
+    Correction(Surface),
     Pixels(Surface),
     Repair(Surface),
 }
@@ -440,6 +443,7 @@ fn repair_surface(area: Rect, samples: &[Sample], cancelled: impl Fn() -> bool) 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RenderMode {
     Cpu,
+    Tune,
     TryGpu,
     Compare,
 }
@@ -479,6 +483,7 @@ fn compare_rgb(gpu: &[[u8; 3]], cpu: &[[u8; 3]], detailed: bool, cancelled: impl
     Ok(Parity::Compared { differing, max_delta })
 }
 
+#[derive(Clone)]
 pub struct ReferencePreview {
     pub size: [usize; 2],
     pub rgba: Vec<u8>,
@@ -520,6 +525,8 @@ pub struct Job {
     space: Option<Primaries>,
     budget: Option<craft_plugin_review::PortraitBudget>,
     mode: RenderMode,
+    values: Vec<f32>,
+    draft: Option<Vec<[u8; 3]>>,
     layer: LayerId,
     bounds: Rect,
     params: Value,
@@ -539,11 +546,22 @@ pub struct Job {
 impl Job {
     #[must_use]
     pub fn with_gpu_preview(mut self) -> Self {
-        if self.surface.format().sample == SampleType::U8 && matches!(&self.operation, Operation::Color(pass, grade) if pass.field.is_some() || grade.is_some())
+        if self.draft.is_none()
+            && self.surface.format().sample == SampleType::U8
+            && matches!(&self.operation, Operation::Color(pass, grade) if pass.field.is_some() || grade.is_some())
         {
             self.mode = RenderMode::TryGpu;
         }
         self
+    }
+
+    #[must_use]
+    pub fn with_gpu_draft(self) -> Self {
+        let mut job = self.with_gpu_preview();
+        if job.mode == RenderMode::TryGpu {
+            job.mode = RenderMode::Tune;
+        }
+        job
     }
 
     #[must_use]
@@ -580,6 +598,8 @@ impl Job {
             cancellation,
             request,
             mode,
+            values,
+            draft,
         } = self;
         let cancelled = || request.load(Ordering::Acquire) || cancellation.is_cancelled();
         if cancelled() {
@@ -803,14 +823,24 @@ impl Job {
                 if cancelled() {
                     return Err("Preview cancelled.".into());
                 }
-                if output.accelerated {
+                let verifying = draft.is_some();
+                let provisional = output.accelerated && mode == RenderMode::Tune;
+                if provisional {
+                    backend = PreviewBackend::Provisional;
+                } else if output.accelerated {
                     backend = PreviewBackend::Gpu;
                     let cpu = cpu_render(&mut selection)?;
                     let comparison = compare_rgb(&output.rgb, &cpu.rgb, mode == RenderMode::Compare, cancelled)?;
                     if !matches!(comparison, Parity::Compared { differing: 0, .. }) {
-                        output = cpu;
                         backend = PreviewBackend::CpuFallback;
                     }
+                    output = cpu;
+                    parity = Some(comparison);
+                } else if mode == RenderMode::Cpu
+                    && let Some(rgb) = draft
+                {
+                    let comparison = compare_rgb(&rgb, &output.rgb, true, cancelled)?;
+                    backend = if matches!(comparison, Parity::Compared { differing: 0, .. }) { PreviewBackend::Gpu } else { PreviewBackend::CpuFallback };
                     parity = Some(comparison);
                 }
                 closeup = selection.comparison(&output, 92);
@@ -819,10 +849,15 @@ impl Job {
                 } else {
                     drop(selection);
                 }
-                let staged = color_surface(&surface, area, &output, cancelled)?;
+                let replacement = if provisional {
+                    Replacement::Draft { rgb: output.rgb, values }
+                } else {
+                    let staged = color_surface(&surface, area, &output, cancelled)?;
+                    if verifying && backend == PreviewBackend::CpuFallback { Replacement::Correction(staged) } else { Replacement::Pixels(staged) }
+                };
                 before = output.before;
                 photocraft_raster::spill::check_since(scratch)?;
-                (output.touched, output.changed, Replacement::Pixels(staged), output.size, output.thumbnail)
+                (output.touched, output.changed, replacement, output.size, output.thumbnail)
             }
             Operation::Repair(mend) => {
                 drop(surface);
@@ -894,6 +929,7 @@ fn comparison(area: Rect, pixels: &[[u8; 4]], mask: &[u8], samples: &[Sample], f
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewBackend {
+    Provisional,
     Cpu,
     Gpu,
     CpuFallback,
@@ -919,6 +955,14 @@ pub struct Preview {
 }
 
 impl Preview {
+    pub fn is_provisional(&self) -> bool {
+        matches!(self.replacement, Replacement::Draft { .. })
+    }
+
+    pub fn needs_review(&self) -> bool {
+        matches!(self.replacement, Replacement::Correction(_))
+    }
+
     pub fn extent(&self) -> [f32; 4] {
         [self.area.x0 as f32, self.area.y0 as f32, self.area.width() as f32, self.area.height() as f32]
     }
@@ -989,7 +1033,18 @@ impl Review {
             Some(pack) => pack,
             None => Pack::load(EXAMPLE_PACK, &HOST).map_err(brush_refusal)?,
         };
-        Ok(Enabled { depth: self.target.format.sample, space: self.space, grant, references, copy, preview: None, pending: None, pack, offer: self.offer })
+        Ok(Enabled {
+            depth: self.target.format.sample,
+            space: self.space,
+            grant,
+            references,
+            copy,
+            preview: None,
+            pending: None,
+            display_key: None,
+            pack,
+            offer: self.offer,
+        })
     }
 }
 
@@ -1102,6 +1157,7 @@ impl Enabled {
         }
         self.pending = None;
         self.controls(s)?;
+        self.check_display(s)?;
         Ok(self.preview.insert(rendered))
     }
 
@@ -1118,10 +1174,34 @@ impl Enabled {
         self.start_with(s, p, &defaults)
     }
 
-    pub fn start_with(&mut self, s: &Session, p: &Value, values: &[f32]) -> Result<Job> {
+    pub fn cancel_pending(&mut self) {
         if let Some(previous) = self.pending.take() {
             previous.store(true, Ordering::Release);
         }
+    }
+
+    fn check_display(&self, s: &Session) -> Result<()> {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        if self.display_key != Some(s.color().display_signature(doc)) {
+            return Err(refuse("Display, proof or HDR settings changed. Preview again."));
+        }
+        Ok(())
+    }
+
+    pub fn verify_draft(&mut self, s: &Session) -> Result<Job> {
+        self.check_display(s)?;
+        let Some(Preview { replacement: Replacement::Draft { values, rgb }, params, .. }) = &mut self.preview else {
+            return Err(refuse("Preview a GPU draft first."));
+        };
+        let (params, values) = (params.clone(), values.clone());
+        let rgb = std::mem::take(rgb);
+        let mut job = self.start_with(s, &params, &values)?;
+        job.draft = Some(rgb);
+        Ok(job)
+    }
+
+    pub fn start_with(&mut self, s: &Session, p: &Value, values: &[f32]) -> Result<Job> {
+        self.cancel_pending();
         let previous = self.preview.take();
         if p.as_object().is_none_or(|fields| {
             fields.keys().any(|key| !matches!(key.as_str(), "detail" | "tone" | "radius" | "strength" | "reach" | "texture" | "strokes" | "brush"))
@@ -1214,11 +1294,14 @@ impl Enabled {
         };
         let request = Arc::new(AtomicBool::new(false));
         self.pending = Some(request.clone());
+        self.display_key = Some(s.color().display_signature(doc));
         Ok(Job {
             hdr: s.color().hdr_preview(doc),
             space: self.space,
             budget: self.offer.portrait_budget(),
             mode: RenderMode::Cpu,
+            values: values.to_vec(),
+            draft: None,
             layer,
             bounds: doc.bounds(),
             params: p.clone(),
@@ -1236,8 +1319,24 @@ impl Enabled {
         })
     }
 
-    pub fn apply(self, s: &mut Session) -> Result<Value> {
-        let mut preview = self.preview.ok_or_else(|| refuse("preview the current settings first"))?;
+    pub fn acknowledge_correction(&mut self) {
+        if let Some(preview) = self.preview.take() {
+            self.preview = Some(match preview.replacement {
+                Replacement::Correction(surface) => Preview { replacement: Replacement::Pixels(surface), ..preview },
+                _ => preview,
+            });
+        }
+    }
+
+    pub fn apply(mut self, s: &mut Session) -> Result<Value> {
+        let mut preview = self.preview.take().ok_or_else(|| refuse("preview the current settings first"))?;
+        self.check_display(s)?;
+        if preview.needs_review() {
+            return Err(refuse("Review the corrected CPU preview before applying."));
+        }
+        if preview.is_provisional() {
+            return Err(refuse("Verify the GPU draft on CPU before applying."));
+        }
         if preview.changed == 0 && !self.copy && matches!(&preview.replacement, Replacement::Pixels(_)) {
             return Err(refuse("The preview matches the source. Change a control and preview again."));
         }
@@ -1415,6 +1514,86 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_requests_cannot_render_or_deliver_late_pixels() {
+        let mut s = session(8);
+        s.execute("select.all", json!({})).unwrap();
+        let mut enabled = s.import_bundled_grade().unwrap().enable(&s).unwrap();
+        let first = enabled.start(&s, &json!({})).unwrap();
+        enabled.cancel_pending();
+        assert!(first.render().is_err());
+        let late = enabled.start(&s, &json!({})).unwrap().render().unwrap();
+        enabled.cancel_pending();
+        assert!(enabled.accept(&s, late).is_err());
+        assert!(enabled.apply(&mut s).is_err());
+    }
+
+    #[test]
+    fn live_grade_returns_only_a_draft_or_an_exact_fallback() {
+        let mut s = session(8);
+        s.execute("select.all", json!({})).unwrap();
+        let before = pixels(&s);
+        let mut enabled = s.import_bundled_grade().unwrap().enable(&s).unwrap();
+        let params = json!({"strength":0.75});
+        let expected = enabled.preview(&s, &params).unwrap().rgba.clone();
+        let rendered = enabled.start(&s, &params).unwrap().with_gpu_draft().render().unwrap();
+        let result = enabled.accept(&s, rendered).unwrap();
+        assert!(result.parity.is_none());
+        if result.is_provisional() {
+            assert_eq!(result.backend, PreviewBackend::Provisional);
+            let exact = enabled.verify_draft(&s).unwrap().with_gpu_draft().render().unwrap();
+            assert!(!exact.is_provisional());
+            assert!(exact.parity.is_some());
+            assert_eq!(enabled.accept(&s, exact).unwrap().rgba, expected);
+        } else {
+            assert_eq!(result.backend, PreviewBackend::CpuFallback);
+            assert_eq!(result.rgba, expected);
+            assert!(enabled.verify_draft(&s).is_err());
+        }
+        assert_eq!(pixels(&s), before);
+    }
+
+    #[test]
+    fn draft_verification_reuses_the_mask_and_requires_review_of_corrected_pixels() {
+        for (verify, mismatch, acknowledge) in [(false, false, false), (true, false, false), (true, true, false), (true, true, true)] {
+            let mut s = session(8);
+            s.execute("select.all", json!({})).unwrap();
+            let before = pixels(&s);
+            let mut enabled = s.import_bundled_portrait().unwrap().enable(&s).unwrap();
+            let params = json!({"detail": 0, "brush":"hard-liner", "strokes":[[[5,15,1.0],[35,15,1.0]]]});
+            let mut preview = enabled.start(&s, &params).unwrap().render().unwrap();
+            let exact = preview.rgba.clone();
+            let mut rgb: Vec<_> = exact.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect();
+            if mismatch {
+                rgb[15 * W as usize + 10][0] ^= 1;
+            }
+            preview.replacement = Replacement::Draft { rgb, values: enabled.package().defaults() };
+            preview.backend = PreviewBackend::Provisional;
+            assert!(enabled.accept(&s, preview).unwrap().is_provisional());
+            if verify {
+                let job = enabled.verify_draft(&s).unwrap();
+                assert!(job.frozen.as_ref().unwrap().paint.is_some());
+                let corrected = job.render().unwrap();
+                let result = enabled.accept(&s, corrected).unwrap();
+                assert_eq!(result.rgba, exact);
+                assert_eq!(result.needs_review(), mismatch);
+                assert!(matches!(result.parity, Some(Parity::Compared { differing, .. }) if differing == usize::from(mismatch)));
+                if acknowledge {
+                    enabled.acknowledge_correction();
+                }
+            }
+            assert_eq!(pixels(&s), before);
+            if !verify || (mismatch && !acknowledge) {
+                assert!(enabled.apply(&mut s).is_err());
+            } else {
+                enabled.apply(&mut s).unwrap();
+                assert_ne!(pixels(&s), before);
+                s.execute("edit.undo", json!({})).unwrap();
+            }
+            assert_eq!(pixels(&s), before);
+        }
+    }
+
+    #[test]
     fn pressure_strokes_mask_without_a_selection() {
         let mut s = session(8);
         let before = pixels(&s);
@@ -1482,7 +1661,16 @@ mod tests {
         assert!(enabled.accept(&s, stale).is_err());
         let current = job.with_gpu_comparison().render().unwrap();
         assert_eq!(current.donors.len(), 2);
+        let thumbnails: Vec<_> = current.donors.iter().map(|d| d.rgba.clone()).collect();
+        assert_ne!(thumbnails[0], thumbnails[1]);
+        let exact = current.rgba.clone();
         enabled.accept(&s, current).unwrap();
+        let warm = enabled.start(&s, &json!({})).unwrap();
+        assert!(warm.references.iter().all(Option::is_none));
+        let repeated = warm.render().unwrap();
+        assert_eq!(repeated.rgba, exact);
+        assert!(repeated.donors.iter().map(|d| &d.rgba).eq(&thumbnails));
+        enabled.accept(&s, repeated).unwrap();
         assert_eq!(pixels(&s), original);
         enabled.apply(&mut s).unwrap();
         let result = pixels(&s);
@@ -1641,6 +1829,41 @@ mod tests {
             assert!(d.doc.layer(id).unwrap().visible);
             assert_eq!(pixels(&s), original);
         }
+    }
+
+    #[test]
+    fn native_optics_rejects_stale_proof_and_hdr_views_without_baking_exposure() {
+        let mut s = session(32);
+        s.edit("Linear source", |doc, active| {
+            doc.icc_profile = Some(craft_cms::Builtin::LinearSrgb.profile().to_bytes());
+            let mut source = Surface::new(PixelFormat::RGBA32F);
+            source.fill_rect(doc.bounds(), &[1.7, 0.4, 0.1, 1.0]);
+            *active = Some(doc.insert_above(*active, Layer::new("Highlights", LayerContent::Raster(source))));
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.all", json!({})).unwrap();
+        let id = s.active().unwrap().doc.id;
+        let original = pixels(&s);
+        s.import_plugin_for_review(&optical_package(1)).unwrap();
+        let mut enabled = s.review_portrait().unwrap().enable(&s).unwrap();
+        let params = json!({});
+        let late = enabled.start(&s, &params).unwrap().render().unwrap();
+        s.color_mut().proof_mut(id).enabled = true;
+        assert!(enabled.accept(&s, late).is_err());
+        s.color_mut().proof_mut(id).enabled = false;
+        let normal = enabled.preview(&s, &params).unwrap();
+        let before = normal.before.clone();
+        let Replacement::Pixels(staged) = &normal.replacement else { panic!() };
+        let expected = staged.read_region(Rect::new(0, 0, W, H));
+        s.color_mut().hdr.entry(id).or_default().exposure = -2.0;
+        let dimmed = enabled.preview(&s, &params).unwrap();
+        assert!(dimmed.before[0] < before[0]);
+        let Replacement::Pixels(staged) = &dimmed.replacement else { panic!() };
+        assert_eq!(staged.read_region(Rect::new(0, 0, W, H)), expected);
+        s.color_mut().hdr.remove(&id);
+        assert!(enabled.apply(&mut s).is_err());
+        assert_eq!(pixels(&s), original);
     }
 
     #[test]

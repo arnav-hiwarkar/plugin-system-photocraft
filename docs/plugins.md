@@ -18,7 +18,7 @@ Use **Show original pixels** after Preview to compare the same selection at the 
 
 Portrait and Grade move the last accepted input into the next preview after checking the grant, document, layer, selection and reference generations. A matching crop can reuse up to 16 MiB of approved reference pixels and a brush mask of up to 4 MiB in addition to the three planes. These limits exclude stroke lists, thumbnails, working buffers and the staged layer. A different preset, point, pressure or stroke list rebuilds the whole mask under the kit’s brush budget. A changed stroke-only crop also rebuilds the input. Mend can retain source pixels and selection coverage for up to 1,048,576 pixels.
 
-Each preview computes the full crop so neighborhood reads, field coordinates and GPU comparisons use the same bounds. The worker stages changed tiles privately. Apply rechecks the grant and merges those tiles into the full-resolution layer or its copy in one edit.
+Each preview computes the full crop so neighborhood reads, field coordinates and GPU comparisons use the same bounds. Only exact results stage changed tiles privately. Apply rechecks the grant and merges those tiles into the full-resolution layer or its copy in one edit.
 
 ## Arrange the preview
 
@@ -75,11 +75,15 @@ No reference layers are read. Pixels with zero combined selection and paint cove
 
 ### Preview a Portrait field or Grade on the GPU
 
-Desktop builds with the optional `plugin-gpu` feature show **Check GPU against CPU** after you enable an 8-bit Grade (including optics) or a Portrait package with a color field. It starts unchecked. Choose **Preview** after changing it. **Last preview** reports CPU, GPU or CPU fallback for the displayed result. Apply uses that staged result. Importing another package clears the choice.
+On desktop builds with `plugin-gpu`, **Live GPU preview** starts on for an 8-bit Grade (including optics) or a Portrait package with a color field. After enabling the package, choose **Preview** or adjust a control. Edits cancel superseded work and refresh after a short pause. A **Provisional GPU preview** skips the second render and holds no writable tiles. **Apply** stays unavailable.
 
-Every successful GPU preview is checked against the same full-resolution selection, references, settings and brush mask on CPU. Any different RGB byte switches both preview and Apply to CPU. The default comparison stops at the first mismatch. Select **Show detailed GPU differences** to count all differing pixels and report the largest RGB channel difference. This experimental mode incurs both rendering costs. Larger selections than 2,097,152 pixels by bounding rectangle use CPU alone. A GPU fallback without a comparison does not establish a match.
+Choose **Verify on CPU** to render the same full-resolution crop with the approved references, package controls and mask. The dialog replaces the draft with the exact CPU result. If any RGB byte differs, review the corrected image and choose **Accept corrected CPU preview**. The report gives the number of differing pixels and largest channel difference. Use **Actual size** in the close-up to see one display pixel per sample.
 
-Native hosts can check `Enabled::offers_gpu_preview()` and opt in per job with `job.with_gpu_preview().render()` or `job.with_gpu_comparison().render()`. Read `Preview::backend` and `Preview::parity` after acceptance. Package settings and command parameters cannot opt in.
+If the GPU cannot render the selection, the CPU result is exact and needs no verification. Above 2,097,152 pixels by bounding rectangle only the CPU runs. A fallback without comparison establishes no match. Turn off live preview for manual CPU previews, or select **Check GPU against CPU** to render and verify in one request. **Show detailed GPU differences** scans every pixel instead of stopping at the first mismatch.
+
+Changing the monitor transform, proof or active HDR exposure or gamma invalidates the displayed result. Preview again. The display conversion operates on private thumbnails, including copies of the reference thumbnails. Cached source samples and staged native pixels retain their document values. The dialog displays 8-bit thumbnails even for 16-bit Display P3 and 32-bit linear sRGB optics.
+
+Native hosts can check `Enabled::offers_gpu_preview()` and request `Job::with_gpu_draft()`. After accepting a provisional preview, run and accept `Enabled::verify_draft()`. Show the CPU result before Apply and require explicit review via `Enabled::acknowledge_correction()` when `Preview::needs_review()` is true. Use `Enabled::cancel_pending()` to reject late delivery. The one-request methods `with_gpu_preview()` and `with_gpu_comparison()` still verify immediately. Package settings and command parameters cannot opt in.
 
 ### Use reference layers in a Portrait recipe
 
