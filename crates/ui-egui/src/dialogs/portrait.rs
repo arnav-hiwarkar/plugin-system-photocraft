@@ -2,8 +2,8 @@ use craft::ui::contract::{Bind, Politeness, announce};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
 use photocraft_engine::color_cmds::ColorExt;
-use photocraft_engine::portrait_cmds::RangeProof;
 use photocraft_engine::portrait_cmds::{Control, Enabled, Parity, Preview, PreviewBackend, PreviewTask, ReferencePreview, Review, Settings};
+use photocraft_engine::portrait_cmds::{HighlightReview, RangeProof};
 use serde_json::json;
 
 use crate::PhotocraftApp;
@@ -81,7 +81,54 @@ enum ReviewState {
 }
 
 #[derive(Default)]
+struct HighlightView {
+    review: Option<HighlightReview>,
+    expanded: bool,
+    stops: f32,
+    clip: bool,
+    image: Option<Result<Thumbnail, String>>,
+}
+
+impl HighlightView {
+    fn show(&mut self, ui: &mut egui::Ui) {
+        let Some(review) = &self.review else { return };
+        ui.checkbox(&mut self.expanded, tl!("Compare highlights in SDR"));
+        if !self.expanded {
+            return;
+        }
+        let [x, y] = review.position;
+        ui.label(format!("{}  X {x}  Y {y}", tl!("Peak linear RGB channel · before or after")));
+        let mut changed = ui.add(egui::Slider::new(&mut self.stops, -16.0..=16.0).text(tl!("Highlight exposure (EV)"))).changed();
+        changed |= ui.checkbox(&mut self.clip, tl!("Clip highlights instead of rolling off")).changed();
+        if ui.button(tl!("Reset highlight view")).clicked() {
+            self.stops = 0.0;
+            self.clip = false;
+            changed = true;
+        }
+        if changed {
+            self.image = None;
+        }
+        let image = self.image.get_or_insert_with(|| review.rgba(self.stops, !self.clip, || false).map(|rgba| Thumbnail::Pixels(review.size, rgba)));
+        match image {
+            Ok(pair) => {
+                let label = tl!("Before (left) and after (right)");
+                ui.label(label);
+                let texture = pair.texture(ui.ctx(), "Optical highlights", egui::TextureOptions::NEAREST);
+                let size = texture.size_vec2();
+                let scale = (ui.available_width() / size.x).min(3.0);
+                ui.add(egui::Image::from_texture(&texture).fit_to_exact_size(size * scale).alt_text(label));
+            }
+            Err(error) => {
+                ui.label(error.as_str());
+            }
+        }
+        ui.label(tl!("This view uses its own exposure. It leaves the document and Apply unchanged."));
+    }
+}
+
+#[derive(Default)]
 struct RangeView {
+    highlights: HighlightView,
     expanded: bool,
     marked: usize,
     proof: Option<RangeProof>,
@@ -102,6 +149,7 @@ fn range_level(block: Option<[f32; 2]>, shadows: bool, white: f32) -> u8 {
 impl RangeView {
     fn show(&mut self, ui: &mut egui::Ui) {
         let Some(proof) = &self.proof else { return };
+        self.highlights.show(ui);
         ui.checkbox(&mut self.expanded, tl!("Inspect linear RGB range"));
         if self.expanded {
             ui.label(format!("{} {}", tl!("Visible selected pixels"), proof.pixels));
@@ -909,7 +957,10 @@ impl Portrait {
         let before = std::mem::take(&mut preview.before);
         let closeup = preview.closeup.take();
         let proof = preview.range_proof.take();
+        let highlights = preview.highlights.take();
         let result = enabled.accept(session, preview).map_err(|e| e.to_string())?;
+        self.range.highlights.review = highlights;
+        self.range.highlights.image = None;
         self.range.proof = proof;
         self.range.map = None;
         for ((_, texture), donor) in self.donors.iter_mut().zip(thumbnails) {

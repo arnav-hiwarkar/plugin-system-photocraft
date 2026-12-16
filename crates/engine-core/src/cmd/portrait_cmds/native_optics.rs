@@ -507,6 +507,26 @@ mod tests {
     }
 
     #[test]
+    fn native_optics_highlights_keep_midtones_and_apply_display_after_linear_rolloff() {
+        use craft_cms::{Builtin, Transform};
+        let mut review = HighlightReview { position: [0, 0], size: [2, 1], pair: vec![[0.5, 0.25, 0.125, 1.0], [4.0, 2.0, 1.0, 0.5]], display: None };
+        let clipped = review.rgba(0.0, false, || false).unwrap();
+        let rolled = review.rgba(0.0, true, || false).unwrap();
+        assert_eq!(&rolled[..4], &clipped[..4]);
+        assert!(rolled[0] < rolled[4] && rolled[4] < 255);
+        let transform =
+            Transform::new(Builtin::Srgb.profile(), Builtin::DisplayP3.profile(), crate::display_color::DISPLAY_INTENT, crate::display_color::DISPLAY_BPC)
+                .unwrap();
+        let mut expected = thumbnail([0.5, 0.25, 0.125, 1.0], true, None).to_vec();
+        expected.extend(thumbnail([0.9375, 0.46875, 0.234375, 0.5], true, None));
+        transform.apply(&mut expected, 4).unwrap();
+        review.display = Some(Arc::new(transform));
+        let converted = review.rgba(0.0, true, || false).unwrap();
+        assert_eq!(converted, display_bytes(expected, None, &|| false).unwrap());
+        assert_ne!(converted, rolled);
+    }
+
+    #[test]
     fn native_optics_large_and_small_crops_decode_every_16_bit_code_identically() {
         let direct = decoder(false, 1);
         let large = decoder(false, 2_097_152);
