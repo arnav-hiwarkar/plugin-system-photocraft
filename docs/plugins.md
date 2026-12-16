@@ -59,7 +59,11 @@ Review shows the layer depth and resolved color space. A change to the format, e
 - **8-bit and 16-bit RGB** support sRGB and Display P3. An embedded profile must parse and match one of those spaces under the editor’s color comparison. Untagged documents use the built-in sRGB or Display P3 working space. File-based working spaces are unavailable for untagged optics.
 - **32-bit float RGB** requires an embedded linear sRGB profile. The editor preserves finite results outside the 0–1 display range. The stack accepts associated input RGB within ±65,504 and alpha from 0 to 1. Exposure and gamma affect the preview only.
 
-Keep the selection bounds between 2 and 8,192 pixels on each side. The 8-bit limit is 9,437,184 pixels. Higher depths use CPU only and allow up to 2,097,152 pixels in the bounding rectangle across at most 128 tiles. Each high-depth preview reads the current approved crop anew. Other packages still require 8-bit RGB.
+Keep the selection bounds between 2 and 8,192 pixels on each side. The 8-bit limit is 9,437,184 pixels. Higher depths use CPU only and allow up to 2,097,152 pixels in the bounding rectangle across at most 128 tiles. Other packages still require 8-bit RGB.
+
+For 16-bit and float optics, adjusting Strength or package controls reuses the last accepted crop after checking the grant, target, profile and selection. The worker keeps up to 40 MiB of native input and combined coverage plus up to 2 MiB of brush coverage, separate from strokes, working memory and staged tiles. Moving a stroke, changing pressure or switching a painted brush rebuilds the input. Fully transparent samples carry no hidden color into the cache. Large 16-bit crops share a 256 KiB transfer table containing only the conversion of each possible channel code.
+
+Each run still renders the complete selection at native resolution. The close-up follows the largest opacity-weighted channel change in native RGB. Stop discards pending work. Preview again before Apply. A new run after interruption can rebuild from the approved layer.
 
 No reference layers are read. Pixels with zero combined selection and paint coverage supply no color to the optical passes. Partial coverage blends in linear light. The dialog applies the monitor and proof transform to private preview images. Apply adopts the staged native RGB samples in one undo step and leaves alpha intact. Save as `.pcraft` to retain the layer depth and profile.
 

@@ -497,6 +497,7 @@ fn reference_preview(pixels: &[[u8; 4]], width: usize, height: usize) -> Referen
 }
 
 enum Input {
+    Native(native_optics::Samples),
     Color(Box<Selection>),
     Repair { pixels: Vec<[u8; 4]>, coverage: Vec<u8> },
 }
@@ -640,6 +641,11 @@ impl Job {
             let Operation::Color(_, Some(program)) = &operation else {
                 return Err("Higher depths require an optical Grade.".into());
             };
+            let cached = match input {
+                Some(Input::Native(samples)) => Some(samples),
+                None => None,
+                _ => return Err("Preview operation changed.".into()),
+            };
             let native = native_optics::Crop {
                 surface: &surface,
                 hdr,
@@ -649,7 +655,7 @@ impl Job {
                 space: space.ok_or("Review the optical profile.")?,
                 stack: program.optics().ok_or("Higher depths require an optical Grade.")?,
             }
-            .render(cancelled)?;
+            .render(cached, cancelled)?;
             photocraft_raster::spill::check_since(scratch)?;
             if cancelled() {
                 return Err("Preview cancelled.".into());
@@ -666,8 +672,8 @@ impl Job {
                 rgba: native.after,
                 before: native.before,
                 closeup: native.closeup,
-                frozen: None,
-                paint: None,
+                frozen: Some(Input::Native(native.samples)),
+                paint: paint.map(|mask| Paint { brush, strokes, mask }),
                 backend: PreviewBackend::Cpu,
                 parity: None,
                 donors,
@@ -744,7 +750,7 @@ impl Job {
                 let grade = program.as_ref().filter(|_| optics.is_none()).map(BoundProgram::grade).transpose()?;
                 let mut selection = match input.take() {
                     Some(Input::Color(cached)) => cached,
-                    Some(Input::Repair { .. }) => return Err("Preview operation changed.".into()),
+                    Some(Input::Native(_) | Input::Repair { .. }) => return Err("Preview operation changed.".into()),
                     None => {
                         let mut selection = Selection::from_rgba8(w, pixels, coverage)?;
                         for donor in samples.iter().flatten() {
@@ -822,7 +828,7 @@ impl Job {
                 drop(surface);
                 match input.take() {
                     Some(Input::Repair { pixels: original, coverage: mask }) => (pixels, coverage) = (original, mask),
-                    Some(Input::Color(_)) => return Err("Preview operation changed.".into()),
+                    Some(Input::Native(_) | Input::Color(_)) => return Err("Preview operation changed.".into()),
                     None => {}
                 }
                 let patch = mend.render(w, &pixels, &coverage, paint.as_ref(), cancelled)?;
@@ -1144,6 +1150,15 @@ impl Enabled {
             return Err(refuse(format!("\"{name}\" is not a pixel layer: rasterize it first")));
         };
         let frozen = previous.and_then(|Preview { area, frozen, donors, paint, .. }| {
+            if matches!(&frozen, Some(Input::Native(_))) {
+                let same_mask = match &paint {
+                    None => req.strokes.is_empty(),
+                    Some(previous) => &previous.brush == brush && previous.strokes == req.strokes,
+                };
+                if !same_mask {
+                    return None;
+                }
+            }
             frozen.filter(|_| doc.selection.is_some() || stroke_bounds(&req.strokes).intersect(&current.bounds) == area).map(|input| Frozen {
                 area,
                 input,
@@ -1560,6 +1575,86 @@ mod tests {
             s.execute("edit.undo", json!({})).unwrap();
             assert_eq!(pixels(&s), original);
         }
+    }
+
+    #[test]
+    fn native_optics_reuses_only_matching_masked_input_and_recovers_after_stop() {
+        let mut s = session(32);
+        s.edit("Masked highlights", |doc, active| {
+            doc.icc_profile = Some(craft_cms::Builtin::LinearSrgb.profile().to_bytes());
+            let mut selection = Surface::new(PixelFormat::GRAY8);
+            selection.fill_rect(doc.bounds(), &[0.7]);
+            selection.fill_rect(Rect::new(19, 0, 21, H), &[0.0]);
+            doc.selection = Some(selection);
+            let mut source = Surface::new(PixelFormat::RGBA32F);
+            source.fill_rect(doc.bounds(), &[1.7, 0.2, 0.4, 0.6]);
+            source.fill_rect(Rect::new(19, 0, 21, H), &[18.0, 0.0, 0.0, 1.0]);
+            *active = Some(doc.insert_above(*active, Layer::new("Highlights", LayerContent::Raster(source))));
+            Ok(())
+        })
+        .unwrap();
+        let original = pixels(&s);
+        s.import_plugin_for_review(&optical_package(1)).unwrap();
+        let mut enabled = s.review_portrait().unwrap().enable(&s).unwrap();
+        let line = |y, strength| json!({"brush":"hard-liner","strokes":[[[2,y,1.0],[37,y,1.0]]],"strength":strength});
+        let upper = line(5, 1.0);
+        let lower = line(23, 0.5);
+        let alpha = |preview: &Preview, x: usize, y: usize| preview.before[(y * preview.size[0] + x) * 4 + 3];
+        let full = enabled.preview(&s, &json!({})).unwrap();
+        assert!(alpha(full, 8, 15) > 0);
+        let painted = enabled.preview(&s, &upper).unwrap();
+        assert_eq!(alpha(painted, 8, 15), 0);
+        assert!(alpha(painted, 8, 5) > 0);
+        let moved = enabled.preview(&s, &lower).unwrap();
+        assert_eq!(alpha(moved, 8, 5), 0);
+        assert_eq!(alpha(moved, 20, 23), 0);
+        assert!(alpha(moved, 8, 23) > 0);
+        let adjusted = line(23, 0.8);
+        let job = enabled.start(&s, &adjusted).unwrap();
+        assert!(matches!(&job.frozen, Some(Frozen { input: Input::Native(_), .. })));
+        let warm = job.render().unwrap();
+        let Replacement::Pixels(staged) = &warm.replacement else { panic!() };
+        let expected = staged.read_region(Rect::new(0, 0, W, H));
+        assert_ne!(expected, original);
+        enabled.accept(&s, warm).unwrap();
+        let stopped = enabled.start(&s, &adjusted).unwrap();
+        assert!(stopped.render_interruptible(Arc::new(AtomicBool::new(true))).is_err());
+        assert_eq!(pixels(&s), original);
+        let fresh = enabled.preview(&s, &adjusted).unwrap();
+        assert!(fresh.changed > 0);
+        enabled.apply(&mut s).unwrap();
+        assert_eq!(pixels(&s), expected);
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(pixels(&s), original);
+    }
+
+    #[test]
+    fn native_optics_closeup_follows_the_strongest_change_across_tiles() {
+        let mut s = crate::session();
+        let bounds = Rect::new(0, 0, 1031, 67);
+        s.execute("file.new", json!({"width":1031,"height":67,"depth":32,"mode":"rgb"})).unwrap();
+        s.edit("Wide source", |doc, active| {
+            doc.icc_profile = Some(craft_cms::Builtin::LinearSrgb.profile().to_bytes());
+            let mut source = Surface::new(PixelFormat::RGBA32F);
+            source.fill_rect(bounds, &[0.01, 0.01, 0.01, 1.0]);
+            source.fill_rect(Rect::new(998, 35, 1010, 46), &[1.0, 0.0, 0.0, 1.0]);
+            *active = Some(doc.insert_above(*active, Layer::new("Wide", LayerContent::Raster(source))));
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.all", json!({})).unwrap();
+        s.import_plugin_for_review(&optical_package(1)).unwrap();
+        let mut enabled = s.review_portrait().unwrap().enable(&s).unwrap();
+        let preview = enabled.preview(&s, &json!({})).unwrap();
+        assert!(preview.size[0] < bounds.width() as usize);
+        let ([width, _], pair) = preview.closeup.as_ref().unwrap();
+        assert!(pair.chunks_exact(*width * 4).any(|row| row[..*width * 2].chunks_exact(4).any(|p| p[0] > p[1])));
+        let Replacement::Pixels(staged) = &preview.replacement else { panic!() };
+        let expected = staged.read_region(bounds);
+        enabled.apply(&mut s).unwrap();
+        let d = s.active().unwrap();
+        let output = d.doc.layer(d.active_layer.unwrap()).unwrap().surface().unwrap().read_region(bounds);
+        assert_eq!(output, expected);
     }
 
     #[test]

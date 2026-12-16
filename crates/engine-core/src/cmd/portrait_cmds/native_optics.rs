@@ -6,7 +6,7 @@ use photocraft_color::{
 };
 use photocraft_geom::Rect;
 use photocraft_raster::Surface;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 pub(super) struct Crop<'a> {
     pub surface: &'a Surface,
@@ -18,7 +18,13 @@ pub(super) struct Crop<'a> {
     pub stack: &'a Stack,
 }
 
+pub(super) struct Samples {
+    source: Vec<[f32; 4]>,
+    weights: Vec<f32>,
+}
+
 pub(super) struct Output {
+    pub samples: Samples,
     pub staged: Surface,
     pub touched: usize,
     pub changed: usize,
@@ -30,6 +36,21 @@ pub(super) struct Output {
 
 fn code16(v: f32) -> u16 {
     (v.clamp(0.0, 1.0) * 65535.0).round() as u16
+}
+
+static LINEAR16: LazyLock<Vec<f32>> = LazyLock::new(|| (0..=u16::MAX).map(|v| srgb_to_linear(f32::from(v) / 65535.0)).collect());
+
+fn decoder(linear: bool, pixels: usize) -> impl Fn(f32) -> f32 + Sync {
+    let table = (!linear && pixels >= 65536).then(|| LINEAR16.as_slice());
+    move |v| {
+        if let Some(table) = table {
+            table[usize::from(code16(v))]
+        } else if linear {
+            v
+        } else {
+            srgb_to_linear(v)
+        }
+    }
 }
 
 fn thumbnail([r, g, b, a]: [f32; 4], linear: bool, hdr: Option<crate::proof_sim::HdrPreview>) -> [u8; 4] {
@@ -45,48 +66,75 @@ fn thumbnail([r, g, b, a]: [f32; 4], linear: bool, hdr: Option<crate::proof_sim:
 }
 
 impl Crop<'_> {
-    pub(super) fn render(self, stop: impl Fn() -> bool) -> Result<Output, String> {
+    fn read(&self, check: impl Fn() -> Result<(), &'static str>) -> Result<Samples, String> {
         let area = self.area;
         let (w, h) = (area.width() as usize, area.height() as usize);
         if self.selection.is_some_and(|s| s.format().channels() != 1) || self.paint.is_some_and(|m| m.width() != w || m.data().len() != w * h) {
             return Err("Invalid optical selection.".into());
         }
-        let check = || if stop() { Err("Preview cancelled.") } else { Ok(()) };
-        check()?;
         let memory = "Insufficient memory for high-depth optics.";
         let mut weights = Vec::<f32>::new();
         weights.try_reserve_exact(w * h).map_err(|_| memory)?;
         let mut source = Vec::new();
         source.try_reserve_exact(w * h).map_err(|_| memory)?;
         source.resize(w * h, [0.0; 4]);
-        let linear = self.surface.format().sample == SampleType::F32;
-        for y in 0..h {
+        let scratch = photocraft_raster::spill::read_error_generation();
+        for first in (0..h).step_by(32) {
             check()?;
-            let row = area.y0 + y as i32;
+            let end = (first + 32).min(h);
+            let band = Rect::new(area.x0, area.y0 + first as i32, area.x1, area.y0 + end as i32);
             if let Some(mask) = self.selection {
-                weights.extend(mask.try_read_region(Rect::new(area.x0, row, area.x1, row + 1)).map_err(|e| e.to_string())?);
+                weights.extend(mask.try_read_region(band).map_err(|e| e.to_string())?);
             } else {
-                weights.resize((y + 1) * w, 1.0);
+                weights.resize(end * w, 1.0);
             }
-            let span = &mut weights[y * w..];
-            for (x, weight) in span.iter_mut().enumerate() {
+            let span = &mut weights[first * w..end * w];
+            for (i, weight) in span.iter_mut().enumerate() {
                 if !weight.is_finite() {
                     return Err("Invalid selection coverage.".into());
                 }
-                *weight = weight.clamp(0.0, 1.0) * self.paint.map_or(1.0, |m| f32::from(m.data()[y * w + x]) / 255.0);
+                *weight = weight.clamp(0.0, 1.0) * self.paint.map_or(1.0, |m| f32::from(m.data()[first * w + i]) / 255.0);
             }
-            let mut start = 0;
-            for run in span.chunk_by(|a, b| (*a > 0.0) == (*b > 0.0)) {
-                let end = start + run.len();
-                if run[0] > 0.0 {
-                    let rect = Rect::new(area.x0 + start as i32, row, area.x0 + end as i32, row + 1);
-                    self.surface.read_rgba_into(rect, &mut source[y * w + start..y * w + end]);
+            if span.iter().all(|weight| *weight > 0.0) {
+                self.surface.read_rgba_into(band, &mut source[first * w..end * w]);
+                continue;
+            }
+            for (y, row) in span.chunks_exact(w).enumerate() {
+                check()?;
+                let top = band.y0 + y as i32;
+                let base = (first + y) * w;
+                let mut start = 0;
+                for run in row.chunk_by(|a, b| (*a > 0.0) == (*b > 0.0)) {
+                    let right = start + run.len();
+                    if run[0] > 0.0 {
+                        let rect = Rect::new(area.x0 + start as i32, top, area.x0 + right as i32, top + 1);
+                        self.surface.read_rgba_into(rect, &mut source[base + start..base + right]);
+                    }
+                    start = right;
                 }
-                start = end;
             }
         }
         self.surface.region_health(area)?;
-        let decode = |v| if linear { v } else { srgb_to_linear(v) };
+        photocraft_raster::spill::check_since(scratch)?;
+        for pixel in &mut source {
+            if pixel[3] == 0.0 {
+                *pixel = [0.0; 4];
+            }
+        }
+        Ok(Samples { source, weights })
+    }
+
+    pub(super) fn render(self, cached: Option<Samples>, stop: impl Fn() -> bool) -> Result<Output, String> {
+        let area = self.area;
+        let (w, h) = (area.width() as usize, area.height() as usize);
+        let check = || if stop() { Err("Preview cancelled.") } else { Ok(()) };
+        check()?;
+        let Samples { source, weights } = match cached {
+            Some(samples) => samples,
+            None => self.read(check)?,
+        };
+        let linear = self.surface.format().sample == SampleType::F32;
+        let decode = decoder(linear, source.len());
         let associated = |i: usize| {
             let [r, g, b, a] = source[i];
             if a == 0.0 {
@@ -99,6 +147,7 @@ impl Crop<'_> {
         let mut touched = 0;
         let mut changed = 0;
         let mut focus = None;
+        let mut strongest = 0.0;
         let step = w.max(h).div_ceil(512);
         let size = [w.div_ceil(step), h.div_ceil(step)];
         let mut before = Vec::with_capacity(size[0] * size[1] * 4);
@@ -126,7 +175,11 @@ impl Crop<'_> {
                     }
                     if *p != original {
                         changed += 1;
-                        focus.get_or_insert((x, y));
+                        let difference = (0..3).map(|c| (p[c] - original[c]).abs()).fold(0.0, f32::max) * alpha;
+                        if focus.is_none() || difference > strongest {
+                            strongest = difference;
+                            focus = Some((x, y));
+                        }
                     }
                 }
                 if y % step == 0 && x % step == 0 {
@@ -179,6 +232,21 @@ impl Crop<'_> {
                 .map_err(|e| e.to_string())?;
         }
         staged.region_health(area)?;
-        Ok(Output { staged, touched, changed, size, before, after, closeup })
+        Ok(Output { samples: Samples { source, weights }, staged, touched, changed, size, before, after, closeup })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_optics_large_and_small_crops_decode_every_16_bit_code_identically() {
+        let direct = decoder(false, 1);
+        let large = decoder(false, 2_097_152);
+        for code in 0..=u16::MAX {
+            let sample = f32::from(code) / 65535.0;
+            assert_eq!(large(sample).to_bits(), direct(sample).to_bits(), "code {code}");
+        }
     }
 }
