@@ -318,7 +318,7 @@ impl Portrait {
                 }
             }
             if self.enabled.as_ref().is_some_and(Enabled::offers_gpu_preview) {
-                self.dirty |= ui.checkbox(&mut self.gpu, tl!("Try GPU for preview")).changed();
+                self.dirty |= ui.checkbox(&mut self.gpu, tl!("Check GPU against CPU")).changed();
                 if self.gpu {
                     self.dirty |= ui.checkbox(&mut self.compare, tl!("Show detailed GPU differences")).changed();
                     ui.label(tl!("Experimental. Runs CPU too and uses it for any difference. Above 2,097,152 pixels only CPU runs."));
@@ -761,7 +761,7 @@ impl Portrait {
         self.extent = result.extent();
         let backend = match result.backend {
             PreviewBackend::Cpu => tl!("Last preview · CPU"),
-            PreviewBackend::Gpu => tl!("Last preview · GPU"),
+            PreviewBackend::Gpu => tl!("Last preview · GPU verified against CPU"),
             PreviewBackend::CpuFallback => tl!("Last preview · GPU requested, rendered on CPU"),
         };
         let report = match result.parity {
@@ -869,7 +869,7 @@ impl Portrait {
                     job
                 };
                 let wake = ctx.clone();
-                let transform = if enabled.package().required.optics {
+                let transform = {
                     let color = session.color();
                     let doc = &session.active().ok_or("Open a document.")?.doc;
                     let display = color.main_display;
@@ -877,8 +877,6 @@ impl Portrait {
                     let canvas = color.canvas_display_for(doc, display).map_err(|e| e.to_string())?;
                     let proof = color.proof_ref(doc.id).is_some_and(|p| p.enabled);
                     if proof || canvas.transform.is_some() { Some(color.display_transform_for(doc, display).map_err(|e| e.to_string())?) } else { None }
-                } else {
-                    None
                 };
                 self.running = Some(PreviewTask::start_interruptible(
                     move |stop| {
@@ -907,6 +905,9 @@ impl Portrait {
                             };
                             convert(&mut preview.rgba)?;
                             convert(&mut preview.before)?;
+                            for donor in &mut preview.donors {
+                                convert(&mut donor.rgba)?;
+                            }
                             if let Some((_, pixels)) = &mut preview.closeup {
                                 convert(pixels)?;
                             }
@@ -1001,6 +1002,9 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         if old != color.display_signature_for(&d.doc, color.main_display) {
             dialog.running = None;
             dialog.display_key = None;
+            for (_, texture) in &mut dialog.donors {
+                *texture = None;
+            }
             dialog.preview = None;
             dialog.before = None;
             dialog.closeup = None;

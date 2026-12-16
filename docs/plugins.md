@@ -75,7 +75,7 @@ No reference layers are read. Pixels with zero combined selection and paint cove
 
 ### Preview a Portrait field or Grade on the GPU
 
-Desktop builds with the optional `plugin-gpu` feature show **Try GPU for preview** after you enable an 8-bit Grade (including optics) or a Portrait package with a color field. It starts unchecked. Choose **Preview** after changing it. **Last preview** reports CPU, GPU or CPU fallback for the displayed result. Apply uses that staged result. Importing another package clears the choice.
+Desktop builds with the optional `plugin-gpu` feature show **Check GPU against CPU** after you enable an 8-bit Grade (including optics) or a Portrait package with a color field. It starts unchecked. Choose **Preview** after changing it. **Last preview** reports CPU, GPU or CPU fallback for the displayed result. Apply uses that staged result. Importing another package clears the choice.
 
 Every successful GPU preview is checked against the same full-resolution selection, references, settings and brush mask on CPU. Any different RGB byte switches both preview and Apply to CPU. The default comparison stops at the first mismatch. Select **Show detailed GPU differences** to count all differing pixels and report the largest RGB channel difference. This experimental mode incurs both rendering costs. Larger selections than 2,097,152 pixels by bounding rectangle use CPU alone. A GPU fallback without a comparison does not establish a match.
 
