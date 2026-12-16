@@ -26,6 +26,7 @@ pub(super) struct Samples {
 }
 
 pub(super) struct Output {
+    pub range_proof: Option<RangeProof>,
     pub samples: Samples,
     pub replacement: Replacement,
     pub backend: PreviewBackend,
@@ -37,6 +38,62 @@ pub(super) struct Output {
     pub after: Vec<u8>,
     pub closeup: Option<([usize; 2], Vec<u8>)>,
     pub change: Option<super::NativeChange>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinearRange {
+    pub below_black: usize,
+    pub above_white: usize,
+    pub extrema: Option<[f32; 2]>,
+    blocks: Vec<[f32; 2]>,
+}
+
+impl LinearRange {
+    fn new(len: usize) -> Self {
+        Self { below_black: 0, above_white: 0, extrema: None, blocks: vec![[f32::INFINITY, f32::NEG_INFINITY]; len] }
+    }
+
+    fn record(&mut self, index: usize, [r, g, b, _]: [f32; 4]) {
+        let low = r.min(g).min(b);
+        let high = r.max(g).max(b);
+        self.below_black += usize::from(low < 0.0);
+        self.above_white += usize::from(high > 1.0);
+        let bounds = self.extrema.get_or_insert([low, high]);
+        bounds[0] = bounds[0].min(low);
+        bounds[1] = bounds[1].max(high);
+        let block = &mut self.blocks[index];
+        block[0] = block[0].min(low);
+        block[1] = block[1].max(high);
+    }
+
+    pub fn blocks(&self) -> impl Iterator<Item = Option<[f32; 2]>> + '_ {
+        self.blocks.iter().map(|&bounds| (bounds[0] <= bounds[1]).then_some(bounds))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RangeProof {
+    pub size: [usize; 2],
+    pub block_side: usize,
+    pub pixels: usize,
+    pub before: LinearRange,
+    pub after: LinearRange,
+}
+
+impl RangeProof {
+    fn new(w: usize, h: usize) -> Self {
+        let block_side = w.max(h).div_ceil(256);
+        let size = [w.div_ceil(block_side), h.div_ceil(block_side)];
+        let len = size[0] * size[1];
+        Self { size, block_side, pixels: 0, before: LinearRange::new(len), after: LinearRange::new(len) }
+    }
+
+    fn record(&mut self, x: usize, y: usize, original: [f32; 4], result: [f32; 4]) {
+        let index = (y / self.block_side) * self.size[0] + x / self.block_side;
+        self.pixels += 1;
+        self.before.record(index, original);
+        self.after.record(index, result);
+    }
 }
 
 fn code16(v: f32) -> u16 {
@@ -240,6 +297,7 @@ impl Crop<'_> {
         };
         let thumbnail = |pixel| thumbnail(pixel, linear, self.hdr);
         let mut touched = 0;
+        let mut range_proof = linear.then(|| RangeProof::new(w, h));
         let mut changed = 0;
         let mut focus = None;
         let mut strongest = 0.0;
@@ -267,6 +325,9 @@ impl Crop<'_> {
                             return Err("Optical result exceeds the raster range.".into());
                         }
                         p[c] = if linear { value } else { f32::from(code16(linear_to_srgb(value))) / 65535.0 };
+                    }
+                    if let Some(proof) = &mut range_proof {
+                        proof.record(x, y, original, *p);
                     }
                     if *p != original {
                         changed += 1;
@@ -314,7 +375,7 @@ impl Crop<'_> {
             let staged = self.stage(&source, &frame, check)?;
             if verifying && backend == PreviewBackend::CpuFallback { Replacement::Correction(staged) } else { Replacement::Pixels(staged) }
         };
-        Ok(Output { samples: Samples { source, weights }, replacement, backend, parity, touched, changed, size, before, after, closeup, change })
+        Ok(Output { range_proof, samples: Samples { source, weights }, replacement, backend, parity, touched, changed, size, before, after, closeup, change })
     }
 
     fn stage(&self, source: &[[f32; 4]], frame: &[[f32; 4]], check: impl Fn() -> Result<(), &'static str>) -> Result<Surface, String> {

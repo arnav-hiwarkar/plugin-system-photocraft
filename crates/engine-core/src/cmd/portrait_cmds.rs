@@ -1,4 +1,5 @@
 mod native_optics;
+pub use native_optics::{LinearRange, RangeProof};
 
 use crate::color_cmds::ColorExt;
 use craft_brush_pack::{EXAMPLE_PACK, Pack, StrokePoint};
@@ -706,6 +707,7 @@ impl Job {
                 before: native.before,
                 closeup: native.closeup,
                 native_change: native.change,
+                range_proof: native.range_proof,
                 frozen: Some(Input::Native(native.samples)),
                 paint: paint.map(|mask| Paint { brush, strokes, mask }),
                 backend: native.backend,
@@ -914,6 +916,7 @@ impl Job {
             before,
             closeup,
             native_change: None,
+            range_proof: None,
             frozen: input,
             paint,
             backend,
@@ -975,6 +978,7 @@ pub struct NativeChange {
 }
 
 pub struct Preview {
+    pub range_proof: Option<RangeProof>,
     pub native_change: Option<NativeChange>,
     pub donors: Vec<ReferencePreview>,
     pub backend: PreviewBackend,
@@ -1892,6 +1896,12 @@ mod tests {
             assert_ne!(change.before, change.after);
             if depth == 32 {
                 assert!(change.before[0] > 1.0);
+                let range = preview.range_proof.as_ref().unwrap();
+                assert_eq!(range.pixels, 20 * 16 - 1);
+                assert_eq!(range.before.above_white, range.pixels);
+                assert_eq!(range.before.blocks().flatten().count(), range.pixels);
+            } else {
+                assert!(preview.range_proof.is_none());
             }
             assert_eq!(pixels(&s), original);
             enabled.apply(&mut s).unwrap();
@@ -1989,11 +1999,13 @@ mod tests {
         assert!(enabled.accept(&s, late).is_err());
         s.color_mut().proof_mut(id).enabled = false;
         let normal = enabled.preview(&s, &params).unwrap();
+        let range = normal.range_proof.clone().unwrap();
         let before = normal.before.clone();
         let Replacement::Pixels(staged) = &normal.replacement else { panic!() };
         let expected = staged.read_region(Rect::new(0, 0, W, H));
         s.color_mut().hdr.entry(id).or_default().exposure = -2.0;
         let dimmed = enabled.preview(&s, &params).unwrap();
+        assert_eq!(dimmed.range_proof.as_ref(), Some(&range));
         assert!(dimmed.before[0] < before[0]);
         let Replacement::Pixels(staged) = &dimmed.replacement else { panic!() };
         assert_eq!(staged.read_region(Rect::new(0, 0, W, H)), expected);
@@ -2054,6 +2066,43 @@ mod tests {
     }
 
     #[test]
+    fn native_optics_range_finds_unsampled_extremes_and_matches_masked_staging() {
+        let mut s = crate::session();
+        let bounds = Rect::new(0, 0, 515, 4);
+        s.execute("file.new", json!({"width":515,"height":4,"depth":32,"mode":"rgb"})).unwrap();
+        s.edit("Linear source", |doc, active| {
+            doc.icc_profile = Some(craft_cms::Builtin::LinearSrgb.profile().to_bytes());
+            let mut source = Surface::new(PixelFormat::RGBA32F);
+            source.fill_rect(bounds, &[0.25, 0.5, 1.0, 1.0]);
+            source.fill_rect(Rect::new(1, 1, 2, 2), &[-0.5, 4.0, 2.0, 0.125]);
+            source.fill_rect(Rect::new(514, 3, 515, 4), &[0.0, 0.0, 3.0, 1.0]);
+            let mut selection = Surface::new(PixelFormat::GRAY8);
+            selection.fill_rect(bounds, &[0.5]);
+            doc.selection = Some(selection);
+            *active = Some(doc.insert_above(*active, Layer::new("Source", LayerContent::Raster(source))));
+            Ok(())
+        })
+        .unwrap();
+        s.import_plugin_for_review(&optical_package(1)).unwrap();
+        let mut enabled = s.review_portrait().unwrap().enable(&s).unwrap();
+        let preview = enabled.preview(&s, &json!({})).unwrap();
+        let proof = preview.range_proof.as_ref().unwrap();
+        assert!(preview.size[0] < 515);
+        assert_eq!(proof.before.below_black, 1);
+        assert_eq!(proof.before.above_white, 2);
+        assert_eq!(proof.before.blocks().next(), Some(Some([-0.5, 4.0])));
+        assert_eq!(proof.before.blocks().last(), Some(Some([0.0, 3.0])));
+        let Replacement::Pixels(staged) = &preview.replacement else { panic!() };
+        let expected = staged.read_region(bounds);
+        let pixels = expected.chunks_exact(4);
+        assert_eq!(proof.pixels, pixels.len());
+        assert_eq!(proof.after.above_white, pixels.clone().filter(|p| p[..3].iter().any(|&v| v > 1.0)).count());
+        assert_eq!(proof.after.below_black, pixels.clone().filter(|p| p[..3].iter().any(|&v| v < 0.0)).count());
+        let rgb = pixels.flat_map(|p| p[..3].iter().copied());
+        assert_eq!(proof.after.extrema, Some([rgb.clone().fold(f32::INFINITY, f32::min), rgb.fold(f32::NEG_INFINITY, f32::max)]));
+    }
+
+    #[test]
     fn native_optics_closeup_follows_the_strongest_change_across_tiles() {
         let mut s = crate::session();
         let bounds = Rect::new(0, 0, 1031, 67);
@@ -2110,6 +2159,10 @@ mod tests {
         let preview = enabled.preview(&s, &json!({})).unwrap();
         assert_eq!(preview.changed, 0);
         let at = 4 * (4 * preview.size[0] + 4);
+        let proof = preview.range_proof.as_ref().unwrap();
+        assert_eq!(proof.before.above_white, 0);
+        assert_eq!(proof.before.blocks().nth(at / 4), Some(None));
+        assert_eq!(proof.after.blocks().nth(at / 4), Some(None));
         assert_eq!(&preview.before[at..at + 4], &[0; 4]);
         assert_eq!(&preview.rgba[at..at + 4], &[0; 4]);
         s.edit("change profile", |doc, _| {
