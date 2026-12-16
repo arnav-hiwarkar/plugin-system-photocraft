@@ -1464,6 +1464,10 @@ pub fn specs() -> Vec<CommandSpec> {
 mod tests {
     use super::*;
 
+    // A busy renderer deliberately falls back. Keep competing fixtures out of the
+    // hardware assertion without serializing unrelated tests or real previews.
+    static GPU_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     const W: i32 = 40;
     const H: i32 = 30;
 
@@ -1562,9 +1566,14 @@ mod tests {
         let mut enabled = s.import_bundled_grade().unwrap().enable(&s).unwrap();
         let params = json!({"strength":0.75});
         let expected = enabled.preview(&s, &params).unwrap().rgba.clone();
+        let guard = GPU_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let rendered = enabled.start(&s, &params).unwrap().with_gpu_draft().render().unwrap();
+        drop(guard);
         let result = enabled.accept(&s, rendered).unwrap();
         assert!(result.parity.is_none());
+        if std::env::var_os("PHOTOCRAFT_REQUIRE_PLUGIN_GPU").is_some() {
+            assert!(result.is_provisional(), "Expected a real GPU draft before the CPU verification pass");
+        }
         if result.is_provisional() {
             assert_eq!(result.backend, PreviewBackend::Provisional);
             let exact = enabled.verify_draft(&s).unwrap().with_gpu_draft().render().unwrap();
@@ -1686,7 +1695,9 @@ mod tests {
         let stale = enabled.start(&s, &json!({})).unwrap().render().unwrap();
         let job = enabled.start(&s, &json!({})).unwrap();
         assert!(enabled.accept(&s, stale).is_err());
+        let guard = GPU_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = job.with_gpu_comparison().render().unwrap();
+        drop(guard);
         assert_eq!(current.donors.len(), 2);
         let thumbnails: Vec<_> = current.donors.iter().map(|d| d.rgba.clone()).collect();
         assert_ne!(thumbnails[0], thumbnails[1]);
