@@ -692,6 +692,7 @@ impl Job {
                 rgba: native.after,
                 before: native.before,
                 closeup: native.closeup,
+                native_change: native.change,
                 frozen: Some(Input::Native(native.samples)),
                 paint: paint.map(|mask| Paint { brush, strokes, mask }),
                 backend: PreviewBackend::Cpu,
@@ -887,7 +888,25 @@ impl Job {
             return Err("Preview cancelled.".into());
         }
         let paint = paint.filter(|_| input.is_some()).map(|mask| Paint { brush, strokes, mask });
-        Ok(Preview { layer, area, params, request, touched, changed, replacement, size, rgba, before, closeup, frozen: input, paint, backend, parity, donors })
+        Ok(Preview {
+            layer,
+            area,
+            params,
+            request,
+            touched,
+            changed,
+            replacement,
+            size,
+            rgba,
+            before,
+            closeup,
+            native_change: None,
+            frozen: input,
+            paint,
+            backend,
+            parity,
+            donors,
+        })
     }
 }
 
@@ -935,7 +954,15 @@ pub enum PreviewBackend {
     CpuFallback,
 }
 
+#[derive(Clone, Copy)]
+pub struct NativeChange {
+    pub position: [i32; 2],
+    pub before: [f32; 4],
+    pub after: [f32; 4],
+}
+
 pub struct Preview {
+    pub native_change: Option<NativeChange>,
     pub donors: Vec<ReferencePreview>,
     pub backend: PreviewBackend,
     pub parity: Option<Parity>,
@@ -1757,6 +1784,15 @@ mod tests {
             assert!(preview.changed > 0);
             let Replacement::Pixels(staged) = &preview.replacement else { panic!() };
             let expected = staged.read_region(bounds);
+            let change = preview.native_change.unwrap();
+            let [x, y] = change.position;
+            let offset = ((y * W + x) * 4) as usize;
+            assert_eq!(&change.before[..], &original[offset..offset + 4]);
+            assert_eq!(&change.after[..], &expected[offset..offset + 4]);
+            assert_ne!(change.before, change.after);
+            if depth == 32 {
+                assert!(change.before[0] > 1.0);
+            }
             assert_eq!(pixels(&s), original);
             enabled.apply(&mut s).unwrap();
             let after = pixels(&s);

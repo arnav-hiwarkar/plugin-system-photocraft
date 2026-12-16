@@ -32,6 +32,7 @@ pub(super) struct Output {
     pub before: Vec<u8>,
     pub after: Vec<u8>,
     pub closeup: Option<([usize; 2], Vec<u8>)>,
+    pub change: Option<super::NativeChange>,
 }
 
 fn code16(v: f32) -> u16 {
@@ -188,6 +189,10 @@ impl Crop<'_> {
                 }
             }
         }
+        let change = focus.map(|(x, y)| {
+            let i = y * w + x;
+            super::NativeChange { position: [area.x0 + x as i32, area.y0 + y as i32], before: source[i], after: frame[i] }
+        });
         let closeup = focus.map(|(x, y)| {
             let (cw, ch) = (w.min(92), h.min(92));
             let left = x.saturating_sub(cw / 2).min(w - cw);
@@ -232,7 +237,7 @@ impl Crop<'_> {
                 .map_err(|e| e.to_string())?;
         }
         staged.region_health(area)?;
-        Ok(Output { samples: Samples { source, weights }, staged, touched, changed, size, before, after, closeup })
+        Ok(Output { samples: Samples { source, weights }, staged, touched, changed, size, before, after, closeup, change })
     }
 }
 

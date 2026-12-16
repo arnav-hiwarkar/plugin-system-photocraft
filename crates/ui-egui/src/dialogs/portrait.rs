@@ -119,6 +119,7 @@ struct Portrait {
     grade: Option<f32>,
     repair: Option<(usize, f32, f32)>,
     closeup: Option<Thumbnail>,
+    native_change: Option<photocraft_engine::portrait_cmds::NativeChange>,
     inspect: bool,
     changed: usize,
     brush: usize,
@@ -577,6 +578,13 @@ impl Portrait {
             ui.add_enabled(!self.dirty, egui::Checkbox::new(&mut self.inspect, label));
             if self.inspect && !self.dirty {
                 self.show_before = false;
+                if let Some(change) = self.native_change {
+                    let [x, y] = change.position;
+                    ui.label(format!("{}  X {x}  Y {y}", tl!("Strongest change · document RGB")));
+                    for (label, [r, g, b, _]) in [(tl!("Before"), change.before), (tl!("After"), change.after)] {
+                        ui.label(format!("{label}  {r}  {g}  {b}"));
+                    }
+                }
                 ui.label(tl!("Before (left) and after (right)"));
                 let closeup = closeup.texture(ui.ctx(), "Plugin comparison", egui::TextureOptions::NEAREST);
                 ui.checkbox(&mut self.actual_size, tl!("Actual size · one display pixel per sample"));
@@ -854,6 +862,7 @@ impl Portrait {
             self.inspect = false;
         }
         self.before = (!before.is_empty()).then_some(Thumbnail::Pixels(result.size, before));
+        self.native_change = result.native_change;
         self.closeup = closeup.map(|(size, pixels)| Thumbnail::Pixels(size, pixels));
         let image = egui::ColorImage::from_rgba_unmultiplied(result.size, &rgba);
         if let Some(texture) = &mut self.preview {
@@ -1097,6 +1106,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
             dialog.preview = None;
             dialog.before = None;
             dialog.closeup = None;
+            dialog.native_change = None;
             dialog.preview_error(ctx, tl!("Display or proof settings changed. Preview again.").into());
             ctx.request_repaint();
             return;
