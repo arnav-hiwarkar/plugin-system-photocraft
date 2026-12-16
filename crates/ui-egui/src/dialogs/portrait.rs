@@ -2,6 +2,7 @@ use craft::ui::contract::{Bind, Politeness, announce};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
 use photocraft_engine::color_cmds::ColorExt;
+use photocraft_engine::portrait_cmds::RangeProof;
 use photocraft_engine::portrait_cmds::{Control, Enabled, Parity, Preview, PreviewBackend, PreviewTask, ReferencePreview, Review, Settings};
 use serde_json::json;
 
@@ -80,7 +81,85 @@ enum ReviewState {
 }
 
 #[derive(Default)]
+struct RangeView {
+    expanded: bool,
+    marked: usize,
+    proof: Option<RangeProof>,
+    map: Option<Thumbnail>,
+    original: bool,
+    shadows: bool,
+    stops: f32,
+}
+
+fn range_level(block: Option<[f32; 2]>, shadows: bool, white: f32) -> u8 {
+    match block {
+        None => 0,
+        Some([low, high]) if (shadows && low < 0.0) || (!shadows && high > white) => 255,
+        Some(_) => 104,
+    }
+}
+
+impl RangeView {
+    fn show(&mut self, ui: &mut egui::Ui) {
+        let Some(proof) = &self.proof else { return };
+        ui.checkbox(&mut self.expanded, tl!("Inspect linear RGB range"));
+        if self.expanded {
+            ui.label(format!("{} {}", tl!("Visible selected pixels"), proof.pixels));
+            for (label, range) in [(tl!("Before"), &proof.before), (tl!("After"), &proof.after)] {
+                if let Some([low, high]) = range.extrema {
+                    ui.strong(format!("{label}  {low} … {high}"));
+                    ui.label(format!("{} {} · {} {}", tl!("Below 0"), range.below_black, tl!("Above 1"), range.above_white));
+                }
+            }
+            if proof.pixels == 0 {
+                return;
+            }
+            let mut changed = ui.checkbox(&mut self.original, tl!("Map original instead of result")).changed();
+            changed |= ui.checkbox(&mut self.shadows, tl!("Find negative channels")).changed();
+            if !self.shadows {
+                changed |= ui.add(egui::Slider::new(&mut self.stops, -16.0..=16.0).text(tl!("Map exposure (EV)"))).changed();
+                if ui.button(tl!("Reset map exposure")).clicked() {
+                    self.stops = 0.0;
+                    changed = true;
+                }
+            }
+            let white = (-self.stops).exp2();
+            let legend = if self.shadows {
+                tl!("White marks blocks with a channel below 0.").to_string()
+            } else {
+                format!("{} {white}", tl!("White marks blocks with a channel above"))
+            };
+            ui.label(legend.as_str());
+            ui.label(format!("{} {} × {}", tl!("Pixels per full block"), proof.block_side, proof.block_side));
+            if changed || self.map.is_none() {
+                let range = if self.original { &proof.before } else { &proof.after };
+                let mut marked = 0;
+                let rgba = range
+                    .blocks()
+                    .flat_map(|block| {
+                        let v = range_level(block, self.shadows, white);
+                        marked += usize::from(v == 255);
+                        [v, v, v, 255]
+                    })
+                    .collect();
+                self.marked = marked;
+                self.map = Some(Thumbnail::Pixels(proof.size, rgba));
+            }
+            if let Some(map) = &mut self.map {
+                let texture = map.texture(ui.ctx(), "Linear RGB range", egui::TextureOptions::NEAREST);
+                let size = texture.size_vec2();
+                let scale = ui.available_width().min(256.0) / size.x.max(size.y);
+                ui.label(format!("{} {}", tl!("Marked blocks"), self.marked));
+                ui.add(egui::Image::from_texture(&texture).fit_to_exact_size(size * scale).alt_text(legend.as_str()));
+            }
+            ui.label(tl!("Gray indicates other sampled blocks. Black indicates no coverage. Map exposure leaves the pixel totals and document unchanged."));
+        }
+    }
+}
+
+#[derive(Default)]
 struct Portrait {
+    range: RangeView,
     high_depth: bool,
     review: Option<Review>,
     enabled: Option<Enabled>,
@@ -378,6 +457,9 @@ impl Portrait {
                     if std::mem::take(&mut self.reveal) {
                         status.scroll_to_me(Some(egui::Align::TOP));
                     }
+                }
+                if !self.dirty && !self.edited && self.running.is_none() {
+                    self.range.show(ui);
                 }
                 if !self.donors.is_empty() {
                     ui.columns(self.donors.len(), |columns| {
@@ -826,7 +908,10 @@ impl Portrait {
         let rgba = std::mem::take(&mut preview.rgba);
         let before = std::mem::take(&mut preview.before);
         let closeup = preview.closeup.take();
+        let proof = preview.range_proof.take();
         let result = enabled.accept(session, preview).map_err(|e| e.to_string())?;
+        self.range.proof = proof;
+        self.range.map = None;
         for ((_, texture), donor) in self.donors.iter_mut().zip(thumbnails) {
             if texture.is_none() {
                 let image = egui::ColorImage::from_rgba_unmultiplied(donor.size, &donor.rgba);
@@ -1118,6 +1203,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
             dialog.before = None;
             dialog.closeup = None;
             dialog.native_change = None;
+            dialog.range = RangeView::default();
             dialog.preview_error(ctx, tl!("Display or proof settings changed. Preview again.").into());
             ctx.request_repaint();
             return;
@@ -1189,6 +1275,18 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
 mod tests {
     use super::pan_drag;
     use egui::vec2;
+
+    #[test]
+    fn native_optics_map_exposure_moves_only_the_highlight_threshold() {
+        use super::range_level;
+        let block = Some([-0.01, 2.0]);
+        let normal = range_level(Some([0.0, 1.0]), false, 1.0);
+        assert!(range_level(None, false, 1.0) < normal);
+        assert!(range_level(block, false, 1.0) > normal);
+        assert_eq!(range_level(block, false, 2.0), normal);
+        assert!(range_level(block, true, 2.0) > normal);
+        assert_eq!(range_level(Some([0.0, 2.0]), true, 1.0), normal);
+    }
 
     #[test]
     fn apply_requires_a_current_exact_result_in_view() {

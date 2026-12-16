@@ -56,7 +56,7 @@ The v15 adapter accepts API 1.35 gradient contours. **TraceLight** follows lumin
 
 The v14 selection adapter accepts API 1.34 Lens and Grain. Try **Porthole** for distortion and colored fringes or **SilverDust** for repeatable grain. The lens center follows the selection crop. Holes in the selection contribute no source color. Alpha is unchanged. Check fine grain on the applied result at actual size, since the dialog magnifies a thumbnail.
 
-An optical Grade receives and returns linear light. The v12 selection adapter supports API 1.32 diffusion. **Aureole** adds light on a perceptual curve, **Firelight** uses linear falloff passes. Both respect masked reads and selection coverage. The higher-depth route remains CPU-only.
+An optical Grade receives and returns linear light. The v12 selection adapter supports API 1.32 diffusion. **Aureole** adds light on a perceptual curve, **Firelight** uses linear falloff passes. Both respect masked reads and selection coverage. The CPU supplies the final high-depth result.
 
 The v10 selection adapter adds API 1.30 soft glow and line screens. **Radiance** gates and diffuses full highlight color. **Telecast** fits 360 lines to the selection’s bounding height. A short selection or small preview averages fine bands, so choose fewer lines in Studio to see distinct stripes on a small crop.
 
@@ -72,6 +72,14 @@ For 16-bit and float optics, adjusting Strength or package controls reuses the l
 Each run still renders the complete selection at native resolution. The close-up follows the largest opacity-weighted channel change in native RGB. Stop discards pending work. Preview again before Apply. A new run after interruption can rebuild from the approved layer. For 16-bit and float optics, **Compare the strongest change up close** shows the document coordinates and the RGB samples before and after processing, before any display conversion. The 16-bit values are normalized to 0–1. Float readouts preserve negative and above-white values even when the thumbnail clips them.
 
 No reference layers are read. Pixels with zero combined selection and paint coverage supply no color to the optical passes. Partial coverage blends in linear light. The dialog applies the monitor and proof transform to private preview images. Apply adopts the staged native RGB samples in one undo step and leaves alpha intact. Save as `.pcraft` to retain the layer depth and profile.
+
+### Inspect float highlights and negative channels
+
+After Preview on a 32-bit linear RGB optical Grade, open **Inspect linear RGB range**. Before and After show the lowest and highest channel values and full-resolution pixel counts. Each pixel with positive alpha and positive combined coverage counts once per threshold it crosses. A pixel with red below 0 and green above 1 counts in both totals. Values exactly at 0 and 1 stay inside the range. Measurements use straight RGB after mask blending and before exposure, proof or monitor conversion. A provisional result describes the GPU draft until CPU verification replaces it.
+
+White marks blocks containing at least one channel above 1 at zero EV. Set **Map exposure (EV)** to −2 to isolate values above 4, or +1 to find values above 0.5. **Find negative channels** switches the test to values below zero. Use **Map original instead of result** to compare the same region. Gray blocks contain samples within the chosen limit. Black blocks contain no eligible samples. Edge blocks may be smaller. The marked block count follows the controls while the pixel totals always use 0 and 1.
+
+The map uses every eligible pixel, including details skipped by the thumbnail. Native hosts can read `Preview::range_proof` and iterate `LinearRange::blocks()` in row order from the crop’s top left. Each entry holds the lowest and highest channel or is empty. The two grids together use at most 1 MiB (256 × 256 blocks each). The dialog builds one grayscale RGBA map of up to 256 KiB on demand. Map settings affect only this diagnostic. The image preview remains SDR and out-of-range values can survive Apply.
 
 ### Preview a Portrait field or Grade on the GPU
 
