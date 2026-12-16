@@ -1,3 +1,4 @@
+use super::{Parity, PreviewBackend, RenderMode, Replacement};
 use craft_brush_pack::Mask;
 use craft_plugin_review::recipe::optics::{Primaries, Stack};
 use photocraft_color::{
@@ -10,6 +11,7 @@ use std::sync::{Arc, LazyLock};
 
 pub(super) struct Crop<'a> {
     pub surface: &'a Surface,
+    pub display: Option<&'a craft_cms::Transform>,
     pub hdr: Option<crate::proof_sim::HdrPreview>,
     pub area: Rect,
     pub selection: Option<&'a Surface>,
@@ -25,7 +27,9 @@ pub(super) struct Samples {
 
 pub(super) struct Output {
     pub samples: Samples,
-    pub staged: Surface,
+    pub replacement: Replacement,
+    pub backend: PreviewBackend,
+    pub parity: Option<Parity>,
     pub touched: usize,
     pub changed: usize,
     pub size: [usize; 2],
@@ -54,16 +58,60 @@ fn decoder(linear: bool, pixels: usize) -> impl Fn(f32) -> f32 + Sync {
     }
 }
 
-fn thumbnail([r, g, b, a]: [f32; 4], linear: bool, hdr: Option<crate::proof_sim::HdrPreview>) -> [u8; 4] {
+fn thumbnail([r, g, b, a]: [f32; 4], linear: bool, hdr: Option<crate::proof_sim::HdrPreview>) -> [f32; 4] {
     if a == 0.0 {
-        return [0; 4];
+        return [0.0; 4];
     }
-    let byte = |v: f32| (255.0 * v.clamp(0.0, 1.0)).round() as u8;
     let color = |v| {
         let encoded = if linear { linear_to_srgb(v) } else { v };
-        byte(hdr.map_or(encoded, |view| view.apply(encoded)))
+        hdr.map_or(encoded, |view| view.apply(encoded))
     };
-    [color(r), color(g), color(b), byte(a)]
+    [color(r), color(g), color(b), a]
+}
+
+fn display_bytes(mut samples: Vec<f32>, transform: Option<&craft_cms::Transform>, stop: &impl Fn() -> bool) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(samples.len());
+    for chunk in samples.chunks_mut(4096) {
+        if stop() {
+            return Err("Preview cancelled.".into());
+        }
+        if let Some(t) = transform {
+            t.apply(chunk, 4).map_err(|e| e.to_string())?;
+        }
+        for pixel in chunk.chunks_exact(4) {
+            if pixel[3] == 0.0 {
+                out.extend_from_slice(&[0; 4]);
+            } else {
+                out.extend(pixel.iter().map(|v| (255.0 * v.clamp(0.0, 1.0)).round() as u8));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn compare_linear(candidate: &[[f32; 4]], cpu: &[[f32; 4]], detailed: bool, stop: &impl Fn() -> bool) -> Result<Parity, String> {
+    if candidate.len() != cpu.len() {
+        return Err("Optical draft size changed.".into());
+    }
+    let mut differing = 0;
+    let mut peak = 0.0_f32;
+    for (a, b) in candidate.chunks(4096).zip(cpu.chunks(4096)) {
+        if stop() {
+            return Err("Preview cancelled.".into());
+        }
+        for (p, q) in a.iter().zip(b) {
+            if p != q {
+                if !detailed {
+                    return Ok(Parity::Mismatch);
+                }
+                differing += 1;
+                for (x, y) in p.iter().zip(q) {
+                    peak = peak.max((x - y).abs());
+                }
+            }
+        }
+    }
+    Ok(Parity::Linear { differing, peak })
 }
 
 impl Crop<'_> {
@@ -125,7 +173,14 @@ impl Crop<'_> {
         Ok(Samples { source, weights })
     }
 
-    pub(super) fn render(self, cached: Option<Samples>, stop: impl Fn() -> bool) -> Result<Output, String> {
+    pub(super) fn render(
+        self,
+        cached: Option<Samples>,
+        mode: RenderMode,
+        draft: Option<Vec<[f32; 4]>>,
+        values: Vec<f32>,
+        stop: impl Fn() -> bool,
+    ) -> Result<Output, String> {
         let area = self.area;
         let (w, h) = (area.width() as usize, area.height() as usize);
         let check = || if stop() { Err("Preview cancelled.") } else { Ok(()) };
@@ -143,7 +198,46 @@ impl Crop<'_> {
             }
             [decode(r) * a, decode(g) * a, decode(b) * a, a]
         };
-        let mut frame = self.stack.render_indexed_checked([w, h], 1.0, self.space, associated, &stop, None)?;
+        let cpu = || self.stack.render_indexed_checked([w, h], 1.0, self.space, associated, &stop, None);
+        let (mut frame, accelerated) = if mode == RenderMode::Cpu {
+            (cpu()?, false)
+        } else {
+            #[cfg(all(feature = "plugin-gpu", not(target_arch = "wasm32")))]
+            {
+                use craft_plugin_lab::portrait::PixelAccelerator;
+                self.stack.render_indexed_using([w, h], 1.0, self.space, associated, &stop, |passes, luma, input| {
+                    craft_pixel_gpu::Gpu.optics(passes, luma, w, input, &stop)
+                })?
+            }
+            #[cfg(any(not(feature = "plugin-gpu"), target_arch = "wasm32"))]
+            (cpu()?, false)
+        };
+        check()?;
+        let verifying = draft.is_some();
+        let mut parity = None;
+        let mut proposal = None;
+        let backend = if accelerated && mode == RenderMode::Tune {
+            let mut linear = Vec::new();
+            linear.try_reserve_exact(frame.len()).map_err(|_| "Insufficient memory for optical verification.")?;
+            for chunk in frame.chunks(16384) {
+                check()?;
+                linear.extend_from_slice(chunk);
+            }
+            proposal = Some(linear);
+            PreviewBackend::Provisional
+        } else if accelerated || verifying {
+            let candidate = match draft {
+                Some(previous) => previous,
+                None => std::mem::replace(&mut frame, cpu()?),
+            };
+            let result = compare_linear(&candidate, &frame, verifying || mode == RenderMode::Compare, &stop)?;
+            parity = Some(result);
+            if matches!(result, Parity::Linear { differing: 0, .. }) { PreviewBackend::Gpu } else { PreviewBackend::CpuFallback }
+        } else if mode == RenderMode::Cpu {
+            PreviewBackend::Cpu
+        } else {
+            PreviewBackend::CpuFallback
+        };
         let thumbnail = |pixel| thumbnail(pixel, linear, self.hdr);
         let mut touched = 0;
         let mut changed = 0;
@@ -208,6 +302,24 @@ impl Crop<'_> {
             }
             ([cw * 2, ch], pair)
         });
+        let before = display_bytes(before, self.display, &stop)?;
+        let after = display_bytes(after, self.display, &stop)?;
+        let closeup = match closeup {
+            Some((size, pair)) => Some((size, display_bytes(pair, self.display, &stop)?)),
+            None => None,
+        };
+        let replacement = if let Some(linear) = proposal {
+            Replacement::NativeDraft { linear, values }
+        } else {
+            let staged = self.stage(&source, &frame, check)?;
+            if verifying && backend == PreviewBackend::CpuFallback { Replacement::Correction(staged) } else { Replacement::Pixels(staged) }
+        };
+        Ok(Output { samples: Samples { source, weights }, replacement, backend, parity, touched, changed, size, before, after, closeup, change })
+    }
+
+    fn stage(&self, source: &[[f32; 4]], frame: &[[f32; 4]], check: impl Fn() -> Result<(), &'static str>) -> Result<Surface, String> {
+        let area = self.area;
+        let w = area.width() as usize;
         let mut staged = self.surface.snapshot_tiles(Rect::EMPTY);
         let format = self.surface.format();
         let stride = format.bytes_per_pixel();
@@ -237,13 +349,31 @@ impl Crop<'_> {
                 .map_err(|e| e.to_string())?;
         }
         staged.region_health(area)?;
-        Ok(Output { samples: Samples { source, weights }, staged, touched, changed, size, before, after, closeup, change })
+        Ok(staged)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_optics_display_p3_transforms_before_rounding_to_bytes() {
+        use craft_cms::{Builtin, Transform};
+        let transform =
+            Transform::new(Builtin::DisplayP3.profile(), Builtin::Srgb.profile(), crate::display_color::DISPLAY_INTENT, crate::display_color::DISPLAY_BPC)
+                .unwrap();
+        let mut ramp = Vec::new();
+        for i in 0..1024 {
+            ramp.extend(thumbnail([i as f32 / 1023.0, 0.347, 0.596, 0.75], false, None));
+        }
+        let rounded = display_bytes(ramp.clone(), None, &|| false).unwrap().into_iter().map(|v| f32::from(v) / 255.0).collect();
+        let early = display_bytes(rounded, Some(&transform), &|| false).unwrap();
+        let actual = display_bytes(ramp.clone(), Some(&transform), &|| false).unwrap();
+        transform.apply(&mut ramp, 4).unwrap();
+        assert_eq!(actual, display_bytes(ramp, None, &|| false).unwrap());
+        assert_ne!(actual, early);
+    }
 
     #[test]
     fn native_optics_large_and_small_crops_decode_every_16_bit_code_identically() {

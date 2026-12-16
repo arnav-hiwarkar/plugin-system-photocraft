@@ -284,6 +284,7 @@ enum Operation {
 }
 
 enum Replacement {
+    NativeDraft { linear: Vec<[f32; 4]>, values: Vec<f32> },
     Draft { rgb: Vec<[u8; 3]>, values: Vec<f32> },
     Correction(Surface),
     Pixels(Surface),
@@ -452,6 +453,7 @@ enum RenderMode {
 pub enum Parity {
     CpuOnlyForSize,
     Mismatch,
+    Linear { differing: usize, peak: f32 },
     Compared { differing: usize, max_delta: u8 },
 }
 
@@ -527,6 +529,8 @@ pub struct Job {
     mode: RenderMode,
     values: Vec<f32>,
     draft: Option<Vec<[u8; 3]>>,
+    native_draft: Option<Vec<[f32; 4]>>,
+    display: Option<Arc<craft_cms::Transform>>,
     layer: LayerId,
     bounds: Rect,
     params: Value,
@@ -544,10 +548,16 @@ pub struct Job {
 }
 
 impl Job {
+    pub fn use_native_display(&mut self, transform: &mut Option<Arc<craft_cms::Transform>>) {
+        if self.surface.format().sample != SampleType::U8 {
+            self.display = transform.take();
+        }
+    }
+
     #[must_use]
     pub fn with_gpu_preview(mut self) -> Self {
         if self.draft.is_none()
-            && self.surface.format().sample == SampleType::U8
+            && self.native_draft.is_none()
             && matches!(&self.operation, Operation::Color(pass, grade) if pass.field.is_some() || grade.is_some())
         {
             self.mode = RenderMode::TryGpu;
@@ -600,6 +610,8 @@ impl Job {
             mode,
             values,
             draft,
+            native_draft,
+            display,
         } = self;
         let cancelled = || request.load(Ordering::Acquire) || cancellation.is_cancelled();
         if cancelled() {
@@ -668,6 +680,7 @@ impl Job {
             };
             let native = native_optics::Crop {
                 surface: &surface,
+                display: display.as_deref(),
                 hdr,
                 area,
                 selection: selection.as_ref(),
@@ -675,7 +688,7 @@ impl Job {
                 space: space.ok_or("Review the optical profile.")?,
                 stack: program.optics().ok_or("Higher depths require an optical Grade.")?,
             }
-            .render(cached, cancelled)?;
+            .render(cached, mode, native_draft, values, cancelled)?;
             photocraft_raster::spill::check_since(scratch)?;
             if cancelled() {
                 return Err("Preview cancelled.".into());
@@ -687,7 +700,7 @@ impl Job {
                 request,
                 touched: native.touched,
                 changed: native.changed,
-                replacement: Replacement::Pixels(native.staged),
+                replacement: native.replacement,
                 size: native.size,
                 rgba: native.after,
                 before: native.before,
@@ -695,8 +708,8 @@ impl Job {
                 native_change: native.change,
                 frozen: Some(Input::Native(native.samples)),
                 paint: paint.map(|mask| Paint { brush, strokes, mask }),
-                backend: PreviewBackend::Cpu,
-                parity: None,
+                backend: native.backend,
+                parity: native.parity,
                 donors,
             });
         }
@@ -983,7 +996,7 @@ pub struct Preview {
 
 impl Preview {
     pub fn is_provisional(&self) -> bool {
-        matches!(self.replacement, Replacement::Draft { .. })
+        matches!(self.replacement, Replacement::Draft { .. } | Replacement::NativeDraft { .. })
     }
 
     pub fn needs_review(&self) -> bool {
@@ -1158,10 +1171,9 @@ impl Session {
 
 impl Enabled {
     pub fn offers_gpu_preview(&self) -> bool {
-        self.depth == SampleType::U8
-            && cfg!(all(feature = "plugin-gpu", not(target_arch = "wasm32")))
+        cfg!(all(feature = "plugin-gpu", not(target_arch = "wasm32")))
             && (matches!(self.offer.settings, Settings::Grade { .. })
-                || (matches!(self.offer.settings, Settings::Portrait { .. }) && self.offer.field.is_some()))
+                || (self.depth == SampleType::U8 && matches!(self.offer.settings, Settings::Portrait { .. }) && self.offer.field.is_some()))
     }
 
     pub fn controls(&self, s: &Session) -> Result<Settings> {
@@ -1217,13 +1229,18 @@ impl Enabled {
 
     pub fn verify_draft(&mut self, s: &Session) -> Result<Job> {
         self.check_display(s)?;
-        let Some(Preview { replacement: Replacement::Draft { values, rgb }, params, .. }) = &mut self.preview else {
+        let Some(Preview { replacement, params, .. }) = &mut self.preview else {
             return Err(refuse("Preview a GPU draft first."));
         };
-        let (params, values) = (params.clone(), values.clone());
-        let rgb = std::mem::take(rgb);
+        let (values, rgb, linear) = match replacement {
+            Replacement::Draft { values, rgb } => (values.clone(), Some(std::mem::take(rgb)), None),
+            Replacement::NativeDraft { values, linear } => (values.clone(), None, Some(std::mem::take(linear))),
+            _ => return Err(refuse("Preview a GPU draft first.")),
+        };
+        let params = params.clone();
         let mut job = self.start_with(s, &params, &values)?;
-        job.draft = Some(rgb);
+        job.draft = rgb;
+        job.native_draft = linear;
         Ok(job)
     }
 
@@ -1329,6 +1346,8 @@ impl Enabled {
             mode: RenderMode::Cpu,
             values: values.to_vec(),
             draft: None,
+            native_draft: None,
+            display: None,
             layer,
             bounds: doc.bounds(),
             params: p.clone(),
@@ -1767,6 +1786,76 @@ mod tests {
     }
 
     #[test]
+    fn native_optics_gpu_draft_verifies_masked_p3_and_linear_before_undo() {
+        for (depth, format, profile) in [(16, PixelFormat::RGBA16, craft_cms::Builtin::DisplayP3), (32, PixelFormat::RGBA32F, craft_cms::Builtin::LinearSrgb)] {
+            let mut s = session(depth);
+            let bounds = Rect::new(0, 0, W, H);
+            s.edit("Highlights", |doc, active| {
+                doc.icc_profile = Some(profile.profile().to_bytes());
+                let mut source = Surface::new(format);
+                source.fill_rect(bounds, &[if depth == 32 { 1.4 } else { 0.513 }, 0.3421, 0.121, 0.45678]);
+                *active = Some(doc.insert_above(*active, Layer::new("Highlights", LayerContent::Raster(source))));
+                Ok(())
+            })
+            .unwrap();
+            s.execute("select.rect", json!({"x":4,"y":4,"width":30,"height":22})).unwrap();
+            let original = pixels(&s);
+            s.import_plugin_for_review(&optical_package(1)).unwrap();
+            let mut enabled = s.review_portrait().unwrap().enable(&s).unwrap();
+            let params = json!({"strength":0.75, "brush":"hard-liner", "strokes":[[[8,15,1.0],[28,15,0.7]]]});
+            let expected = enabled.preview(&s, &params).unwrap();
+            let Replacement::Pixels(staged) = &expected.replacement else { panic!() };
+            let expected = staged.read_region(bounds);
+            let guard = GPU_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let rendered = enabled.start(&s, &params).unwrap().with_gpu_draft().render().unwrap();
+            drop(guard);
+            let result = enabled.accept(&s, rendered).unwrap();
+            if std::env::var_os("PHOTOCRAFT_REQUIRE_PLUGIN_GPU").is_some() {
+                assert!(result.is_provisional(), "Expected a real {depth}-bit optical GPU draft");
+            }
+            if result.is_provisional() {
+                let job = enabled.verify_draft(&s).unwrap().with_gpu_draft();
+                assert!(job.frozen.as_ref().unwrap().paint.is_some());
+                let exact = enabled.accept(&s, job.render().unwrap()).unwrap();
+                assert!(!exact.is_provisional());
+                let Some(Parity::Linear { differing, .. }) = exact.parity else { panic!() };
+                assert_eq!(exact.needs_review(), differing != 0);
+                enabled.acknowledge_correction();
+            } else {
+                assert_eq!(result.backend, PreviewBackend::CpuFallback);
+            }
+            assert_eq!(pixels(&s), original);
+            enabled.apply(&mut s).unwrap();
+            assert_eq!(pixels(&s), expected);
+            assert_ne!(original, expected);
+            s.execute("edit.undo", json!({})).unwrap();
+            assert_eq!(pixels(&s), original);
+        }
+    }
+
+    #[test]
+    fn native_optics_draft_blocks_apply_and_requires_review_even_with_identical_thumbnails() {
+        for verify in [false, true] {
+            let mut s = session(16);
+            s.execute("select.all", json!({})).unwrap();
+            let original = pixels(&s);
+            let mut enabled = s.import_bundled_diffusion().unwrap().enable(&s).unwrap();
+            let mut preview = enabled.start(&s, &json!({})).unwrap().render().unwrap();
+            let thumbnail = preview.rgba.clone();
+            preview.replacement = Replacement::NativeDraft { linear: vec![[0.0; 4]; (W * H) as usize], values: enabled.package().defaults() };
+            assert!(enabled.accept(&s, preview).unwrap().is_provisional());
+            if verify {
+                let job = enabled.verify_draft(&s).unwrap();
+                let corrected = enabled.accept(&s, job.render().unwrap()).unwrap();
+                assert_eq!(corrected.rgba, thumbnail);
+                assert!(corrected.needs_review());
+            }
+            assert!(enabled.apply(&mut s).is_err());
+            assert_eq!(pixels(&s), original);
+        }
+    }
+
+    #[test]
     fn native_optics_applies_the_staged_samples_and_roundtrips_without_losing_alpha() {
         for version in [1, 3, 4, 5, 6] {
             check_staged_optics(version);
@@ -1790,7 +1879,7 @@ mod tests {
             let original = pixels(&s);
             s.import_plugin_for_review(&optical_package(version)).unwrap();
             let mut enabled = s.review_portrait().unwrap().enable(&s).unwrap();
-            assert!(!enabled.offers_gpu_preview());
+            assert_eq!(enabled.offers_gpu_preview(), cfg!(all(feature = "plugin-gpu", not(target_arch = "wasm32"))));
             let preview = enabled.preview(&s, &json!({})).unwrap();
             assert!(preview.changed > 0);
             let Replacement::Pixels(staged) = &preview.replacement else { panic!() };

@@ -326,13 +326,19 @@ impl Portrait {
             }
             if self.enabled.as_ref().is_some_and(Enabled::offers_gpu_preview) {
                 self.edited |= ui.checkbox(&mut self.live, tl!("Live GPU preview")).changed();
-                if self.live {
+                if self.live && self.high_depth {
+                    ui.label(tl!("Adjust controls or paint to refresh. Verify linear samples on CPU before Apply. The thumbnail shows 8-bit display color."));
+                } else if self.live {
                     ui.label(tl!("Adjust controls or paint to refresh. Verify provisional results on CPU before Apply. Unsupported previews use CPU."));
                 } else {
                     self.edited |= ui.checkbox(&mut self.gpu, tl!("Check GPU against CPU")).changed();
                     if self.gpu {
                         self.edited |= ui.checkbox(&mut self.compare, tl!("Show detailed GPU differences")).changed();
-                        ui.label(tl!("Runs CPU too. Above 2,097,152 pixels only CPU runs."));
+                        if self.high_depth {
+                            ui.label(tl!("Compares linear samples before the final mask blend. Only CPU pixels can be applied."));
+                        } else {
+                            ui.label(tl!("Runs CPU too. Above 2,097,152 pixels only CPU runs."));
+                        }
                     }
                 }
             }
@@ -842,6 +848,10 @@ impl Portrait {
             PreviewBackend::CpuFallback => tl!("Exact CPU preview · GPU fallback"),
         };
         let report = match result.parity {
+            Some(Parity::Linear { differing: 0, .. }) => format!("{backend} · {}", tl!("Linear samples match exactly.")),
+            Some(Parity::Linear { differing, peak }) => {
+                format!("{backend}\n{} {differing} · {} {peak:.3e}", tl!("Pixels that differ"), tl!("Largest premultiplied linear difference"))
+            }
             Some(Parity::Mismatch) => format!("{backend} · {}", tl!("GPU pixels differed. Using the CPU result.")),
             Some(Parity::CpuOnlyForSize) => format!("{backend} · {}", tl!("Selection too large for comparison.")),
             Some(Parity::Compared { differing: 0, .. }) => format!("{backend} · {}", tl!("GPU and CPU match exactly.")),
@@ -946,7 +956,7 @@ impl Portrait {
                     }
                 };
                 let job = if verify { enabled.verify_draft(session) } else { enabled.start_with(session, &params, &self.values) }.map_err(|e| e.to_string())?;
-                let job = if verify {
+                let mut job = if verify {
                     job
                 } else if self.live {
                     job.with_gpu_draft()
@@ -958,7 +968,7 @@ impl Portrait {
                     job
                 };
                 let wake = ctx.clone();
-                let transform = {
+                let mut transform = {
                     let color = session.color();
                     let doc = &session.active().ok_or("Open a document.")?.doc;
                     let display = color.main_display;
@@ -967,6 +977,7 @@ impl Portrait {
                     let proof = color.proof_ref(doc.id).is_some_and(|p| p.enabled);
                     if proof || canvas.transform.is_some() { Some(color.display_transform_for(doc, display).map_err(|e| e.to_string())?) } else { None }
                 };
+                job.use_native_display(&mut transform);
                 let need_thumbnails = self.donors.iter().any(|(_, texture)| texture.is_none());
                 self.running = Some(PreviewTask::start_interruptible(
                     move |stop| {
@@ -1225,6 +1236,12 @@ mod tests {
             if label == "Import bundled Diffusion" {
                 assert!(!h.state().session.plugin_review_status().unwrap().enabled);
                 assert!(h.query_by_label("Disable and discard preview").is_none());
+                assert!(h.query_by_label("Live GPU preview").is_none());
+            } else if label == "Enable for this selection" {
+                let dialog = h.state_mut().framework.dialogs.get_mut::<super::Portrait>().unwrap();
+                let available = dialog.enabled.as_ref().unwrap().offers_gpu_preview();
+                assert_eq!(dialog.live, available);
+                assert_eq!(h.query_by_label("Live GPU preview").is_some(), available);
             }
         }
         assert!(h.state().session.plugin_review_status().is_none());
