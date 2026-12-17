@@ -942,6 +942,28 @@ fn close_all_qualifies_the_live_origin_after_prompting_another_tab() {
 }
 
 #[test]
+fn cancelling_quit_over_another_dirty_tab_preserves_the_original_grant() {
+    let mut app = app_with_docs(2);
+    make_dirty(&mut app, 0);
+    make_dirty(&mut app, 1);
+    app.run("select.all", json!({})).unwrap();
+    let first = doc_id(&app, 0);
+    let ctx = app.ctx().clone();
+    let dialog = crate::dialogs::portrait::open(&mut app).unwrap();
+    let mut enabled = app.session.import_bundled_grade().unwrap().enable(&app.session).unwrap();
+    let identity = app.session.plugin_document().clone();
+    assert!(matches!(close_decision(&mut app), CloseDecision::Hold));
+    assert_eq!(app.discard.as_ref().unwrap().docs.first(), Some(&first));
+    assert_eq!(app.session.active_index(), Some(1));
+    apply(&mut app, &ctx, first, Answer::Cancel, false).unwrap();
+    assert!(Arc::ptr_eq(&identity, app.session.plugin_document()));
+    assert!(app.framework.dialogs.get_dyn(dialog).is_some());
+    let job = enabled.start(&app.session, &json!({})).unwrap();
+    assert!(app.session.set_active(0));
+    assert!(job.render().is_err());
+}
+
+#[test]
 fn quit_holds_the_live_package_until_close_is_confirmed() {
     let mut app = app_with_docs(1);
     make_dirty(&mut app, 0);

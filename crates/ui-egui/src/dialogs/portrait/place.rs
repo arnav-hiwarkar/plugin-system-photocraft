@@ -152,13 +152,12 @@ pub(super) fn request(app: &mut PhotocraftApp, ctx: &egui::Context, request: Req
     let ctx = ctx.clone();
     let picker = PickRequest::new(PickKind::Open, "file").filter("PNG", &["png"]).title(tl!("Choose a PNG for thumbnail review"));
     let document = app.session.plugin_document().clone();
-    app.ask_file(picker, move |app, picked| {
-        if !Arc::ptr_eq(&document, app.session.plugin_document()) {
-            return Ok(json!(null));
-        }
-        if app.framework.dialogs.open_serial(dialog_id("photocraft.portrait")) != Some(serial) || token.upgrade().is_none() {
-            return Ok(json!(null));
-        }
+    let current = move |app: &PhotocraftApp| {
+        Arc::ptr_eq(&document, app.session.plugin_document())
+            && app.framework.dialogs.open_serial(dialog_id("photocraft.portrait")) == Some(serial)
+            && token.upgrade().is_some()
+    };
+    app.ask_owned_file(picker, current, move |app, picked| {
         if app.automation_input || app.control_invoked || app.programmatic_playback || app.session.authorize.is_some() {
             return Err(tl!("Choose the image yourself in the editor.").into());
         }

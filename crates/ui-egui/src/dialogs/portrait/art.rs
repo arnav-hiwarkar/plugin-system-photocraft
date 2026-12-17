@@ -166,13 +166,12 @@ pub(super) fn request(app: &mut PhotocraftApp, ctx: &egui::Context, request: Req
     let picker = if output.is_some() { picker.file_name("outlines.json").suggested_extension("json") } else { picker };
     let ctx = ctx.clone();
     let document = app.session.plugin_document().clone();
-    app.ask_file(picker, move |app, picked| {
-        if !Arc::ptr_eq(&document, app.session.plugin_document()) {
-            return Ok(json!(null));
-        }
-        if app.framework.dialogs.open_serial(dialog_id("photocraft.portrait")) != Some(serial) || token.upgrade().is_none() {
-            return Ok(json!(null));
-        }
+    let current = move |app: &PhotocraftApp| {
+        Arc::ptr_eq(&document, app.session.plugin_document())
+            && app.framework.dialogs.open_serial(dialog_id("photocraft.portrait")) == Some(serial)
+            && token.upgrade().is_some()
+    };
+    app.ask_owned_file(picker, current, move |app, picked| {
         if app.automation_input || app.control_invoked || app.programmatic_playback || app.session.authorize.is_some() {
             return Err(tl!("Choose the file yourself in the editor.").into());
         }

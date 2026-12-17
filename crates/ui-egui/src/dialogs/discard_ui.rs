@@ -160,7 +160,10 @@ pub fn intercept(app: &mut PhotocraftApp, id: &str, params: &Value) -> bool {
 /// Puts up `prompt`. One over several documents shows the document it asks about first; each
 /// later one is shown as it comes up (see [`advance`]).
 fn ask(app: &mut PhotocraftApp, prompt: Prompt) {
-    if !matches!(reach(&prompt.id), Some(Reach::Target)) {
+    // Merely asking to quit must not switch documents and irrevocably revoke a
+    // live review. The question names its own document, and Save focuses it on demand.
+    let keep_review = prompt.id == EXIT && super::portrait::has_review(app);
+    if !keep_review && !matches!(reach(&prompt.id), Some(Reach::Target)) {
         show_tab(app, prompt.docs.first().copied());
     }
     app.discard = Some(prompt);

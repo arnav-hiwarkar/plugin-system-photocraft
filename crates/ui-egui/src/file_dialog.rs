@@ -90,11 +90,16 @@ pub type FileDialogFn = Box<dyn FnMut(FileDialogRequest, Option<&eframe::Frame>,
 /// dialog end in `Err` before it.
 type Then = Box<dyn FnOnce(&mut PhotocraftApp, Picked) -> Result<Value, String>>;
 
+#[cfg(not(target_arch = "wasm32"))]
+type PickOwner = Box<dyn Fn(&PhotocraftApp) -> bool>;
+
 /// The file dialog in progress.
 pub(crate) struct Pending {
     /// The service's ticket for the pick.
     #[cfg(not(target_arch = "wasm32"))]
     id: PickId,
+    #[cfg(not(target_arch = "wasm32"))]
+    current: Option<PickOwner>,
     #[cfg(not(target_arch = "wasm32"))]
     request: PickRequest,
     #[cfg(not(target_arch = "wasm32"))]
@@ -135,7 +140,40 @@ enum SaveKind {
 impl PhotocraftApp {
     /// Whether a file dialog is open (or about to be shown).
     pub fn file_dialog_open(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(current) = self.file_dialog.as_ref().and_then(|p| p.current.as_ref()) {
+            return current(self);
+        }
         self.file_dialog.is_some()
+    }
+
+    /// Release only an expired owner's ticket, including any Linux recovery question.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn retire_stale_pick(&mut self) {
+        if self.file_dialog_open() {
+            return;
+        }
+        let Some(pending) = self.file_dialog.take() else { return };
+        self.framework.files().forget(pending.id);
+        if let Some(dialog) = pending.recovery {
+            let ctx = self.ctx().clone();
+            self.framework.dialogs.cancel_by_id(&ctx, dialog);
+            let _ = self.framework.dialogs.take_by_id::<StandardPrompt>(dialog);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn ask_owned_file(
+        &mut self,
+        request: PickRequest,
+        current: impl Fn(&Self) -> bool + 'static,
+        then: impl FnOnce(&mut Self, Picked) -> Result<Value, String> + 'static,
+    ) -> Result<Value, String> {
+        let result = self.ask_file(request, then)?;
+        if let Some(pending) = self.file_dialog.as_mut() {
+            pending.current = Some(Box::new(current));
+        }
+        Ok(result)
     }
 
     /// Show a file dialog; `then` continues with the user's choice on a later frame (see the
@@ -144,6 +182,8 @@ impl PhotocraftApp {
     /// [`Picked::Contents`]; Cancel ends the action with [`CANCELLED`] and an unavailable dialog
     /// with its reason, neither reaching `then`.
     pub(crate) fn ask_file(&mut self, request: PickRequest, then: impl FnOnce(&mut Self, Picked) -> Result<Value, String> + 'static) -> Result<Value, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.retire_stale_pick();
         if self.file_dialog.is_some() {
             #[cfg(not(target_arch = "wasm32"))]
             if cfg!(target_os = "linux") && self.services.file_panels.is_some() {
@@ -182,7 +222,7 @@ impl PhotocraftApp {
     fn start_pick(&mut self, request: PickRequest, then: Then) -> Result<Pending, String> {
         // PLAN: hub-w1's `Framework` has no accessor for the host's `Files`; `Framework::files(&self) -> &dyn Files` (the host's) is assumed.
         let id = self.framework.files().pick(request.clone());
-        Ok(Pending { id, request, recovery: None, then })
+        Ok(Pending { id, request, recovery: None, current: None, then })
     }
 
     /// Shows the web dialog of [`Services::file_dialog`](crate::Services::file_dialog) for
@@ -712,6 +752,9 @@ impl PhotocraftApp {
     /// Called every frame: continues the action that asked once the file service has the answer.
     /// Its errors go to the status bar.
     pub fn poll_file_dialog(&mut self) {
+        // Check ownership before interpreting errors or validating selected paths.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.retire_stale_pick();
         if let Some(picked) = self.take_picked() {
             let _ = self.finish_file_dialog(picked);
             return;

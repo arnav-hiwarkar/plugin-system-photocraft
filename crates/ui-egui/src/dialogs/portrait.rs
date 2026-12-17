@@ -1482,9 +1482,15 @@ impl StackDialog for Portrait {
     }
 }
 
+pub(super) fn has_review(app: &PhotocraftApp) -> bool {
+    app.framework.dialogs.is_open::<Portrait>() || app.session.plugin_review_status().is_some()
+}
+
 // Drop the entire form, including pending offers, pending tasks, overlays and textures.
 // Drain its cancellation here so it cannot clear a later document's new import.
 pub(super) fn dismiss_stale(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    app.retire_stale_pick();
     let current = app.session.plugin_document();
     if app.framework.dialogs.get_mut::<Portrait>().is_some_and(|dialog| !std::sync::Arc::ptr_eq(&dialog.document, current)) {
         app.framework.dialogs.cancel::<Portrait>(ctx);
@@ -1736,12 +1742,11 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         } else {
             PickRequest::new(PickKind::Open, "file").filter("Plugin package", &["craftplugin"])
         };
-        if let Err(e) = app.ask_file(request, move |app, picked| {
-            if !std::sync::Arc::ptr_eq(&document, app.session.plugin_document())
-                || app.framework.dialogs.open_serial(dialog_id("photocraft.portrait")) != Some(serial)
-            {
-                return Ok(json!(null));
-            }
+        let current = move |app: &PhotocraftApp| {
+            std::sync::Arc::ptr_eq(&document, app.session.plugin_document())
+                && app.framework.dialogs.open_serial(dialog_id("photocraft.portrait")) == Some(serial)
+        };
+        if let Err(e) = app.ask_owned_file(request, current, move |app, picked| {
             let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>() else { return Ok(json!(null)) };
             let Picked::Paths(paths) = picked else { return Err(tl!("Choose a local file or folder.").into()) };
             let [path] = paths.as_slice() else { return Err(tl!("Choose one file or folder.").into()) };
@@ -1843,6 +1848,47 @@ mod tests {
         open(&mut app).unwrap();
         assert!(!app.framework.dialogs.get_mut::<Portrait>().unwrap().ready());
         assert!(app.session.plugin_review_status().is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn retired_package_picks_cannot_block_save_as_or_report_late_errors() {
+        use super::{Action, PhotocraftApp, Portrait, open, take};
+        use craft::host::{PickKind, Picked, ScriptedFiles};
+        use serde_json::json;
+        use std::sync::Arc;
+
+        for action in [Action::Choose, Action::ChooseFolder] {
+            let files = Arc::new(ScriptedFiles::held());
+            let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services { files: Some(files.clone()), ..Default::default() });
+            let ctx = app.ctx().clone();
+            app.run("file.new", json!({"width":40,"height":30})).unwrap();
+            open(&mut app).unwrap();
+            app.framework.dialogs.get_mut::<Portrait>().unwrap().action = Some(action);
+            take(&mut app, &ctx);
+            assert!(app.file_dialog_open());
+            app.session.execute("file.new", json!({"width":40,"height":30})).unwrap();
+            app.ui.status = "replacement".into();
+            app.ui.status_error = false;
+            files.answer(Picked::Failed("retired".into())).unwrap();
+            app.poll_file_dialog();
+            assert_eq!(app.ui.status, "replacement");
+            assert!(!app.ui.status_error && !app.file_dialog_open());
+
+            open(&mut app).unwrap();
+            app.framework.dialogs.get_mut::<Portrait>().unwrap().action = Some(Action::Choose);
+            take(&mut app, &ctx);
+            assert!(app.file_dialog_open());
+            assert!(app.session.set_active(0));
+            crate::menus::invoke(&mut app, &ctx, "file.saveAs", json!({})).unwrap();
+            assert_eq!(files.requests().last().unwrap().kind, PickKind::Save);
+            assert_eq!(files.open(), 1);
+            super::dismiss_stale(&mut app, &ctx);
+            assert!(app.file_dialog_open());
+            files.answer(Picked::Cancelled).unwrap();
+            app.poll_file_dialog();
+            assert!(!app.file_dialog_open());
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
