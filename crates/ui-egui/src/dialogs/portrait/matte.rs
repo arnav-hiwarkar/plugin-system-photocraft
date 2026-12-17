@@ -601,7 +601,7 @@ impl Pad {
         let texture = self.image.texture(ui.ctx(), "Brush selection", egui::TextureOptions::NEAREST);
         let scale = (ui.available_width().max(1.) / self.extent.x).min(240. / self.extent.y);
         let response = ui.add(
-            egui::Image::from_texture(texture)
+            egui::Image::from_texture(&texture)
                 .maintain_aspect_ratio(false)
                 .fit_to_exact_size(self.extent * scale)
                 .sense(egui::Sense::click_and_drag())
