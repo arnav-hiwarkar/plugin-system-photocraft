@@ -141,6 +141,29 @@ fn stack(count: usize) -> Command {
 }
 
 #[test]
+fn a_single_curve_stack_requires_the_selection_and_copies_its_feathered_mask() {
+    let (mut s, mut tool) = fixture(stack(1));
+    let job = tool.start(&s).unwrap();
+    assert!(job.pixels.is_none());
+    let result = job.render(&AtomicBool::new(false)).unwrap();
+    tool.accept(&s, result).unwrap();
+    tool.apply(&mut s).unwrap();
+    let doc = &s.active().unwrap().doc;
+    assert_eq!(doc.layers.len(), 2);
+    let mask = &doc.layers[1].mask.as_ref().unwrap().surface;
+    assert_eq!(mask.try_read_region(doc.bounds()).unwrap(), doc.selection.as_ref().unwrap().try_read_region(doc.bounds()).unwrap());
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.active().unwrap().doc.layers.len(), 1);
+
+    let mut s = source_image(false);
+    std::sync::Arc::make_mut(s.active_mut().unwrap().doc_mut()).selection = None;
+    let bytes =
+        Tool { schema: "craft.tool.1".into(), id: "studio.example.one".into(), title: "One".into(), version: [1, 0, 0], command: stack(1) }.pack().unwrap();
+    s.import_plugin_for_review(&bytes).unwrap();
+    assert!(s.review_matte().is_err());
+}
+
+#[test]
 fn ordered_curves_match_the_native_composite_and_reopen_as_independent_edits() {
     for count in 2..=4 {
         let (mut s, mut tool) = fixture(stack(count));
