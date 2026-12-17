@@ -346,7 +346,7 @@ impl Crop<'_> {
             #[cfg(all(feature = "plugin-gpu", not(target_arch = "wasm32")))]
             {
                 use craft_plugin_lab::portrait::PixelAccelerator;
-                self.stack.render_indexed_using([w, h], 1.0, self.space, associated, &stop, |passes, luma, input| {
+                self.stack.draft_indexed_using([w, h], 1.0, self.space, associated, &stop, |passes, luma, input| {
                     craft_pixel_gpu::Gpu.optics(passes, luma, w, input, &stop)
                 })?
             }
