@@ -65,6 +65,29 @@ impl Scope {
     }
 }
 
+// The decoder exposes ICC and CICP, but discards these older colour declarations.
+fn check_png_color(bytes: &[u8]) -> Result<(), &'static str> {
+    const INVALID: &str = "Choose a complete, still sRGB PNG.";
+    const COLOR: &str = "Convert this PNG to sRGB before placing it.";
+    const SRGB: [u32; 8] = [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000];
+    let mut rest = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n").ok_or(INVALID)?;
+    while let Some(header) = rest.get(..8) {
+        let n = u32::from_be_bytes(header[..4].try_into().map_err(|_| INVALID)?) as usize;
+        let (chunk, tail) = rest.split_at_checked(n.checked_add(12).ok_or(INVALID)?).ok_or(INVALID)?;
+        let data = &chunk[8..8 + n];
+        match &header[4..] {
+            b"gAMA" if data != 45455_u32.to_be_bytes() => return Err(COLOR),
+            b"cHRM" if n != 32 || !data.chunks_exact(4).zip(SRGB).all(|(v, expected)| v == expected.to_be_bytes()) => return Err(COLOR),
+            b"acTL" => return Err(INVALID),
+            b"IEND" if n == 0 && tail.is_empty() => return Ok(()),
+            b"IEND" => return Err(INVALID),
+            _ => {}
+        }
+        rest = tail;
+    }
+    Err(INVALID)
+}
+
 fn read(path: &Path) -> Result<Vec<u8>, String> {
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) || !path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_BYTES) {
         return Err("Missing or invalid image. Relink a regular PNG up to 16 MiB.".into());
@@ -139,6 +162,7 @@ impl Review {
         self.retire(s);
         self.asset = None;
         let bytes = read(path)?;
+        check_png_color(&bytes)?;
         let options = codecs::DecodeOptions { limits: codecs::Limits::new(4096, 4096, 8_388_608, 32 << 20), ..Default::default() };
         let image = codecs::decode_as_with(codecs::Format::Png, &bytes, &options).map_err(|_| "Choose a valid PNG within the image limits.")?;
         if image.sample_type() != codecs::SampleType::U8
@@ -312,6 +336,27 @@ mod tests {
     fn png(path: &Path, red: u8) {
         let image = codecs::Image::from_u8(2, 1, codecs::ChannelLayout::Rgba, vec![red, 0, 0, 255, 0, 0, 255, 128]).unwrap();
         fs::write(path, codecs::encode(&image, codecs::Format::Png, &Default::default()).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn reject_linear_gamma_and_foreign_primaries_before_decoding() {
+        fn tagged(tag: &[u8; 4], data: &[u32]) -> Vec<u8> {
+            let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+            bytes.extend((data.len() as u32 * 4).to_be_bytes());
+            bytes.extend_from_slice(tag);
+            for value in data {
+                bytes.extend(value.to_be_bytes());
+            }
+            bytes.extend([0; 8]);
+            bytes.extend(b"IEND");
+            bytes.extend([0; 4]);
+            bytes
+        }
+        assert!(check_png_color(&tagged(b"gAMA", &[45455])).is_ok());
+        assert!(check_png_color(&tagged(b"gAMA", &[100000])).is_err());
+        assert!(check_png_color(&tagged(b"cHRM", &[31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000])).is_ok());
+        assert!(check_png_color(&tagged(b"cHRM", &[31270, 32900, 68000, 32000, 26500, 69000, 15000, 6000])).is_err());
+        assert!(check_png_color(&tagged(b"gAMA", &[45455])[..18]).is_err());
     }
 
     fn preview(review: &mut Review, s: &mut Session, position: [u32; 2]) -> Preview {
