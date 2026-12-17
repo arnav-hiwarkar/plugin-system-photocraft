@@ -1,12 +1,14 @@
 //! A complete, private layer XMP packet. Never merge into arbitrary user XML.
 use super::super::{MatteReview, Recipe};
 use super::{Pattern, Scope, Surface};
-use craft_plugin_review::Status;
 #[cfg(not(target_arch = "wasm32"))]
+use craft_plugin_review::library::{Entry, Route};
 use craft_plugin_review::{
-    library::{Catalog, Entry, Host, Route},
+    Status,
+    library::{Catalog, Host},
     recovery::{self, Recovery},
 };
+use photocraft_color::SampleType;
 use photocraft_doc::{Document, LayerId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -17,6 +19,7 @@ const MAX_PACKET: usize = 4096;
 const SCHEMA: u8 = 1;
 const STALE: &str = "Pattern pixels or channels changed. Create a new pattern instead.";
 const INVALID: &str = "Missing or unsupported pattern settings.";
+const NEWER: &str = "This saved pattern needs a newer PhotoCraft editor.";
 pub(super) const LABELS: [&str; 4] = ["Height", "Normal X right", "Normal Y down", "Normal Z out"];
 
 pub(super) fn name(id: LayerId, label: &str) -> String {
@@ -34,7 +37,7 @@ pub(in super::super) struct Saved {
     pub(in super::super) first: usize,
     canvas: [u32; 2],
     space: String,
-    depth: photocraft_color::SampleType,
+    depth: SampleType,
     pattern: Pattern,
     period: [u32; 2],
     outputs: [u8; 32],
@@ -113,19 +116,30 @@ impl Saved {
         packet.starts_with(OPEN).then(|| Self::read(review, false).map(Box::new))
     }
 
+    fn resolve<'a>(&self, catalog: &'a Catalog) -> Recovery<'a> {
+        let saved = recovery::Saved { id: &self.id, version: Some(self.version), digest: &self.digest, schema: self.schema };
+        recovery::resolve(Some(saved), SCHEMA, Host::PhotoCraft, catalog)
+    }
+
     fn decode(packet: &str) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Header {
+            schema: u64,
+        }
+
         if packet.len() > MAX_PACKET {
             return Err(INVALID.into());
         }
         let json = packet.strip_prefix(OPEN).and_then(|s| s.strip_suffix(CLOSE)).ok_or(INVALID)?;
+        let header: Header = serde_json::from_str(json).map_err(|_| INVALID)?;
+        if header.schema > u64::from(SCHEMA) {
+            return Err(NEWER.into());
+        }
         let saved: Self = serde_json::from_str(json).map_err(|_| INVALID)?;
-        // This text can be shown before a package has authenticated its identity.
-        if saved.schema != SCHEMA
-            || saved.encode()?.as_ref() != packet
-            || !(1..=64).contains(&saved.id.len())
-            || !saved.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-_".contains(&b))
-            || saved.digest.len() != 64
-            || !saved.digest.bytes().all(|b| b.is_ascii_hexdigit())
+        if saved.encode()?.as_ref() != packet
+            || !matches!(saved.resolve(&Catalog::default()), Recovery::Missing)
+            || !matches!((saved.depth, saved.space.as_str()), (SampleType::U8 | SampleType::U16, "srgb" | "display-p3") | (SampleType::F32, "linear-srgb"))
+            || super::super::check_canvas(photocraft_geom::Size::new(saved.canvas[0], saved.canvas[1])).is_err()
             || !saved.period.iter().zip(saved.canvas).all(|(&p, n)| (1..=n).contains(&p))
         {
             return Err(INVALID.into());
@@ -314,16 +328,14 @@ impl PatternRecovery {
     /// Match the entire completed scan, independent of visible rows. No files are opened.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn library_entry<'a>(&self, catalog: &'a Catalog) -> Result<&'a Entry, String> {
-        let (id, version, digest) = self.package();
-        let saved = recovery::Saved { id, version: Some(version), digest, schema: self.0.schema };
-        let entry = match recovery::resolve(Some(saved), SCHEMA, Host::PhotoCraft, catalog) {
+        let entry = match self.0.resolve(catalog) {
             Recovery::Current(entry) => entry,
             Recovery::Missing => return Err("The saved package is missing from this library. Choose another folder or locate the original.".into()),
             Recovery::Changed => {
                 return Err("The package ID exists, but the version or contents differ. Locate the original or review a newer version separately.".into());
             }
             Recovery::Conflict => return Err("Conflicting or duplicate packages. Keep one exact source in the folder and refresh.".into()),
-            Recovery::NewerState => return Err("This saved pattern needs a newer PhotoCraft editor.".into()),
+            Recovery::NewerState => return Err(NEWER.into()),
             Recovery::Unsupported | Recovery::NativeOnly => return Err(INVALID.into()),
         };
         entry.panel_eligibility(Host::PhotoCraft, &[Route::Tool])?;

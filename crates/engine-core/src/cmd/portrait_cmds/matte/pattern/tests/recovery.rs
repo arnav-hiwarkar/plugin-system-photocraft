@@ -6,6 +6,157 @@ fn collection(sibling_version: u32) -> Vec<u8> {
     Suite::build("studio.example.collection", "Collection", [1, 0, 0], &[sibling, package()]).unwrap()
 }
 
+fn reopen(s: &mut Session) {
+    let name = "pattern.pcraft";
+    let (bytes, _) = crate::file_cmds::encode(&s.active().unwrap().doc, name, None).unwrap();
+    let closed = s.close(0).unwrap();
+    crate::file_cmds::open_bytes_as(s, name, &bytes, None, None).unwrap();
+    s.set_active_layer(closed.active_layer);
+    assert!(s.plugin_review_status().is_none());
+    assert!(s.review_matte().unwrap().is_none());
+    let before = closed.doc.layer(closed.active_layer.unwrap()).unwrap();
+    let after = crate::active_layer_of(s).unwrap();
+    assert_eq!(after.xmp, before.xmp);
+    assert_eq!(after.surface(), before.surface());
+    assert_eq!(s.active().unwrap().doc.channels, closed.doc.channels);
+}
+
+#[test]
+fn native_resave_keeps_missing_and_unrecognized_recipes_inert() {
+    let mut s = generated();
+    let packet = crate::active_layer_of(&s).unwrap().xmp.clone().unwrap();
+    let mut future = packet.replace(r#""schema":1"#, r#""schema":2,"future":{"blend":true}"#);
+    let at = future.find(r#""future""#).unwrap();
+    future.insert_str(at, &" ".repeat(4096 - future.len()));
+    let mut oversized = future.clone();
+    oversized.insert(at, ' ');
+    for (metadata, newer) in [
+        (None, false),
+        (Some(future), true),
+        (Some(oversized), false),
+        (Some(packet.replace(r#""schema":1"#, r#""schema":1,"extra":true"#)), false),
+        (Some(packet.replace(r#""schema":1"#, r#""schema":0"#)), false),
+    ] {
+        s.edit("Change recipe", |doc, active| {
+            doc.layer_mut(active.unwrap()).unwrap().xmp = metadata.clone().map(Into::into);
+            Ok(())
+        })
+        .unwrap();
+        reopen(&mut s);
+        if metadata.is_some() {
+            let reason = s.saved_pattern().unwrap().err().unwrap();
+            assert_eq!(reason.contains("newer"), newer);
+        } else {
+            assert!(s.saved_pattern().is_none());
+        }
+        s.import_plugin_for_review(&package()).unwrap();
+        assert!(s.review_matte().unwrap().unwrap().set_pattern_regeneration(true).is_err());
+        assert!(!s.plugin_review_status().unwrap().enabled);
+        s.edit("Rename layer", |doc, active| {
+            doc.layer_mut(active.unwrap()).unwrap().name.push('!');
+            Ok(())
+        })
+        .unwrap();
+        reopen(&mut s);
+        assert_eq!(crate::active_layer_of(&s).unwrap().xmp.as_deref(), metadata.as_deref());
+    }
+}
+
+#[test]
+fn incompatible_recipe_cannot_offer_recovery_after_reopening() {
+    let mut s = generated();
+    let packet = crate::active_layer_of(&s).unwrap().xmp.clone().unwrap();
+    let saved = s.saved_pattern().unwrap().unwrap();
+    for metadata in [
+        packet.replace(saved.package().0, "invalid..id"),
+        packet.replace(saved.package().2, &"A".repeat(64)),
+        packet.replace(r#""space":"srgb""#, r#""space":"linear-srgb""#),
+        packet.replace(r#""canvas":[34,22]"#, r#""canvas":[9000,22]"#),
+    ] {
+        s.edit("Change recipe", |doc, active| {
+            doc.layer_mut(active.unwrap()).unwrap().xmp = Some(metadata.into());
+            Ok(())
+        })
+        .unwrap();
+        reopen(&mut s);
+        assert!(s.saved_pattern().unwrap().is_err());
+        assert!(s.plugin_review_status().is_none());
+    }
+}
+
+#[test]
+fn native_update_undo_and_redo_keep_the_recipe_and_five_planes_together() {
+    let mut s = generated();
+    reopen(&mut s);
+    let original = s.saved_pattern().unwrap().unwrap();
+    let before = s.active().unwrap().doc.clone();
+    let id = s.active().unwrap().active_layer.unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("update.craftplugin");
+    std::fs::write(&path, revised(original.package().0, [2, 0, 0])).unwrap();
+    let review = original.choose_update(&mut s, &path).unwrap();
+    assert!(!s.plugin_review_status().unwrap().enabled);
+    let mut tool = review.enable(&s).unwrap();
+    let result = tool.start(&s).unwrap().render(&AtomicBool::new(false)).unwrap();
+    tool.accept(&s, result).unwrap();
+    tool.apply(&mut s).unwrap();
+    let updated = s.saved_pattern().unwrap().unwrap();
+    assert_ne!(updated.package(), original.package());
+    assert_eq!(updated.settings(), original.settings());
+    let after = s.active().unwrap().doc.clone();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.active().unwrap().doc.layer(id), before.layer(id));
+    assert_eq!(s.active().unwrap().doc.channels, before.channels);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(s.active().unwrap().doc.layer(id), after.layer(id));
+    assert_eq!(s.active().unwrap().doc.channels, after.channels);
+    std::fs::remove_file(path).unwrap();
+    reopen(&mut s);
+    assert!(s.saved_pattern().unwrap().unwrap() == updated);
+    assert!(updated.library_entry(&Catalog::scan(folder.path(), || false).unwrap()).unwrap_err().contains("missing"));
+    assert!(s.plugin_review_status().is_none());
+}
+
+#[test]
+fn reopened_paint_blocks_both_regeneration_and_update_without_touching_the_edit() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("update.craftplugin");
+    for color in [true, false] {
+        let mut s = generated();
+        reopen(&mut s);
+        s.edit("Paint without the package", |doc, active| {
+            if color {
+                doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap().write_region(Rect::new(0, 0, 1, 1), &[1., 0., 1., 0.]);
+            } else {
+                doc.channels[2].surface.write_region(Rect::new(36, 0, 37, 1), &[1.]);
+            }
+            Ok(())
+        })
+        .unwrap();
+        reopen(&mut s);
+        let before = s.active().unwrap().doc.clone();
+        let steps = s.active().unwrap().history.past_len();
+        let saved = s.saved_pattern().unwrap().unwrap();
+        assert!(saved.library_entry(&Catalog::default()).unwrap_err().contains("missing"));
+        std::fs::write(&path, revised(saved.package().0, [2, 0, 0])).unwrap();
+        for update in [false, true] {
+            let review = if update {
+                saved.choose_update(&mut s, &path).unwrap()
+            } else {
+                s.import_plugin_for_review(&package()).unwrap();
+                saved.review(&s).unwrap()
+            };
+            assert!(!s.plugin_review_status().unwrap().enabled);
+            let mut tool = review.enable(&s).unwrap();
+            let result = tool.start(&s).unwrap().render(&AtomicBool::new(false));
+            assert!(matches!(result, Err(reason) if reason.contains("changed")));
+            assert!(tool.apply(&mut s).is_err());
+            assert!(std::sync::Arc::ptr_eq(&before, &s.active().unwrap().doc));
+            assert_eq!(s.active().unwrap().history.past_len(), steps);
+        }
+    }
+}
+
 #[test]
 fn library_lookup_is_inert_and_refuses_changed_ambiguous_or_incompatible_sources() {
     let mut s = generated();

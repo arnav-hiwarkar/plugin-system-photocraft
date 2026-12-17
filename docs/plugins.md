@@ -89,6 +89,8 @@ Save as `.pcraft` to reopen the raster and channels without the package. They st
 
 Select the original pattern layer and open **Filter → Plugins → Plugin Package…**. The saved pattern section shows its package ID, version, SHA-256, tile size, seed and relief. It reads only that layer’s recipe. You can keep painting or exporting without the package. A copied layer or unsupported recipe cannot replace the original outputs.
 
+If the recipe needs a newer editor, PhotoCraft says so. Saving the layer again in `.pcraft` preserves unrecognized recipe data unchanged. Missing or incompatible settings leave the raster and channels editable without offering recovery. Painting on any of the five outputs still blocks replacement after saving and reopening.
+
 To regenerate the unlocked original, choose **Locate original .craftplugin…** for a single file or use **Local library → Choose folder…**. PhotoCraft checks the full scan for the saved ID, version, digest and supported recipe format, including members of suites. Search and favorites do not narrow this check. Verify the displayed source and choose **Review original from library**. For a suite, only the matching member opens. Replacing even a different member invalidates the review. Refresh and review again if the file changes.
 
 If the package is missing, choose a different folder or locate the original. If the version or contents differ, find the original or review a newer version separately. For duplicates or conflicts, keep a single exact source in the folder and choose **Refresh**. The layer and four channels stay editable in each case. Opening the document never scans a folder.
