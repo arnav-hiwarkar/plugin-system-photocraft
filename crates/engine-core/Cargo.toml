@@ -13,10 +13,10 @@ plugin-gpu = ["dep:craft-pixel-gpu"]
 failpoints = []
 
 [dependencies]
-craft-plugin-review = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "1aebf9a425fa4025b038ac9c0e5e740053ade767" }
+craft-plugin-review = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "3cc277478823d44f054b795b751d32aacfd2d8cb" }
 # Portrait Retouch, the bundled reference plugin: the kit's retouch algorithm and brush presets, at the review crate's rev.
-craft-plugin-lab = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "1aebf9a425fa4025b038ac9c0e5e740053ade767", default-features = false, features = ["portrait", "parallel-optics"] }
-craft-brush-pack = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "1aebf9a425fa4025b038ac9c0e5e740053ade767" }
+craft-plugin-lab = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "3cc277478823d44f054b795b751d32aacfd2d8cb", default-features = false, features = ["portrait", "parallel-optics"] }
+craft-brush-pack = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "3cc277478823d44f054b795b751d32aacfd2d8cb" }
 craft-tracked = { workspace = true }
 # `#[derive(PlainData)]` for the session areas held in `Tracked`.
 craft-ui-macros = { workspace = true }
@@ -69,7 +69,7 @@ unicode-normalization = "0.1"
 chrono = { workspace = true, features = ["wasmbind"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-craft-pixel-gpu = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "1aebf9a425fa4025b038ac9c0e5e740053ade767", optional = true }
+craft-pixel-gpu = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "3cc277478823d44f054b795b751d32aacfd2d8cb", optional = true }
 tempfile = "3"
 # Quick Export's assets folder is named after the user's Documents folder as the platform says it (a
 # Windows known folder moved off the profile, the XDG documents directory). Already in the lock file.
@@ -89,7 +89,7 @@ photocraft-ipp = { workspace = true }
 
 [dev-dependencies]
 # Only engine tests exercise the pinned SDK template corpus.
-craft-plugin-review = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "1aebf9a425fa4025b038ac9c0e5e740053ade767", features = ["author"] }
+craft-plugin-review = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "3cc277478823d44f054b795b751d32aacfd2d8cb", features = ["author"] }
 craft-affinity = { workspace = true, features = ["synth"] }
 craft-develop-model = { workspace = true }
 photocraft-io = { workspace = true, features = ["testgen"] }
