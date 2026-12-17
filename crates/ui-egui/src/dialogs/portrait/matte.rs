@@ -1,10 +1,48 @@
 use super::{Action, Politeness, PreviewTask, Thumbnail, announce};
 use photocraft_engine::{
     Session,
-    portrait_cmds::matte::{EnabledMatte, MatteResult, MatteReview, PenSample, StrokeGuide},
+    portrait_cmds::matte::{EnabledMatte, MatteResult, MatteReview, PaintControls, PenSample, StrokeGuide},
 };
 
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+enum View {
+    Before,
+    #[default]
+    After,
+    Coverage,
+}
+
+#[derive(Default)]
+struct Comparison {
+    view: View,
+    before: Option<Thumbnail>,
+    coverage: Option<Thumbnail>,
+}
+
+#[derive(Default)]
+struct Refresh {
+    live: bool,
+    due: Option<f64>,
+}
+
+impl Refresh {
+    fn schedule(&mut self, now: f64, ready: bool) {
+        self.due = (self.live && ready).then_some(now + 0.25);
+    }
+
+    fn take_due(&mut self, now: f64) -> bool {
+        if self.due.is_some_and(|at| now >= at) {
+            self.due = None;
+            return true;
+        }
+        false
+    }
+}
+
 pub(super) struct Form {
+    defaults: Option<PaintControls>,
+    comparison: Comparison,
+    refresh: Refresh,
     review: MatteReview,
     chosen: bool,
     reference: Option<usize>,
@@ -18,11 +56,23 @@ pub(super) struct Form {
 impl Form {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn new(review: MatteReview) -> Self {
-        Self { review, reference: None, pad: None, tablet: false, chosen: false, enabled: None, preview: None, running: None }
+        Self {
+            defaults: None,
+            comparison: Comparison::default(),
+            refresh: Refresh::default(),
+            review,
+            reference: None,
+            pad: None,
+            tablet: false,
+            chosen: false,
+            enabled: None,
+            preview: None,
+            running: None,
+        }
     }
 
     pub(super) fn ready(&self) -> bool {
-        self.enabled.is_some() && self.preview.is_some()
+        self.enabled.is_some() && self.preview.is_some() && self.comparison.view == View::After
     }
 
     pub(super) fn enable(&mut self, s: &Session) -> Result<(), String> {
@@ -31,11 +81,14 @@ impl Form {
         }
         let enabled = self.review.enable(s)?;
         self.pad = enabled.stroke_guide(s)?.map(Pad::new);
+        self.defaults = enabled.paint_controls();
         self.enabled = Some(enabled);
         Ok(())
     }
 
     fn invalidate(&mut self) {
+        self.refresh.due = None;
+        self.comparison = Comparison::default();
         self.running = None;
         self.preview = None;
         if let Some(tool) = &mut self.enabled {
@@ -59,9 +112,60 @@ impl Form {
         Some(
             result
                 .and_then(|r| self.enabled.as_mut().ok_or("Enable the tool first.")?.accept(s, r))
-                .map(|(size, rgba)| self.preview = Some(Thumbnail::Pixels(size, rgba)))
+                .map(|(size, rgba)| {
+                    if let Some(pair) = self.enabled.as_mut().and_then(EnabledMatte::take_comparison) {
+                        self.comparison.before = Some(Thumbnail::Pixels(size, pair.before));
+                        self.comparison.coverage = pair.coverage.map(|bytes| Thumbnail::Pixels(size, bytes));
+                    }
+                    self.preview = Some(Thumbnail::Pixels(size, rgba));
+                })
                 .inspect_err(|_| self.invalidate()),
         )
+    }
+
+    fn paint_panel(&mut self, ui: &mut egui::Ui, retouch: bool) -> bool {
+        let (Some(pad), Some(defaults), Some(tool)) = (&mut self.pad, &self.defaults, &mut self.enabled) else { return false };
+        let Some(mut controls) = tool.paint_controls() else { return false };
+        ui.label(tl!("Brush settings replay all strokes. Click a value to type."));
+        ui.add(egui::Slider::new(&mut controls.radius, 0.5..=64.).text(tl!("Radius")).suffix(" px"));
+        ui.add(egui::Slider::new(&mut controls.hardness, 0.0..=1.).text(tl!("Hardness")));
+        ui.add(egui::Slider::new(&mut controls.flow, 0.0..=1.).text(tl!("Flow")));
+        if let Some(r) = &mut controls.retouch {
+            ui.add(egui::Slider::new(&mut r.detail_radius, 1..=r.tone_radius - 1).text(tl!("Detail radius")).suffix(" px"));
+            ui.add(egui::Slider::new(&mut r.tone_radius, r.detail_radius + 1..=256).text(tl!("Tone radius")).suffix(" px"));
+            ui.add(egui::Slider::new(&mut r.tone_smoothing, 0.0..=1.).text(tl!("Tone smoothing")));
+            ui.add(egui::Slider::new(&mut r.texture_gain, 0.0..=2.).text(tl!("Texture gain")));
+        }
+        if ui.button(tl!("Reset to package defaults")).clicked() {
+            controls.clone_from(defaults);
+        }
+        let radius = controls.radius;
+        let edited = tool.paint_controls().as_ref() != Some(&controls);
+        if edited && let Err(e) = tool.set_paint_controls(controls) {
+            ui.label(e);
+        }
+        let was_drawing = pad.drawing;
+        let changed = pad.show(ui, self.tablet, retouch, radius) || edited;
+        let released = was_drawing && !pad.drawing;
+        let ready = pad.ready();
+        if changed {
+            self.invalidate();
+        }
+        let now = ui.input(|i| i.time);
+        let toggled = ui.checkbox(&mut self.refresh.live, tl!("Auto-preview after edits")).changed();
+        if changed || released || toggled {
+            self.refresh.schedule(now, ready && self.running.is_none() && self.preview.is_none());
+        }
+        if !ui.is_enabled() {
+            return false;
+        }
+        if self.refresh.take_due(now) {
+            return ready;
+        }
+        if let Some(due) = self.refresh.due {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(due - now));
+        }
+        false
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
@@ -74,6 +178,9 @@ impl Form {
         let develop = sources.is_some();
         if (!self.review.is_curves() || develop) && !self.review.regenerating_pattern() {
             ui.label(offer.tool.command.permission());
+        }
+        if self.pad.is_some() {
+            ui.label(tl!("Package defaults"));
         }
         ui.label(self.review.settings());
         let retouch = self.review.is_retouch();
@@ -206,10 +313,8 @@ impl Form {
             }
         } else {
             ui.strong(self.review.destination());
-            if let Some(pad) = &mut self.pad
-                && pad.show(ui, self.tablet, retouch)
-            {
-                self.invalidate();
+            if self.paint_panel(ui, retouch) {
+                *action = Some(Action::MattePreview);
             }
             if self.running.is_some() {
                 ui.label(tl!("Rendering private preview…"));
@@ -237,12 +342,30 @@ impl Form {
                 self.invalidate();
                 *action = Some(Action::MattePreview);
             }
-            if let Some(image) = &mut self.preview {
+            if self.comparison.before.is_some() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.comparison.view, View::Before, tl!("Before"));
+                    ui.selectable_value(&mut self.comparison.view, View::After, tl!("After"));
+                    if self.comparison.coverage.is_some() {
+                        ui.selectable_value(&mut self.comparison.view, View::Coverage, tl!("Coverage"));
+                    }
+                });
+            }
+            let image = match self.comparison.view {
+                View::After => &mut self.preview,
+                View::Before => &mut self.comparison.before,
+                View::Coverage => &mut self.comparison.coverage,
+            };
+            if let Some(image) = image {
                 if let Some(proposal) = self.enabled.as_ref().and_then(EnabledMatte::match_proposal) {
                     ui.label(proposal);
                     ui.label(tl!("Confidence reflects sample coverage and channel spread. Check the color match visually."));
                 }
-                let caption = ui.label(if self.review.is_filter() {
+                let caption = ui.label(if self.comparison.view == View::Before {
+                    if retouch { tl!("Original selected pixels · return to After to apply.") } else { tl!("Original raw mask · a new mask starts black. Return to After to apply.") }
+                } else if self.comparison.view == View::Coverage {
+                    tl!("Correction weight including selection · return to After to apply.")
+                } else if self.review.is_filter() {
                     tl!("Fully selected bounds · isolated output above, alpha below. White is opaque.")
                 } else if self.review.is_finish() {
                     tl!("Full canvas · combined color above, generated mask below. White reveals each result and black protects the image.")
@@ -282,6 +405,10 @@ impl Form {
 }
 
 struct Pad {
+    numeric: bool,
+    pixel: [i32; 2],
+    force: f32,
+    angle: [f32; 2],
     origin: egui::Vec2,
     image: Thumbnail,
     extent: egui::Vec2,
@@ -295,6 +422,10 @@ struct Pad {
 impl Pad {
     fn new(guide: StrokeGuide) -> Self {
         Self {
+            numeric: false,
+            pixel: std::array::from_fn(|i| (guide.origin[i] + guide.extent[i] * 0.5) as i32),
+            force: 1.,
+            angle: [0.; 2],
             origin: egui::vec2(guide.origin[0], guide.origin[1]),
             image: Thumbnail::Pixels(guide.size, guide.rgba),
             extent: egui::vec2(guide.extent[0], guide.extent[1]),
@@ -340,17 +471,42 @@ impl Pad {
         Ok(true)
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, tablet: bool, retouch: bool) -> bool {
+    fn remove_strokes(&mut self, all: bool) {
+        if all {
+            self.strokes.clear();
+        } else {
+            self.strokes.pop();
+        }
+        self.drawing = false;
+        self.error = None;
+    }
+
+    fn add_dab(&mut self) -> Result<bool, String> {
+        let sample = PenSample {
+            x: self.pixel[0] as f32 + 0.5,
+            y: self.pixel[1] as f32 + 0.5,
+            pressure: (self.pressure || self.tilt).then_some(self.force),
+            tilt: self.tilt.then_some(self.angle),
+        };
+        if self.tilt && self.angle == [0.; 2] {
+            return Err(tl!("Enter a nonzero tilt for this brush.").to_string());
+        }
+        let result = self.record(sample);
+        self.drawing = false;
+        result
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, tablet: bool, retouch: bool, radius: f32) -> bool {
         if retouch {
             ui.label(tl!("Original selection · draw where you want the correction. Lines show stroke paths."));
         } else {
             ui.label(tl!("Paint on the sampled selection. White allows full coverage. Lines show paths. Preview shows the resulting mask."));
         }
         if self.pressure {
-            ui.label(tl!("Pen pressure required."));
+            ui.label(tl!("Use pen pressure or enter a dab by number."));
         }
         if self.tilt {
-            ui.label(tl!("Tilt the pen during each stroke to confirm tilt support."));
+            ui.label(tl!("Tilt the pen during each stroke or enter tilt by number."));
         }
         let texture = self.image.texture(ui.ctx(), "Brush selection", egui::TextureOptions::NEAREST);
         let scale = (ui.available_width().max(1.) / self.extent.x).min(240. / self.extent.y);
@@ -396,7 +552,44 @@ impl Pad {
             }
             ui.ctx().request_repaint();
         }
+        ui.checkbox(&mut self.numeric, tl!("Place a dab by number"));
+        if self.numeric {
+            ui.label(tl!("Document pixels from zero. Each dab adds one stroke."));
+            for (i, label) in [tl!("X pixel"), tl!("Y pixel")].into_iter().enumerate() {
+                let first = self.origin[i] as i32;
+                let last = first + self.extent[i] as i32 - 1;
+                ui.add(egui::Slider::new(&mut self.pixel[i], first..=last).text(label));
+            }
+            if self.pressure || self.tilt {
+                ui.add(egui::Slider::new(&mut self.force, 0.0..=1.).text(tl!("Dab pressure")));
+            }
+            if self.tilt {
+                ui.add(egui::Slider::new(&mut self.angle[0], -1.0..=1.).text(tl!("Tilt X")));
+                ui.add(egui::Slider::new(&mut self.angle[1], -1.0..=1.).text(tl!("Tilt Y")));
+            }
+            let valid = !self.tilt || self.angle != [0.; 2];
+            if !valid {
+                ui.label(tl!("Set a nonzero tilt for this brush."));
+            }
+            if ui.add_enabled(valid && !self.drawing && self.strokes.len() < 64 && self.error.is_none(), egui::Button::new(tl!("Add dab"))).clicked() {
+                match self.add_dab() {
+                    Ok(edit) => changed |= edit,
+                    Err(error) => self.error = Some(error),
+                }
+            }
+        }
         let painter = ui.painter_at(rect);
+        let center = response.hover_pos().or_else(|| {
+            self.numeric.then(|| {
+                let pixel = egui::vec2(self.pixel[0] as f32 + 0.5, self.pixel[1] as f32 + 0.5);
+                rect.min + (pixel - self.origin) * scale
+            })
+        });
+        if let Some(center) = center {
+            for (width, color) in [(3., ui.visuals().extreme_bg_color), (1., ui.visuals().strong_text_color())] {
+                painter.circle_stroke(center, (radius * scale).max(1.), egui::Stroke::new(width, color));
+            }
+        }
         for stroke in &self.strokes {
             let path: Vec<_> = stroke.iter().map(|p| rect.min + (egui::vec2(p.x, p.y) - self.origin) * scale).collect();
             for (width, color) in [(4., ui.visuals().extreme_bg_color), (2., ui.visuals().strong_text_color())] {
@@ -421,13 +614,13 @@ impl Pad {
                 }
             }
             if ui.add_enabled(!self.strokes.is_empty(), egui::Button::new(tl!("Remove last stroke"))).clicked() {
-                self.strokes.pop();
-                self.error = None;
+                self.remove_strokes(false);
+                announce(ui.ctx(), tl!("Last stroke removed.").to_string(), Politeness::Polite);
                 changed = true;
             }
             if ui.button(tl!("Clear strokes")).clicked() {
-                self.strokes.clear();
-                self.error = None;
+                self.remove_strokes(true);
+                announce(ui.ctx(), tl!("Strokes cleared.").to_string(), Politeness::Polite);
                 changed = true;
             }
         });
@@ -438,6 +631,38 @@ impl Pad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rapid_edits_replace_the_deadline_and_clear_cancels_it() {
+        let mut refresh = Refresh { live: true, due: None };
+        refresh.schedule(1., true);
+        refresh.schedule(1.2, true);
+        assert!(!refresh.take_due(1.3));
+        assert!(refresh.take_due(1.5));
+        assert!(!refresh.take_due(2.));
+        refresh.schedule(3., true);
+        refresh.schedule(3.1, false);
+        assert!(!refresh.take_due(4.));
+    }
+
+    #[test]
+    fn numbered_dabs_keep_document_coordinates_and_explicit_dynamics() {
+        let mut pad = Pad::new(StrokeGuide { origin: [17., 9.], size: [1, 1], rgba: vec![255; 4], extent: [1., 1.], pressure: true, tilt: true });
+        assert!(pad.add_dab().is_err());
+        assert!(pad.strokes.is_empty());
+        pad.force = 0.35;
+        pad.angle = [-0.25, 0.5];
+        pad.add_dab().unwrap();
+        assert!(pad.ready());
+        assert_eq!(pad.strokes[0][0], PenSample { x: 17.5, y: 9.5, pressure: Some(pad.force), tilt: Some(pad.angle) });
+        pad.add_dab().unwrap();
+        assert_eq!(pad.strokes.len(), 2);
+        pad.remove_strokes(false);
+        assert_eq!(pad.strokes.len(), 1);
+        assert!(pad.ready());
+        pad.remove_strokes(true);
+        assert!(!pad.ready());
+    }
 
     #[test]
     fn pad_keeps_device_values_and_never_truncates_a_long_stroke_silently() {

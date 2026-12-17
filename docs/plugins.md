@@ -69,7 +69,11 @@ Choose a still 8-bit RGB document in sRGB or Display P3. Untagged images use the
 
 Open a retouch package through **Filter → Plugins → Plugin Package…** from a file or the local library. Check the source, profile, selection rectangle and recipe. The smaller radius separates detail from tone. Smoothing evens out broad variations. Texture gain below 1 softens detail and above 1 emphasizes it. Tick the destination and choose **Enable for this target**.
 
-Draw on the original selection with the 16-pixel-radius round brush. Each of up to 64 strokes can contain 256 samples. Selected neighbors contribute to smoothing even where you have yet to paint. Excluded pixels supply no color. Choose **Preview retouch** to see the corrected selection alone, reduced to at most 384 pixels per side for display. The calculation uses the document's RGB encoding. Only the preview and guide use the monitor transform.
+For ToneSplit and other Retouch packages, adjust **Detail radius** and **Tone radius** after enabling. Detail must stay smaller than tone. To increase both, raise tone first. Set **Texture gain** to 1 and **Tone smoothing** to 0 for neutral color. The round brush starts at a 16 px radius.
+
+Draw on the original selection. Each of up to 64 strokes can contain 256 samples. Selected neighbors contribute to smoothing even where you have yet to paint. Excluded pixels supply no color. Choose **Preview retouch** to see the corrected selection alone, reduced to at most 384 pixels per side for display. The calculation uses the document's RGB encoding. Only the preview and guide use the monitor transform.
+
+Switch between **Before** and **After** to check the same crop at the same scale. **Coverage** shows the correction weight after selection and mask quantization. Black protects the source. Return to **After** to apply.
 
 **Stop preview** discards work in progress. Editing strokes requires another preview. Changing the source, selection, profile, display or package invalidates the review. **Apply** inserts the full-resolution result in one undo step. The original stays in place. Save as `.pcraft` to reopen and paint on the new layer's mask without the package.
 
@@ -97,12 +101,22 @@ Use a still RGB canvas up to 8192 pixels per side and 16,777,216 pixels total. I
 
 Use the same desktop mask workflow and canvas limits above. Make a pixel selection first. Choose a Stroke package through **Filter → Plugins → Plugin Package…** or the local library. Check the settings, selection and target, then tick the destination and choose **Enable for this target**. A new mask starts black, so applying it hides everything outside the painted area. An existing mask keeps its settings and all unpainted coverage.
 
-Draw on the local grayscale selection guide. White permits full paint. The guide samples at most 320 pixels per side and can miss thin features. Lines mark the captured paths. The editor takes one reading per drawing pass, drops identical consecutive samples and shows the latest pressure and tilt locally. Enable tablet pressure for pressure-sensitive presets. Touch force can provide pressure. A mouse works only with zero pressure size, flow response, curve and tilt controls. Tilt requires tablet readings. Because the device feed has no tilt availability flag, tilt the pen away from upright at least once in each tilt-dependent stroke.
+For SoftWeave and other Stroke packages, **Before** shows the original raw mask, black for a new mask. **After** shows the proposed raw mask at the same scale. Return to **After** to apply.
+
+Draw on the local grayscale selection guide. White permits full paint. The guide samples at most 320 pixels per side and can miss thin features. Lines mark the captured paths. The editor takes one reading per drawing pass, drops identical consecutive samples and shows the latest pressure and tilt locally. Enable tablet pressure for pressure-sensitive presets. Touch force can provide pressure. A mouse works only with zero pressure size, flow response, curve and tilt controls. Freehand tilt requires tablet readings. Because the device feed has no tilt availability flag, tilt the pen away from upright at least once in each tilt-dependent stroke.
 
 Use **Remove last stroke** or **Clear strokes** to revise. **Preview coverage** replays the ordered strokes with the package seed at full document resolution. The 8-bit brush coverage multiplied by the selection moves each raw mask value toward white by that fraction. An empty change cannot be applied. Drawing again, removing a stroke or stopping the preview discards the staged result. Changing the document, layer, selection, mask or package invalidates approval. **Apply** records one undo step. Save as `.pcraft` to retain the editable mask. The session discards the input samples when review closes.
 
 - Each preview accepts 1–64 strokes of 1–256 samples each, up to 4,096 dabs per stroke and 33,554,432 total stamp area units. Each dab costs (2 × rounded-up radius + 1)², including clipped dabs. Exceeding a limit rejects the preview.
 - Radius is 0.5–64 document pixels. Spacing is 0.05–2 current radii with a minimum step of 0.25 pixels. Pressure, hardness, flow, pressure size and flow response, tilt offset and flow response, and scatter use 0–1. The pressure curve and each normalized tilt axis use −1–1. The scatter seed is an unsigned 32-bit integer.
+
+### Controls shared by Stroke and Retouch
+
+After enabling, adjust **Radius** (0.5–64 px), **Hardness** (edge firmness) and **Flow** (paint per dab). Click a value to type it. The guide ring shows the base radius before pressure, tilt or scatter. Changes replay every stroke. **Reset to package defaults** restores the initial controls and keeps the paths. **Remove last stroke** undoes one path locally. **Clear strokes** removes all paths. Neither edits document history.
+
+For keyboard placement, turn on **Place a dab by number**. Enter zero-based document X and Y coordinates within the guide. Supply pressure and, when requested, a nonzero tilt vector. **Add dab** places one stroke at the pixel center. Editing the next dab’s fields leaves existing strokes alone.
+
+Choose Preview manually or enable **Auto-preview after edits**. The editor waits for a quarter second without edits and for the stroke to end. A new edit cancels earlier work and clears Apply immediately. Switching comparison views reuses the accepted thumbnails. The controls and samples belong to this review only.
 
 ## Package controls
 
