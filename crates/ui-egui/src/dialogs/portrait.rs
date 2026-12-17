@@ -14,7 +14,7 @@ use photocraft_engine::color_cmds::ColorExt;
 use photocraft_engine::portrait_cmds::{Control, Enabled, Parity, Preview, PreviewBackend, PreviewTask, ReferencePreview, Review, Settings};
 use photocraft_engine::portrait_cmds::{HighlightReview, RangeProof};
 #[cfg(not(target_arch = "wasm32"))]
-use photocraft_engine::portrait_cmds::{library, library_panel};
+use photocraft_engine::portrait_cmds::{library, library_panel, matte::PatternRecovery};
 use serde_json::json;
 
 use crate::PhotocraftApp;
@@ -49,6 +49,8 @@ enum Action {
     CardPreview,
     #[cfg(not(target_arch = "wasm32"))]
     Choose,
+    #[cfg(not(target_arch = "wasm32"))]
+    LocatePattern,
     #[cfg(not(target_arch = "wasm32"))]
     ChooseFolder,
     #[cfg(not(target_arch = "wasm32"))]
@@ -252,6 +254,8 @@ struct Portrait {
     document: std::sync::Arc<()>,
     #[cfg(not(target_arch = "wasm32"))]
     library: library::Library,
+    #[cfg(not(target_arch = "wasm32"))]
+    pattern: Option<Result<PatternRecovery, String>>,
     card: Option<card::Form>,
     #[cfg(not(target_arch = "wasm32"))]
     art: Option<art::Form>,
@@ -323,7 +327,13 @@ pub(super) fn open(app: &mut PhotocraftApp) -> Result<DialogId, String> {
     let ctx = app.ctx().clone();
     dismiss_stale(app, &ctx);
     let high_depth = app.session.active().is_some_and(|d| d.doc.depth != photocraft_color::SampleType::U8);
-    Ok(app.framework.dialogs.open(Portrait { document: app.session.plugin_document().clone(), high_depth, ..Portrait::default() }))
+    Ok(app.framework.dialogs.open(Portrait {
+        document: app.session.plugin_document().clone(),
+        #[cfg(not(target_arch = "wasm32"))]
+        pattern: app.session.saved_pattern(),
+        high_depth,
+        ..Portrait::default()
+    }))
 }
 
 fn reference_title(slot: usize) -> &'static str {
@@ -335,6 +345,8 @@ impl Portrait {
         *self = Self {
             #[cfg(not(target_arch = "wasm32"))]
             library: std::mem::take(&mut self.library),
+            #[cfg(not(target_arch = "wasm32"))]
+            pattern: self.pattern.take(),
             document: self.document.clone(),
             high_depth: self.high_depth,
             ..Self::default()
@@ -380,6 +392,30 @@ impl Portrait {
             Ok(review) => self.review = Some(review),
             Err(error) => self.error = Some(error),
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pattern_summary(&mut self, ui: &mut egui::Ui) {
+        let Some(hint) = &self.pattern else { return };
+        ui.strong(tl!("Saved pattern on the selected layer"));
+        ui.label(tl!("The layer and channels remain editable without a package."));
+        match hint {
+            Err(error) => {
+                ui.label(error.as_str());
+            }
+            Ok(saved) => {
+                let (id, [major, minor, patch], digest) = saved.package();
+                let ([width, height], seed, relief) = saved.settings();
+                ui.label(format!("{id} · {major}.{minor}.{patch}"));
+                ui.monospace(format!("SHA-256 {digest}"));
+                ui.label(format!("{} {width} × {height} px · {} {seed} · {} {relief}", tl!("Tile"), tl!("Seed"), tl!("Relief")));
+                ui.label(tl!("No original selected. Choose the exact file to review saved settings. Preview checks for edits before replacement."));
+                if ui.button(tl!("Locate original .craftplugin…")).clicked() {
+                    self.action = Some(Action::LocatePattern);
+                }
+            }
+        }
+        ui.separator();
     }
 
     fn body(&mut self, ui: &mut egui::Ui) {
@@ -435,6 +471,10 @@ impl Portrait {
             return;
         }
         if self.enabled.is_none() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.review.is_none() {
+                self.pattern_summary(ui);
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.strong(tl!("Off"));
                 ui.label(tl!("Choose a package for paths, a layer mask, selection or template variables."));
@@ -1264,7 +1304,7 @@ impl Portrait {
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Action::Choose | Action::ChooseFolder | Action::Place(_) | Action::Art(_) => return Ok(()),
+            Action::Choose | Action::LocatePattern | Action::ChooseFolder | Action::Place(_) | Action::Art(_) => return Ok(()),
             #[cfg(not(target_arch = "wasm32"))]
             Action::ReviewEntry(entry) => {
                 self.open_package(session, |s| s.import_package_entry(&entry))?;
@@ -1728,9 +1768,15 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if matches!(action, Action::Choose | Action::ChooseFolder) {
+    if matches!(action, Action::Choose | Action::LocatePattern | Action::ChooseFolder) {
         use craft::host::{PickKind, PickRequest, Picked};
         let folder = matches!(action, Action::ChooseFolder);
+        let recovery = if matches!(action, Action::LocatePattern) {
+            let Some(Ok(saved)) = &dialog.pattern else { return };
+            Some(saved.clone())
+        } else {
+            None
+        };
         if !folder {
             dialog.reset();
             app.session.clear_plugin_review();
@@ -1752,6 +1798,19 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
             let [path] = paths.as_slice() else { return Err(tl!("Choose one file or folder.").into()) };
             if folder {
                 dialog.library.start(path.clone())?;
+            } else if let Some(saved) = recovery {
+                let message = match saved.locate(&mut app.session, path) {
+                    Ok(review) => {
+                        dialog.matte = Some(matte::Form::new(review));
+                        tl!("Original pattern found. Review saved settings before enabling.").to_string()
+                    }
+                    Err(error) => {
+                        dialog.error = Some(error.clone());
+                        dialog.reveal = true;
+                        error
+                    }
+                };
+                announce(app.ctx(), message, Politeness::Polite);
             } else if let Err(error) = dialog.open_package(&mut app.session, |s| s.import_package_file(path)) {
                 dialog.error = Some(error);
                 dialog.reveal = true;
