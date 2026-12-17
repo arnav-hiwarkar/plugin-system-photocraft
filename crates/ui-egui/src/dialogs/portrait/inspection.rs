@@ -23,7 +23,8 @@ impl Form {
     pub(super) fn start(&mut self, s: &Session, ctx: &egui::Context) -> Result<(), String> {
         let job = self.review.inspect(s)?;
         let wake = ctx.clone();
-        self.state = State::Running(PreviewTask::start_interruptible(move |stop| job.run(&stop), move || wake.request_repaint())?);
+        self.state =
+            State::Running(PreviewTask::start_reviewed(&self.review.package().status.digest, move |stop| job.run(&stop), move || wake.request_repaint())?);
         announce(ctx, tl!("Inspecting layers…").to_string(), Politeness::Polite);
         Ok(())
     }

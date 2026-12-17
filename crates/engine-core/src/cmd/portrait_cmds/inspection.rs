@@ -203,6 +203,7 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         assert!(s.import_package_file(&path).unwrap().is_none());
         let standalone = s.review_inspection().unwrap().unwrap();
+        let original_digest = standalone.package().status.digest.clone();
         let suite = Suite::build("studio.example.collection", "Collection", [1, 0, 0], &[bytes.clone(), package("studio.example.second")]).unwrap();
         std::fs::write(&path, suite).unwrap();
         assert!(standalone.inspect(&s).is_err());
@@ -211,6 +212,17 @@ mod tests {
         assert_eq!(member.target(Host::PhotoCraft).unwrap().route, Route::Tool);
         assert!(s.import_package_entry(member).unwrap().is_none());
         let review = s.review_inspection().unwrap().unwrap();
+        assert_eq!(review.package().status.digest, original_digest);
+        let pending = review.inspect(&s).unwrap().run(&AtomicBool::new(false)).unwrap();
+        let sibling = catalog.entries.iter().find(|entry| entry.descriptor.status.id == "studio.example.second").unwrap();
+        assert!(s.import_package_entry(sibling).unwrap().is_none());
+        let second = s.review_inspection().unwrap().unwrap();
+        assert_ne!(second.package().status.digest, original_digest);
+        assert_eq!(review.package().status.digest, original_digest);
+        assert!(pending.accept(&s).is_err());
+        assert!(s.import_package_entry(member).unwrap().is_none());
+        let review = s.review_inspection().unwrap().unwrap();
+        assert_eq!(review.package().status.digest, original_digest);
         review.inspect(&s).unwrap().run(&AtomicBool::new(false)).unwrap().accept(&s).unwrap();
         std::fs::write(&path, bytes).unwrap();
         assert!(review.inspect(&s).is_err());

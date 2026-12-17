@@ -143,7 +143,8 @@ pub(super) fn request(app: &mut PhotocraftApp, ctx: &egui::Context, request: Req
             }
             let job = form.review.start(&mut app.session, form.position)?;
             let wake = ctx.clone();
-            form.running = Some(PreviewTask::start_interruptible(move |stop| job.render(&stop), move || wake.request_repaint())?);
+            form.running =
+                Some(PreviewTask::start_reviewed(&form.review.package().status.digest, move |stop| job.render(&stop), move || wake.request_repaint())?);
             return Ok(());
         }
         Request::Choose => form.reset(),

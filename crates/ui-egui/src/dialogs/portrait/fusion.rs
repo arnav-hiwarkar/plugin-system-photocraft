@@ -45,8 +45,10 @@ impl Form {
         let enabled = self.enabled.as_mut().ok_or("Enable the HDR merge first.")?;
         let job = enabled.start(s)?;
         let wake = ctx.clone();
-        self.running =
-            Some(PreviewTask::start_interruptible(move |stop| job.render(&stop), move || wake.request_repaint()).inspect_err(|_| enabled.invalidate())?);
+        self.running = Some(
+            PreviewTask::start_reviewed(&self.review.package().status.digest, move |stop| job.render(&stop), move || wake.request_repaint())
+                .inspect_err(|_| enabled.invalidate())?,
+        );
         Ok(())
     }
 

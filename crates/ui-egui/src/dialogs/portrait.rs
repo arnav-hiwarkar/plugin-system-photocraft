@@ -1451,7 +1451,8 @@ impl Portrait {
                 };
                 job.use_native_display(&mut transform);
                 let need_thumbnails = self.donors.iter().any(|(_, texture)| texture.is_none());
-                self.running = Some(PreviewTask::start_interruptible(
+                self.running = Some(PreviewTask::start_reviewed(
+                    &enabled.package().status.digest,
                     move |stop| {
                         let mut preview = job.render_interruptible(stop.clone())?;
                         let mut thumbnails = if need_thumbnails { preview.donors.clone() } else { Vec::new() };

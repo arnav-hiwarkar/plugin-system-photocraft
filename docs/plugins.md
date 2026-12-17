@@ -6,6 +6,8 @@ Saved smart filters retain their recorded parameters. Trying to render or edit a
 
 The engine accepts package bytes through `Session::import_plugin_for_review`. Use `compare_plugin_receipt` to compare a test line, `plugin_review_status` to read the result and `clear_plugin_review` to discard it. Review belongs to one session. Even a match leaves the package off.
 
+Repeated crashes or timeouts in a private preview or layer inspection can block further attempts for the same reviewed package bytes. PhotoCraft uses the SHA-256 digest shown at review. A suite member and its identical standalone copy share that history. Other members with different digests are tracked separately. Stopping a preview discards its work without applying an edit.
+
 ## Check layers before handing off a document
 
 Use **CleanSlate** to find problems without changing your document. You can start without a selection.

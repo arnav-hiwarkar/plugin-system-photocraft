@@ -42,7 +42,8 @@ impl Form {
         self.invalidate();
         let job = self.enabled.as_mut().ok_or("Enable the mapped variables first.")?.start(s, &self.values)?;
         let wake = ctx.clone();
-        let task = PreviewTask::start_interruptible(move |stop| job.render(&stop), move || wake.request_repaint()).inspect_err(|_| self.invalidate())?;
+        let task = PreviewTask::start_reviewed(&self.review.package().status.digest, move |stop| job.render(&stop), move || wake.request_repaint())
+            .inspect_err(|_| self.invalidate())?;
         self.running = Some(task);
         Ok(())
     }

@@ -101,8 +101,10 @@ impl Form {
         let enabled = self.enabled.as_mut().ok_or("Enable the tool first.")?;
         let job = if let Some(pad) = &self.pad { enabled.start_strokes(s, &pad.strokes)? } else { enabled.start(s)? };
         let wake = ctx.clone();
-        self.running =
-            Some(PreviewTask::start_interruptible(move |stop| job.render(&stop), move || wake.request_repaint()).inspect_err(|_| self.invalidate())?);
+        self.running = Some(
+            PreviewTask::start_reviewed(&self.review.package().status.digest, move |stop| job.render(&stop), move || wake.request_repaint())
+                .inspect_err(|_| self.invalidate())?,
+        );
         Ok(())
     }
 
