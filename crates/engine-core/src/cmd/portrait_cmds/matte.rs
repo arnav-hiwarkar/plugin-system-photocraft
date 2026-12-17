@@ -8,6 +8,8 @@ mod native;
 mod pattern;
 pub use pattern::PatternRecovery;
 mod retouch;
+#[cfg(not(target_arch = "wasm32"))]
+mod stroke_file;
 use craft_plugin_review::field::{adjust::Curves, filters::Filter, pattern::Pattern};
 
 use super::{Primaries, Target};
@@ -1357,6 +1359,56 @@ mod tests {
         assert!(crate::active_layer_of(&s).unwrap().mask.is_none());
         s.execute("edit.redo", json!({})).unwrap();
         assert_eq!(reopened.layer(id).unwrap().mask.as_ref().unwrap(), mask(&s));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stroke_files_bind_coverage_and_package_but_never_restore_consent_or_history() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("paths.pcstrokes");
+        let mut s = planes();
+        let history = s.active().unwrap().history.past_len();
+        let package = stroke_package();
+        let status = s.import_plugin_for_review(&package).unwrap();
+        let first = s.review_matte().unwrap().unwrap().enable(&s).unwrap();
+        let paths = vec![vec![pen()]];
+        first.save_strokes(&s, &path, &paths).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        assert!(first.save_strokes(&s, &path, &[vec![pen(); 2]]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        s.import_plugin_for_review(&package).unwrap();
+        assert!(first.load_strokes(&s, &path).is_err());
+        let other = folder.path().join("stale.pcstrokes");
+        assert!(first.save_strokes(&s, &other, &paths).is_err());
+        assert!(!other.exists());
+        let mut current = s.review_matte().unwrap().unwrap().enable(&s).unwrap();
+        assert_eq!(current.load_strokes(&s, &path).unwrap(), paths);
+        assert_eq!(s.active().unwrap().history.past_len(), history);
+        for field in [status.id, status.digest] {
+            let mut bad = original.clone();
+            let start = bad.windows(field.len()).position(|part| part == field.as_bytes()).unwrap();
+            bad[start] ^= 1;
+            std::fs::write(&path, bad).unwrap();
+            assert!(current.load_strokes(&s, &path).is_err());
+        }
+        let mut resized = original.clone();
+        // Two u32 dimensions, 32-byte selection hash, one stroke with one full pen sample.
+        let width = resized.len() - (8 + 32 + 3 + 21);
+        resized[width] ^= 1;
+        std::fs::write(&path, resized).unwrap();
+        assert!(current.load_strokes(&s, &path).is_err());
+        std::fs::write(&path, original).unwrap();
+        replay(&s, &mut current, pen()).unwrap();
+        current.invalidate();
+        assert!(current.apply(&mut s).is_err());
+        s.edit("Feather", |doc, _| {
+            doc.selection.as_mut().unwrap().fill_rect(Rect::new(0, 0, 1, 1), &[0.5]);
+            Ok(())
+        })
+        .unwrap();
+        s.import_plugin_for_review(&package).unwrap();
+        let changed = s.review_matte().unwrap().unwrap().enable(&s).unwrap();
+        assert!(changed.load_strokes(&s, &path).is_err());
     }
 
     #[test]

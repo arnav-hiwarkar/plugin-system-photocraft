@@ -51,6 +51,8 @@ enum Action {
     MixPreview,
     GuideEnable,
     GuidePreview,
+    #[cfg(not(target_arch = "wasm32"))]
+    StrokeFile(matte::stroke_files::Request),
     MatteEnable,
     MattePreview,
     CardEnable,
@@ -1355,7 +1357,13 @@ impl Portrait {
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Action::Choose | Action::LocatePattern | Action::UpdatePattern | Action::ChooseFolder | Action::Place(_) | Action::Art(_) => return Ok(()),
+            Action::StrokeFile(_)
+            | Action::Choose
+            | Action::LocatePattern
+            | Action::UpdatePattern
+            | Action::ChooseFolder
+            | Action::Place(_)
+            | Action::Art(_) => return Ok(()),
             #[cfg(not(target_arch = "wasm32"))]
             Action::ReviewEntry(entry) => {
                 self.open_package(session, |s| s.import_package_entry(&entry))?;
@@ -1850,6 +1858,16 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     ctx.request_repaint();
     #[cfg(not(target_arch = "wasm32"))]
+    if let Action::StrokeFile(request) = action {
+        if let Err(e) = matte::stroke_files::request(app, ctx, request) {
+            announce(ctx, e.clone(), Politeness::Polite);
+            if let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>() {
+                dialog.error = Some(e);
+            }
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Action::Place(request) = action {
         if let Err(e) = place::request(app, ctx, request) {
             announce(ctx, e.clone(), Politeness::Polite);
@@ -2050,6 +2068,11 @@ mod tests {
             app.framework.dialogs.get_mut::<Portrait>().unwrap().action = Some(Action::InspectDocument);
             h.run_steps(2);
             assert!(h.query_by_label("Private layer label").is_none());
+            assert!(h.state_mut().framework.dialogs.get_mut::<Portrait>().unwrap().action.is_none());
+            h.state_mut().framework.dialogs.get_mut::<Portrait>().unwrap().action =
+                Some(Action::StrokeFile(super::matte::stroke_files::Request::Choose(craft::host::PickKind::Save)));
+            h.run_steps(2);
+            assert!(!h.state().file_dialog_open());
             assert!(h.state_mut().framework.dialogs.get_mut::<Portrait>().unwrap().action.is_none());
             h.state_mut().framework.dialogs.get_mut::<Portrait>().unwrap().action = Some(Action::Removal(super::removal::Request::Confirm));
             h.run_steps(2);

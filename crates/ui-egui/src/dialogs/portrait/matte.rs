@@ -1,3 +1,6 @@
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) mod stroke_files;
+
 use super::{Action, Politeness, PreviewTask, Thumbnail, announce};
 use photocraft_engine::{
     Session,
@@ -40,6 +43,8 @@ impl Refresh {
 }
 
 pub(super) struct Form {
+    #[cfg(not(target_arch = "wasm32"))]
+    files: stroke_files::Files,
     defaults: Option<PaintControls>,
     comparison: Comparison,
     refresh: Refresh,
@@ -57,6 +62,7 @@ impl Form {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn new(review: MatteReview) -> Self {
         Self {
+            files: stroke_files::Files::default(),
             defaults: None,
             comparison: Comparison::default(),
             refresh: Refresh::default(),
@@ -72,6 +78,10 @@ impl Form {
     }
 
     pub(super) fn ready(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.files.pending() {
+            return false;
+        }
         self.enabled.is_some() && self.preview.is_some() && self.comparison.view == View::After
     }
 
@@ -87,6 +97,8 @@ impl Form {
     }
 
     fn invalidate(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.files.reset();
         self.refresh.due = None;
         self.comparison = Comparison::default();
         self.running = None;
@@ -147,7 +159,12 @@ impl Form {
             ui.label(e);
         }
         let was_drawing = pad.drawing;
-        let changed = pad.show(ui, self.tablet, retouch, radius) || edited;
+        let paths_changed = pad.show(ui, self.tablet, retouch, radius);
+        let changed = paths_changed || edited;
+        #[cfg(not(target_arch = "wasm32"))]
+        if paths_changed {
+            self.files.forget_previous();
+        }
         let released = was_drawing && !pad.drawing;
         let ready = pad.ready();
         if changed {
@@ -347,6 +364,13 @@ impl Form {
             ui.strong(self.review.destination());
             if self.paint_panel(ui, retouch) {
                 *action = Some(Action::MattePreview);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if !retouch && self.running.is_none() && action.is_none() {
+                self.stroke_files(ui, action);
+                if self.files.pending() {
+                    return;
+                }
             }
             if self.running.is_some() {
                 ui.label(tl!("Rendering private preview…"));

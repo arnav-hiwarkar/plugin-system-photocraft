@@ -148,6 +148,16 @@ Use **Remove last stroke** or **Clear strokes** to revise. **Preview coverage** 
 - Each preview accepts 1–64 strokes of 1–256 samples each, up to 4,096 dabs per stroke and 33,554,432 total stamp area units. Each dab costs (2 × rounded-up radius + 1)², including clipped dabs. Exceeding a limit rejects the preview.
 - Radius is 0.5–64 document pixels. Spacing is 0.05–2 current radii with a minimum step of 0.25 pixels. Pressure, hardness, flow, pressure size and flow response, tilt offset and flow response, and scatter use 0–1. The pressure curve and each normalized tilt axis use −1–1. The scatter seed is an unsigned 32-bit integer.
 
+### Reuse Stroke paths in a new review
+
+In the desktop Stroke panel, finish drawing or placing dabs before choosing **Save strokes…**. Choose a new local `.pcstrokes` filename and confirm **Write one new file without replacing**. The editor stages and verifies the bytes in the chosen directory. Existing files stay untouched. Choose a local filesystem that supports hard links. Saving leaves the preview and document unchanged. Nothing saves automatically.
+
+In another review, enable the same package for the desired target. Choose **Load strokes…**, pick one local file and confirm **Read this file once**. Both the package ID and SHA-256 must match. The canvas dimensions and the complete 8-bit selection coverage must also match, including feathering. The file contains a BLAKE3 fingerprint of that coverage. It contains no layer pixels, masks, brush controls, file paths or permissions. Treat it as private drawing data.
+
+Compare the current and incoming stroke and sample counts. Cancel to keep the current paths or choose **Replace current strokes**. **Undo stroke load** restores the previous set until you edit the paths or replace them again. Replacing or restoring paths clears the staged preview. Check the current brush settings and preview coverage again before applying. Only Apply changes the mask and adds a document undo step. File access is separate from enabling the package and unavailable to automation and Retouch.
+
+Version 1 uses little-endian binary data up to 352 KiB, with 1–64 ordered strokes of 1–256 samples each. Positions are document pixels from the top left, increasing right and down through the canvas edges. Each sample preserves 32-bit floating-point coordinates and optional pressure (0–1) and tilt (two axes, −1–1), including absent channels. Required channels must be present. The usual preview limits still apply.
+
 ### Controls shared by Stroke and Retouch
 
 After enabling, adjust **Radius** (0.5–64 px), **Hardness** (edge firmness) and **Flow** (paint per dab). Click a value to type it. The guide ring shows the base radius before pressure, tilt or scatter. Changes replay every stroke. **Reset to package defaults** restores the initial controls and keeps the paths. **Remove last stroke** undoes one path locally. **Clear strokes** removes all paths. Neither edits document history.
