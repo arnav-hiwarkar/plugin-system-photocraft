@@ -3,6 +3,8 @@ pub mod art;
 pub mod card;
 pub mod fusion;
 pub mod guides;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod inspection;
 pub mod matte;
 pub mod mix;
 mod native_optics;
