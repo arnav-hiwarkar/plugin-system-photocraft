@@ -18,7 +18,7 @@ Use **CleanSlate** to find problems without changing your document. You can star
 
 The check includes up to 4,096 layers and groups with up to 4 MiB of names in total. Exceeding either limit stops the check without a partial report. Long names appear with an ellipsis in the dialog. The check uses the full names.
 
-Inspection reads no image pixels, file paths or thumbnails. It writes no report and adds no undo step. Changing the document, selection or package ends the review. PhotoCraft does not keep checking in the background.
+Inspection reads no image pixels, file paths or thumbnails. It writes no report and adds no undo step. Automated input hides the package review, including private names and findings. Changing the document, selection or package ends the review. PhotoCraft does not keep checking in the background.
 
 ## Browse a local folder on desktop
 
@@ -78,6 +78,14 @@ Select the original pattern layer and open **Filter → Plugins → Plugin Packa
 To update the unlocked original, choose **Locate original .craftplugin…**. Cancel to leave the result alone. If the file is missing or its ID, version or contents differ, try the original file again. An exact match opens the saved settings with regeneration selected and access still off. You can also open the package through the local library and choose **Regenerate this layer and its four saved channels** to load the saved values. Otherwise Apply creates a new layer. Review the settings, adjust the seed, relief or tile size, check the replacement destination and enable it. **Preview pattern** checks the stored pixels locally, including transparent colors and pixels outside the canvas. The preview shows the generated planes before layer effects, opacity and masks. **Apply** replaces the five planes and settings together. The layer keeps its position in the stack, name, masks and appearance settings. Channel overlays stay in place. Undo restores all five planes and the prior recipe together.
 
 Painted or moved pixels, missing, renamed, reordered or ambiguous channels, a changed canvas size, color space or depth, and a copied layer with a new ID prevent regeneration. Missing or unsupported settings leave ordinary editable pixels. Create a new pattern to keep those edits. Changes never propagate automatically.
+
+### Update one saved Pattern to a newer version
+
+1. Select the original unlocked layer and open **Filter → Plugins → Plugin Package…**. Choose **Choose newer Pattern version…** and pick one local `.craftplugin` file. **Locate original** still requires the exact original file. Opening a document or browsing a newer package never upgrades your work.
+2. Compare **Saved Pattern** and **Proposed update**. Check both versions and SHA-256 digests against a source you trust. A matching ID alone cannot establish who made a package. PhotoCraft accepts only a newer Pattern with the same ID and supported schema. A repack at the same version, a downgrade or another kind of tool cannot update the layer.
+3. Review **Changed settings**. Tile size, seed and relief start at your saved values. The new package supplies the colors, cells, detail, threshold and feather. Changing a control clears your confirmation.
+4. Check the destination, select **Update this layer and its four channels to the version shown**, then choose **Enable this update** and **Preview update**. PhotoCraft checks the five saved outputs for edits and renders **Before** and **After** with the document’s masks, opacity and surrounding layers. The composite preview supports up to 512 layers and 268,435,456 canvas pixels multiplied by layer count.
+5. Return to **After** and choose **Apply**, or **Disable and discard preview** to keep the original. Apply replaces the color layer’s pixels, height, three normal channels and saved recipe together. One **Undo** restores their previous contents, version and digest. If the file or target changes, choose the package again and review it from the beginning.
 
 ## Paint a tone and texture correction
 

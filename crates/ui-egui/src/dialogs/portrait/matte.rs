@@ -169,11 +169,22 @@ impl Form {
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+        let update = self.review.pattern_update();
+        if let Some(saved) = &update {
+            let (id, [a, b, c], digest) = saved.package();
+            ui.heading(tl!("Saved Pattern"));
+            ui.label(format!("{id} · {a}.{b}.{c}"));
+            ui.monospace(format!("SHA-256 {digest}"));
+            ui.label(saved.description());
+            ui.separator();
+            ui.heading(tl!("Proposed update"));
+            ui.label(tl!("Keeps your tile size, seed and relief unless you edit them. Colors, cells, detail, threshold and feather come from the newer version. PhotoCraft renders the whole document privately for comparison."));
+        }
         let offer = self.review.package();
         let [a, b, c] = offer.status.version;
         ui.heading(&offer.tool.title);
         ui.label(format!("{} · {a}.{b}.{c}", offer.status.id));
-        ui.monospace(&offer.status.digest);
+        ui.monospace(format!("SHA-256 {}", offer.status.digest));
         let sources = self.review.alpha_choices();
         let develop = sources.is_some();
         if (!self.review.is_curves() || develop) && !self.review.regenerating_pattern() {
@@ -183,6 +194,17 @@ impl Form {
             ui.label(tl!("Package defaults"));
         }
         ui.label(self.review.settings());
+        if update.is_some() {
+            let changes = self.review.pattern_changes();
+            if changes.is_empty() {
+                ui.label(tl!("Settings unchanged. Apply still replaces the saved package version and digest."));
+            } else {
+                ui.strong(tl!("Changed settings · saved → proposed"));
+                for change in changes {
+                    ui.label(change);
+                }
+            }
+        }
         let retouch = self.review.is_retouch();
         let pattern = self.review.pattern_period();
         let matching = self.review.match_references().next().is_some();
@@ -306,9 +328,17 @@ impl Form {
         if self.enabled.is_none() {
             ui.strong(tl!("Off"));
             ui.add_enabled_ui(!matching || self.reference.is_some(), |ui| {
-                ui.checkbox(&mut self.chosen, self.review.destination());
+                if update.is_some() {
+                    ui.label(self.review.destination());
+                    ui.checkbox(&mut self.chosen, tl!("Update this layer and its four channels to the version shown"));
+                } else {
+                    ui.checkbox(&mut self.chosen, self.review.destination());
+                }
             });
-            if ui.add_enabled(self.chosen, egui::Button::new(tl!("Enable for this target"))).clicked() {
+            if ui
+                .add_enabled(self.chosen, egui::Button::new(if update.is_some() { tl!("Enable this update") } else { tl!("Enable for this target") }))
+                .clicked()
+            {
                 *action = Some(Action::MatteEnable);
             }
         } else {
@@ -329,6 +359,8 @@ impl Form {
                         tl!("Preview filtered layer")
                     } else if self.review.is_curves() || self.review.is_finish() {
                         tl!("Preview color and mask")
+                    } else if update.is_some() {
+                        tl!("Preview update")
                     } else if pattern.is_some() {
                         tl!("Preview pattern")
                     } else if retouch {
@@ -361,7 +393,13 @@ impl Form {
                     ui.label(proposal);
                     ui.label(tl!("Confidence reflects sample coverage and channel spread. Check the color match visually."));
                 }
-                let caption = ui.label(if self.comparison.view == View::Before {
+                let caption = ui.label(if update.is_some() {
+                    if self.comparison.view == View::Before {
+                        tl!("Current document composite · return to After to apply.")
+                    } else {
+                        tl!("Updated document composite · Apply replaces all five planes and saves the new version. Undo restores the original.")
+                    }
+                } else if self.comparison.view == View::Before {
                     if retouch { tl!("Original selected pixels · return to After to apply.") } else { tl!("Original raw mask · a new mask starts black. Return to After to apply.") }
                 } else if self.comparison.view == View::Coverage {
                     tl!("Correction weight including selection · return to After to apply.")

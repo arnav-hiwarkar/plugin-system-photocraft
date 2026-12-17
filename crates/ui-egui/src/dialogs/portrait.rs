@@ -56,6 +56,8 @@ enum Action {
     #[cfg(not(target_arch = "wasm32"))]
     LocatePattern,
     #[cfg(not(target_arch = "wasm32"))]
+    UpdatePattern,
+    #[cfg(not(target_arch = "wasm32"))]
     ChooseFolder,
     #[cfg(not(target_arch = "wasm32"))]
     ReviewEntry(Box<library::Entry>),
@@ -421,6 +423,9 @@ impl Portrait {
                 ui.label(tl!("No original selected. Choose the exact file to review saved settings. Preview checks for edits before replacement."));
                 if ui.button(tl!("Locate original .craftplugin…")).clicked() {
                     self.action = Some(Action::LocatePattern);
+                }
+                if ui.button(tl!("Choose newer Pattern version…")).clicked() {
+                    self.action = Some(Action::UpdatePattern);
                 }
             }
         }
@@ -1328,7 +1333,7 @@ impl Portrait {
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Action::Choose | Action::LocatePattern | Action::ChooseFolder | Action::Place(_) | Action::Art(_) => return Ok(()),
+            Action::Choose | Action::LocatePattern | Action::UpdatePattern | Action::ChooseFolder | Action::Place(_) | Action::Art(_) => return Ok(()),
             #[cfg(not(target_arch = "wasm32"))]
             Action::ReviewEntry(entry) => {
                 self.open_package(session, |s| s.import_package_entry(&entry))?;
@@ -1835,10 +1840,11 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if matches!(action, Action::Choose | Action::LocatePattern | Action::ChooseFolder) {
+    if matches!(action, Action::Choose | Action::LocatePattern | Action::UpdatePattern | Action::ChooseFolder) {
         use craft::host::{PickKind, PickRequest, Picked};
         let folder = matches!(action, Action::ChooseFolder);
-        let recovery = if matches!(action, Action::LocatePattern) {
+        let update = matches!(action, Action::UpdatePattern);
+        let recovery = if update || matches!(action, Action::LocatePattern) {
             let Some(Ok(saved)) = &dialog.pattern else { return };
             Some(saved.clone())
         } else {
@@ -1860,16 +1866,24 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 && app.framework.dialogs.open_serial(dialog_id("photocraft.portrait")) == Some(serial)
         };
         if let Err(e) = app.ask_owned_file(request, current, move |app, picked| {
+            if automated_review(app, app.ctx()) {
+                return Err(tl!("Choose the package directly in the editor.").into());
+            }
             let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>() else { return Ok(json!(null)) };
             let Picked::Paths(paths) = picked else { return Err(tl!("Choose a local file or folder.").into()) };
             let [path] = paths.as_slice() else { return Err(tl!("Choose one file or folder.").into()) };
             if folder {
                 dialog.library.start(path.clone())?;
             } else if let Some(saved) = recovery {
-                let message = match saved.locate(&mut app.session, path) {
+                let result = if update { saved.choose_update(&mut app.session, path) } else { saved.locate(&mut app.session, path) };
+                let message = match result {
                     Ok(review) => {
                         dialog.matte = Some(matte::Form::new(review));
-                        tl!("Original pattern found. Review saved settings before enabling.").to_string()
+                        if update {
+                            tl!("Update is off. Compare both versions before enabling.").to_string()
+                        } else {
+                            tl!("Original pattern found. Review saved settings before enabling.").to_string()
+                        }
                     }
                     Err(error) => {
                         dialog.error = Some(error.clone());
@@ -1980,8 +1994,8 @@ mod tests {
         open(&mut app).unwrap();
         let dialog = app.framework.dialogs.get_mut::<Portrait>().unwrap();
         dialog.pattern = Some(Err("Private layer label".into()));
-        let mut h = Harness::builder().build_ui_state(
-            |ui, app| {
+        let mut h = Harness::builder().with_context(app.ctx().clone()).with_size(vec2(1440., 1000.)).build_ui_state(
+            |ui, app: &mut Box<PhotocraftApp>| {
                 dismiss_stale(app, ui.ctx());
                 let dialog = app.framework.dialogs.get_mut::<Portrait>().unwrap();
                 let _ = dialog.show(ui, &Default::default());
