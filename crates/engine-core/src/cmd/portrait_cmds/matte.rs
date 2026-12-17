@@ -564,7 +564,7 @@ impl MatteJob {
                     *value = if amount == 0. { old } else { old + (1. - old) * amount };
                 }
             }
-            surface.write_region(band, &out);
+            surface.try_write_region(band, &out).map_err(|_| "Cannot stage the editable mask or selection.")?;
             // Inspect the actual quantized edit, including the empty-selection convention.
             let stored = read(&surface)?;
             let old = if load { selection } else { mask };
