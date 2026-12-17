@@ -1361,6 +1361,23 @@ mod tests {
         assert_eq!(reopened.layer(id).unwrap().mask.as_ref().unwrap(), mask(&s));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn changing_the_destination_folder_expires_stroke_write_confirmation() {
+        let root = tempfile::tempdir().unwrap();
+        let picked = root.path().join("picked");
+        std::fs::create_dir(&picked).unwrap();
+        let file = picked.join("lines.pcstrokes");
+        let mut s = planes();
+        s.import_plugin_for_review(&stroke_package()).unwrap();
+        let review = s.review_matte().unwrap().unwrap().enable(&s).unwrap();
+        let destination = craft_plugin_review::output::Destination::capture(&file).unwrap();
+        std::fs::rename(&picked, root.path().join("old")).unwrap();
+        std::fs::create_dir(&picked).unwrap();
+        assert!(review.save_strokes_to(&s, &destination, &[vec![pen()]]).is_err());
+        assert!(!file.exists());
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn stroke_file_approval_never_outlives_a_changed_package() {

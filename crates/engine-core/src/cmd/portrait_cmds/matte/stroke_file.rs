@@ -1,6 +1,6 @@
 //! Desktop Stroke review only. A file carries samples, never a preview or approval.
 use super::{EnabledMatte, PenSample, Recipe, Rect, Session, spill};
-use craft_plugin_review::output::StagedFile;
+use craft_plugin_review::output::Destination;
 use std::{fs, io::Read, path::Path};
 
 const LIMIT: u64 = 352 * 1024;
@@ -58,8 +58,13 @@ impl EnabledMatte {
 
     /// Host only, following a separate one-file write confirmation in the desktop panel.
     pub fn save_strokes(&self, s: &Session, path: &Path, strokes: &[Vec<PenSample>]) -> Result<(), String> {
+        self.save_strokes_to(s, &Destination::capture(path)?, strokes)
+    }
+
+    /// The desktop picker retains the original folder identity across the confirmation prompt.
+    pub fn save_strokes_to(&self, s: &Session, destination: &Destination, strokes: &[Vec<PenSample>]) -> Result<(), String> {
         let bytes = self.stroke_format(s)?.encode(strokes)?;
-        let stage = StagedFile::prepare(path, &bytes, || self.check(s))?;
+        let stage = destination.stage(&bytes, || self.check(s))?;
         self.check_stroke_source(s)?;
         stage.publish()
     }

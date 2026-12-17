@@ -2,6 +2,7 @@
 use super::super::{PhotocraftApp, Portrait, automated_review, dialog_id};
 use super::{Action, Form, PenSample, Politeness, announce};
 use craft::host::{PickKind, PickRequest, Picked};
+use photocraft_engine::portrait_cmds::StrokeDestination;
 use std::{path::PathBuf, sync::Arc};
 
 type Paths = Vec<Vec<PenSample>>;
@@ -14,7 +15,7 @@ pub(in crate::dialogs::portrait) enum Request {
 
 enum Pending {
     Read(PathBuf),
-    Write(PathBuf),
+    Write(StrokeDestination),
     Replace(Paths),
 }
 
@@ -78,7 +79,7 @@ impl Form {
         if let Some(pending) = &files.pending {
             let label = match pending {
                 Pending::Write(path) => {
-                    ui.monospace(path.display().to_string());
+                    ui.monospace(path.path().display().to_string());
                     tl!("Write one new file without replacing")
                 }
                 Pending::Read(path) => {
@@ -153,14 +154,14 @@ pub(in crate::dialogs::portrait) fn request(app: &mut PhotocraftApp, ctx: &egui:
                     _ => return Err(tl!("Choose one local file.").into()),
                 };
                 form.files.reset();
-                form.files.pending = Some(if save { Pending::Write(path) } else { Pending::Read(path) });
+                form.files.pending = Some(if save { Pending::Write(StrokeDestination::capture(&path)?) } else { Pending::Read(path) });
                 announce(app.ctx(), tl!("Confirm access to the selected stroke file.").to_string(), Politeness::Polite);
                 Ok(serde_json::Value::Null)
             })?;
             return Ok(());
         }
         (Request::Confirm(_), Some(Pending::Write(path))) if pad.ready() => {
-            tool.save_strokes(&app.session, &path, &pad.strokes)?;
+            tool.save_strokes_to(&app.session, &path, &pad.strokes)?;
             tl!("Stroke file saved.").to_string()
         }
         (Request::Confirm(_), Some(Pending::Read(path))) => {
@@ -227,7 +228,8 @@ mod tests {
         assert!(files.begin(&Request::Choose(PickKind::Open)).unwrap().is_none());
         assert!(first.upgrade().is_some());
         files.reset();
-        files.pending = Some(Pending::Write(PathBuf::from("drawing.pcstrokes")));
+        let folder = tempfile::tempdir().unwrap();
+        files.pending = Some(Pending::Write(StrokeDestination::capture(&folder.path().join("drawing.pcstrokes")).unwrap()));
         assert!(files.begin(&save).is_err());
         assert!(first.upgrade().is_none());
         assert!(files.begin(&Request::Confirm(first)).is_err());
@@ -242,7 +244,8 @@ mod tests {
         let picker = Arc::downgrade(&files.decision);
         files.reset();
         assert!(picker.upgrade().is_none());
-        let path = PathBuf::from("local.pcstrokes");
+        let folder = tempfile::tempdir().unwrap();
+        let path = StrokeDestination::capture(&folder.path().join("local.pcstrokes")).unwrap();
         files.pending = Some(Pending::Write(path.clone()));
         let confirmation = Arc::downgrade(&files.decision);
         assert!(files.current(&confirmation));
