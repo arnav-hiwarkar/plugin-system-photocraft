@@ -20,7 +20,7 @@ use craft_plugin_lab::{
     portrait::{Output as ColorOutput, Pass, Selection},
 };
 use craft_plugin_review::{Adapter, BoundProgram, Cancellation, Grant, Offer, reference::Reference};
-pub use craft_plugin_review::{Control, PreviewTask, Settings, control_panel, control_widget, preference_panel};
+pub use craft_plugin_review::{Control, PreviewTask, Settings, color_panel, control_panel, control_widget, preference_panel};
 #[cfg(not(target_arch = "wasm32"))]
 pub use craft_plugin_review::{
     library, library_panel,

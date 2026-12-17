@@ -697,13 +697,7 @@ impl Portrait {
                             }
                         });
                     }
-                    self.edited |= enabled.package().edit_srgb(&mut self.values, |label, rgb| {
-                        ui.horizontal(|ui| {
-                            let name = ui.label(label);
-                            ui.color_edit_button_srgb(rgb).labelled_by(name.id).changed()
-                        })
-                        .inner
-                    });
+                    self.edited |= photocraft_engine::portrait_cmds::color_panel!(ui, enabled.package(), &mut self.values);
                     let status = &enabled.package().status;
                     let controls: &[Control] = enabled.package_controls();
                     let values: &mut [f32] = &mut self.values;
