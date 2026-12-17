@@ -6,6 +6,14 @@ Saved smart filters retain their recorded parameters. Trying to render or edit a
 
 The engine accepts package bytes through `Session::import_plugin_for_review`. Use `compare_plugin_receipt` to compare a test line, `plugin_review_status` to read the result and `clear_plugin_review` to discard it. Review belongs to one session. Even a match leaves the package off.
 
+## Browse a local folder on desktop
+
+Open **Filter → Plugins → Plugin Package…** with a selection or template variables. Choose a folder in the local library, or use **Choose .craftplugin…** to open one file directly. The library scans only the folder you choose. Canceling the folder picker keeps the previous list. Closing the dialog ends the scan.
+
+Use Tab and Shift+Tab to move between search, favorites and the package controls. Press Space on a focused button to activate it. Search or mark favorites while packages are Off. Check any conflict or compatibility message. Refresh after changing files. Browsing grants no access to the document.
+
+Review a selection package or a card. PhotoCraft reopens the file and checks its digest before showing the permissions and available targets. **Back to packages** leaves a selection review. For a card or an enabled selection, use **Disable and discard preview** to return to the list. A replacement attempt discards the old preview and consent even if the file is missing or has changed. Enable the new selection or mapped variables explicitly, preview privately and choose **Apply** for one undoable edit.
+
 ## Package controls
 
 **Filter → Plugins → Plugin Package…** opens the host's review. Enable for the selected target to edit package controls. With **Chromapath**, try the Path curve, the Tint pad and the Finish dial. Search includes headings and hints across all tabs. **Reset visible** restores matching scalar defaults. An author can declare groups, numeric controls and canvases. Only PhotoCraft manages the dialog, target permissions and final edit. Color pickers and brush tools retain their native behavior.

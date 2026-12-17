@@ -5,6 +5,8 @@ use craft::ui::patterns::form_dialogs::FormDialog;
 use photocraft_engine::color_cmds::ColorExt;
 use photocraft_engine::portrait_cmds::{Control, Enabled, Parity, Preview, PreviewBackend, PreviewTask, ReferencePreview, Review, Settings};
 use photocraft_engine::portrait_cmds::{HighlightReview, RangeProof};
+#[cfg(not(target_arch = "wasm32"))]
+use photocraft_engine::portrait_cmds::{library, library_panel};
 use serde_json::json;
 
 use crate::PhotocraftApp;
@@ -19,6 +21,10 @@ enum Action {
     CardPreview,
     #[cfg(not(target_arch = "wasm32"))]
     Choose,
+    #[cfg(not(target_arch = "wasm32"))]
+    ChooseFolder,
+    #[cfg(not(target_arch = "wasm32"))]
+    ReviewEntry(Box<library::Entry>),
     Bundle,
     Diffusion,
     Discard,
@@ -215,6 +221,8 @@ impl RangeView {
 
 #[derive(Default)]
 struct Portrait {
+    #[cfg(not(target_arch = "wasm32"))]
+    library: library::Library,
     card: Option<card::Form>,
     range: RangeView,
     high_depth: bool,
@@ -281,7 +289,33 @@ fn reference_title(slot: usize) -> &'static str {
 
 impl Portrait {
     fn reset(&mut self) {
-        *self = Self { high_depth: self.high_depth, ..Self::default() };
+        *self = Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            library: std::mem::take(&mut self.library),
+            high_depth: self.high_depth,
+            ..Self::default()
+        };
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_package(
+        &mut self,
+        session: &mut photocraft_engine::Session,
+        import: impl FnOnce(&mut photocraft_engine::Session) -> Result<Option<photocraft_engine::portrait_cmds::card::CardReview>, String>,
+    ) -> Result<(), String> {
+        self.reset();
+        let result = import(session).and_then(|card| {
+            if let Some(review) = card {
+                self.card = Some(card::Form::new(review));
+            } else {
+                self.review = Some(session.review_portrait()?);
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            session.clear_plugin_review();
+        }
+        result
     }
 
     fn imported(&mut self, review: Result<Review, String>) {
@@ -330,6 +364,19 @@ impl Portrait {
                 ui.label(tl!("Choose an optical Grade for 16-bit or float RGB. Diffusion adds warm light around highlights."));
             } else if self.review.is_none() {
                 ui.label(tl!("Diffusion softens highlights. Portrait adjusts detail, Mend repairs painted areas and Grade changes color."));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.review.is_none() {
+                use library::{Host, Route};
+                ui.separator();
+                if let Some(action) = library_panel!(ui, &mut self.library, Host::PhotoCraft, &[Route::Selection, Route::Card]) {
+                    self.action = Some(match action {
+                        library::Action::ChooseFolder => Action::ChooseFolder,
+                        library::Action::Review(entry) => Action::ReviewEntry(Box::new(entry)),
+                    });
+                }
+            } else if ui.button(tl!("Back to packages")).clicked() {
+                self.action = Some(Action::Discard);
             }
             if let Some(review) = &self.review {
                 let offer = review.package();
@@ -952,6 +999,9 @@ impl Portrait {
     }
 
     fn ready(&self) -> bool {
+        if self.action.is_some() {
+            return false;
+        }
         if let Some(card) = &self.card {
             return card.ready();
         }
@@ -1054,7 +1104,12 @@ impl Portrait {
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Action::Choose => return Ok(()),
+            Action::Choose | Action::ChooseFolder => return Ok(()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::ReviewEntry(entry) => {
+                self.open_package(session, |s| s.import_package_entry(&entry))?;
+                announce(ctx, tl!("Package off. Review permissions before enabling.").to_string(), Politeness::Polite);
+            }
             Action::Diffusion => self.imported(session.import_bundled_diffusion()),
             Action::Discard => {
                 session.clear_plugin_review();
@@ -1261,6 +1316,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 }
             }
         }
+        app.session.clear_plugin_review();
         ctx.request_repaint();
         return;
     }
@@ -1340,24 +1396,31 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     ctx.request_repaint();
     #[cfg(not(target_arch = "wasm32"))]
-    if matches!(action, Action::Choose) {
+    if matches!(action, Action::Choose | Action::ChooseFolder) {
         use craft::host::{PickKind, PickRequest, Picked};
-        dialog.reset();
-        app.session.clear_plugin_review();
+        let folder = matches!(action, Action::ChooseFolder);
+        if !folder {
+            dialog.reset();
+            app.session.clear_plugin_review();
+        }
         let Some(serial) = app.framework.dialogs.open_serial(dialog_id("photocraft.portrait")) else { return };
-        let request = PickRequest::new(PickKind::Open, "file").filter("Plugin package", &["craftplugin"]);
+        let request = if folder {
+            PickRequest::folder("plugin-library").title(tl!("Choose a local package folder"))
+        } else {
+            PickRequest::new(PickKind::Open, "file").filter("Plugin package", &["craftplugin"])
+        };
         if let Err(e) = app.ask_file(request, move |app, picked| {
             if app.framework.dialogs.open_serial(dialog_id("photocraft.portrait")) != Some(serial) {
                 return Ok(json!(null));
             }
             let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>() else { return Ok(json!(null)) };
-            let Picked::Paths(paths) = picked else { return Err("Choose a local plugin file.".into()) };
-            let [path] = paths.as_slice() else { return Err("Choose one plugin file.".into()) };
-            dialog.reset();
-            match app.session.import_package_file(path) {
-                Ok(Some(review)) => dialog.card = Some(card::Form::new(review)),
-                Ok(None) => dialog.imported(app.session.review_portrait()),
-                Err(error) => dialog.imported(Err(error)),
+            let Picked::Paths(paths) = picked else { return Err(tl!("Choose a local file or folder.").into()) };
+            let [path] = paths.as_slice() else { return Err(tl!("Choose one file or folder.").into()) };
+            if folder {
+                dialog.library.start(path.clone())?;
+            } else if let Err(error) = dialog.open_package(&mut app.session, |s| s.import_package_file(path)) {
+                dialog.error = Some(error);
+                dialog.reveal = true;
             }
             Ok(json!(null))
         }) {
@@ -1415,6 +1478,37 @@ mod tests {
         assert!(!dialog.ready());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn folder_picker_cancel_keeps_the_library_without_importing() {
+        use super::{Action, PhotocraftApp, Portrait, open, take};
+        use crate::canvas::testing::frame;
+        use craft::host::{PickKind, Picked, ScriptedFiles};
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = Arc::new(ScriptedFiles::answering([Picked::Paths(vec![dir.path().to_owned()]), Picked::Cancelled]));
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services { files: Some(files.clone()), ..Default::default() });
+        app.run("file.new", json!({"width":40,"height":30})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let revision = app.session.active().unwrap().revision;
+        let ctx = app.ctx().clone();
+        open(&mut app).unwrap();
+        frame(&mut app);
+        assert!(files.requests().is_empty());
+        for _ in 0..2 {
+            app.framework.dialogs.get_mut::<Portrait>().unwrap().action = Some(Action::ChooseFolder);
+            take(&mut app, &ctx);
+            frame(&mut app);
+            app.poll_file_dialog();
+            assert_eq!(app.framework.dialogs.get_mut::<Portrait>().unwrap().library.folder(), Some(dir.path()));
+            assert!(app.session.plugin_review_status().is_none());
+            assert_eq!(app.session.active().unwrap().revision, revision);
+        }
+        assert_eq!(files.requests().iter().map(|r| r.kind).collect::<Vec<_>>(), [PickKind::Folder, PickKind::Folder]);
+    }
+
     #[test]
     fn high_depth_package_picker_keeps_review_off_until_keyboard_consent_and_can_discard() {
         use super::{PhotocraftApp, open};
@@ -1434,6 +1528,14 @@ mod tests {
         h.run_steps(3);
         assert!(h.query_by_label("Import bundled Mend").is_none());
         assert!(h.query_by_label("Enable for this selection").is_none());
+        #[cfg(not(target_arch = "wasm32"))]
+        for label in ["Import bundled Diffusion", "Back to packages"] {
+            h.get_by_label(label).focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Space);
+            h.run_steps(3);
+        }
+        assert!(h.state().session.plugin_review_status().is_none());
         for label in ["Import bundled Diffusion", "Enable for this selection", "Disable and discard preview"] {
             h.get_by_label(label).focus();
             h.run_steps(2);

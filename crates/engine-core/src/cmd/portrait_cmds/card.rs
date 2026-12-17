@@ -121,7 +121,20 @@ pub struct CardReview {
 impl Session {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn import_package_file(&mut self, path: &std::path::Path) -> Result<Option<CardReview>, String> {
+        self.clear_plugin_review();
         self.plugin_review.import_file(path)?;
+        self.package_card_review()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn import_package_entry(&mut self, entry: &super::library::Entry) -> Result<Option<CardReview>, String> {
+        self.clear_plugin_review();
+        entry.open(&mut self.plugin_review)?;
+        self.package_card_review()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn package_card_review(&self) -> Result<Option<CardReview>, String> {
         match self.plugin_review.card_offer() {
             Ok(offer) => self.review_card(offer).map(Some),
             Err(_) => Ok(None),
@@ -356,6 +369,28 @@ mod tests {
             assert_eq!(t.text, expected);
         }
         assert_eq!(doc.variables.active, Some(0));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn missing_library_card_cannot_commit_an_earlier_private_preview() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("template.craftplugin");
+        std::fs::write(&path, Card::guest().pack().unwrap()).unwrap();
+        let catalog = super::super::library::Catalog::scan(folder.path(), || false).unwrap();
+        let entry = &catalog.entries[0];
+        let mut s = template();
+        let history = s.active().unwrap().history.past_len();
+        let review = s.import_package_entry(entry).unwrap().unwrap();
+        assert!(!s.plugin_review_status().unwrap().enabled);
+        let mut card = review.enable(&s, 1, 0).unwrap();
+        card.preview(&s, &values()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(s.import_package_entry(entry).is_err());
+        assert!(s.plugin_review_status().is_none());
+        assert!(card.apply(&mut s).is_err());
+        verify(&s.active().unwrap().doc, "Old", true);
+        assert_eq!(s.active().unwrap().history.past_len(), history);
     }
 
     #[test]

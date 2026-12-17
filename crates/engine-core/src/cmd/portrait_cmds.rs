@@ -11,6 +11,8 @@ use craft_plugin_lab::{
 };
 use craft_plugin_review::{Adapter, BoundProgram, Cancellation, Grant, Offer, reference::Reference};
 pub use craft_plugin_review::{Control, PreviewTask, Settings, control_panel, control_widget};
+#[cfg(not(target_arch = "wasm32"))]
+pub use craft_plugin_review::{library, library_panel};
 use photocraft_color::{ColorMode, SampleType};
 use photocraft_doc::{BlendMode, DocId, Layer, LayerContent, LayerId, PixelFormat};
 use photocraft_geom::{Rect, TILE_SIZE, TileCoord};
@@ -1561,6 +1563,30 @@ mod tests {
             }
         }
         sum
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn replaced_library_file_revokes_staged_selection_even_when_replacement_is_valid() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("selection.craftplugin");
+        std::fs::write(&path, Reference::Portrait.bundled()).unwrap();
+        let catalog = library::Catalog::scan(folder.path(), || false).unwrap();
+        let entry = &catalog.entries[0];
+        let mut s = session(8);
+        s.execute("select.all", json!({})).unwrap();
+        let before = pixels(&s);
+        let history = s.active().unwrap().history.past_len();
+        assert!(s.import_package_entry(entry).unwrap().is_none());
+        assert!(!s.plugin_review_status().unwrap().enabled);
+        let mut enabled = s.review_portrait().unwrap().enable(&s).unwrap();
+        enabled.preview(&s, &json!({"detail":10})).unwrap();
+        std::fs::write(path, Reference::Grade.bundled()).unwrap();
+        assert!(s.import_package_entry(entry).is_err());
+        assert!(s.plugin_review_status().is_none());
+        assert!(enabled.apply(&mut s).is_err());
+        assert_eq!(pixels(&s), before);
+        assert_eq!(s.active().unwrap().history.past_len(), history);
     }
 
     #[test]
