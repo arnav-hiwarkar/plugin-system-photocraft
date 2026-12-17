@@ -33,7 +33,7 @@ enum Recipe {
     Curves(Vec<(String, Curves)>, Option<Box<develop::Plan>>),
     Match(craft_plugin_review::field::matching::Transfer, Option<LayerId>),
     Filter(Filter),
-    Pattern(Pattern, [u32; 2]),
+    Pattern(Pattern, [u32; 2], Option<Box<pattern::Saved>>),
     Retouch(Retouch, Rect),
     Matte(Matte, Option<NewChannel>),
     Stroke(BrushSpec, StrokeStyle),
@@ -121,7 +121,7 @@ impl Scope {
             {
                 return Err("Choose a layer with an existing pixel mask.".into());
             }
-        } else if let Recipe::Pattern(_, period) = recipe {
+        } else if let Recipe::Pattern(_, period, _) = recipe {
             pattern::check(s, &target, *period)?;
         } else if let Recipe::Curves(_, Some(plan)) = recipe {
             plan.check(&d.doc)?;
@@ -150,7 +150,7 @@ impl Scope {
             None
         };
         Ok(Self {
-            composite: matches!(recipe, Recipe::Curves(..) | Recipe::Match(..)).then(|| Composite(Arc::downgrade(&d.doc))),
+            composite: matches!(recipe, Recipe::Curves(..) | Recipe::Match(..) | Recipe::Pattern(..)).then(|| Composite(Arc::downgrade(&d.doc))),
             display,
             active: s.active_generation(),
             selected: d.selected_layers().to_vec(),
@@ -167,6 +167,7 @@ impl Scope {
 
 pub struct MatteReview {
     offer: ToolOffer,
+    saved_pattern: Option<Result<Box<pattern::Saved>, String>>,
     references: Vec<(LayerId, u64, String)>,
     scope: Scope,
 }
@@ -192,7 +193,7 @@ impl Session {
             Command::Filter(f) => Recipe::Filter(*f),
             Command::Pattern(p) => {
                 let size = self.active().ok_or("Document closed.")?.doc.size;
-                Recipe::Pattern(p.clone(), [size.width, size.height])
+                Recipe::Pattern(p.clone(), [size.width, size.height], None)
             }
             Command::Retouch(r) => {
                 let doc = &self.active().ok_or("Document closed.")?.doc;
@@ -229,7 +230,9 @@ impl Session {
         } else {
             Vec::new()
         };
-        Ok(Some(MatteReview { offer, scope, references }))
+        let mut review = MatteReview { offer, scope, references, saved_pattern: None };
+        review.saved_pattern = pattern::Saved::candidate(&review);
+        Ok(Some(review))
     }
 }
 
@@ -239,10 +242,10 @@ impl MatteReview {
         [bounds.width(), bounds.height()]
     }
     pub fn pattern_period(&self) -> Option<[u32; 2]> {
-        if let Recipe::Pattern(_, period) = self.scope.recipe { Some(period) } else { None }
+        if let Recipe::Pattern(_, period, _) = self.scope.recipe { Some(period) } else { None }
     }
     pub fn set_pattern_period(&mut self, value: [u32; 2]) -> Result<(), String> {
-        let Recipe::Pattern(_, period) = &mut self.scope.recipe else { return Err("Choose a pattern package.".into()) };
+        let Recipe::Pattern(_, period, _) = &mut self.scope.recipe else { return Err("Choose a pattern package.".into()) };
         pattern::validate_period(self.scope.target.bounds, value)?;
         *period = value;
         Ok(())
@@ -272,11 +275,14 @@ impl MatteReview {
         let t = &s.target;
         let channel_label;
         let dest: &str = match &s.recipe {
-            Recipe::Pattern(_, [w, h]) => {
+            Recipe::Pattern(_, [w, h], saved) => {
+                let action = if let Some(saved) = saved {
+                    format!("Regenerate RGBA pixels on {} #{} and replace data channels {}–{}", s.layer, t.layer.0, saved.first + 1, saved.first + 4)
+                } else {
+                    format!("Add a full-canvas RGBA layer above {} #{} and four data channels", s.layer, t.layer.0)
+                };
                 return format!(
-                    "Add a full-canvas RGBA layer above {} #{} and four data channels · {} #{} · revision {} · {} × {} · tile {w} × {h} px · {:?} {:?}",
-                    s.layer,
-                    t.layer.0,
+                    "{action} · {} #{} · revision {} · {} × {} · tile {w} × {h} px · {:?} {:?}",
                     s.document,
                     t.doc.0,
                     t.revision,
@@ -345,7 +351,7 @@ impl MatteReview {
                 return list;
             }
             Recipe::Filter(f) => return native::settings(*f),
-            Recipe::Pattern(p, _) => {
+            Recipe::Pattern(p, ..) => {
                 return format!(
                     "Straight linear sRGB + alpha · low {:?} · high {:?} · seed {} · cells {} × {} · detail {} · threshold {} · feather {} · relief {}",
                     p.low_linear_srgba, p.high_linear_srgba, p.seed, p.cells[0], p.cells[1], p.detail, p.threshold, p.feather, p.relief
@@ -588,7 +594,7 @@ impl EnabledMatte {
             Output::Pattern(material) => {
                 material.check(scope.target.bounds).map_err(super::refuse)?;
                 self.grant.finish(&s.plugin_review, &scope, &result.ticket).map_err(super::refuse)?;
-                material.apply(s, id)
+                material.apply(s, &scope)
             }
             Output::Correction { correction, surface, area } => {
                 let doc = &s.active().ok_or(crate::EngineError::NoDocument)?.doc;
@@ -679,7 +685,10 @@ impl MatteJob {
                 let (layers, size, rgba, proposal) = native::render(&self, cancelled)?;
                 return Ok(MatteResult { output: Output::Layers(layers, proposal), size, rgba, stop: self.stop, ticket: self.ticket });
             }
-            Recipe::Pattern(p, period) => {
+            Recipe::Pattern(p, period, saved) => {
+                if let Some(saved) = saved {
+                    saved.verify(&self.scope, &cancelled)?;
+                }
                 let (material, size, rgba) = pattern::render(p, *period, &self.scope, self.display.as_deref(), cancelled)?;
                 return Ok(MatteResult { output: Output::Pattern(Box::new(material)), size, rgba, stop: self.stop, ticket: self.ticket });
             }

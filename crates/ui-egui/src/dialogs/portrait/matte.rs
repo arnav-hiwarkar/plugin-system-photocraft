@@ -72,7 +72,7 @@ impl Form {
         ui.monospace(&offer.status.digest);
         let sources = self.review.alpha_choices();
         let develop = sources.is_some();
-        if !self.review.is_curves() || develop {
+        if (!self.review.is_curves() || develop) && !self.review.regenerating_pattern() {
             ui.label(offer.tool.command.permission());
         }
         ui.label(self.review.settings());
@@ -122,11 +122,47 @@ impl Form {
         } else if self.review.is_filter() {
             ui.label(tl!("Read selection coverage and fully selected pixels only. Partial selection and gaps stay transparent. One undo removes the new layer. Hide the source to inspect transparency."));
         } else if let Some(mut period) = pattern {
-            ui.label(tl!(
-                "Generate across the whole canvas, ignoring selections. No source pixels are read. One undo removes the RGBA layer and four saved channels."
-            ));
+            if self.enabled.is_none()
+                && let Some(available) = self.review.pattern_regeneration_available()
+            {
+                match available {
+                    Ok(()) => {
+                        let mut regenerate = self.review.regenerating_pattern();
+                        if ui.checkbox(&mut regenerate, tl!("Regenerate this layer and its four saved channels")).changed() {
+                            self.chosen = false;
+                            if let Err(error) = self.review.set_pattern_regeneration(regenerate) {
+                                ui.label(error);
+                            }
+                            ui.ctx().request_repaint();
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        ui.label(error);
+                    }
+                }
+            }
+            if self.review.regenerating_pattern() {
+                ui.label(tl!(
+                    "Preview checks all five outputs for edits. Apply replaces their pixels in one undo step. Masks and layer settings stay unchanged."
+                ));
+            } else {
+                ui.label(tl!("Generate across the whole canvas, ignoring selections. One undo removes the RGBA layer and four saved channels."));
+            }
             ui.label(tl!("Height is linear from 0 to 1. Tile normals point right, down and out along +X, +Y and +Z. Each channel stores (component + 1) / 2."));
             if self.enabled.is_none() {
+                if let Some((mut seed, mut relief)) = self.review.pattern_controls() {
+                    let seed_label = ui.label(tl!("Seed"));
+                    let seed_edit = ui.add(egui::DragValue::new(&mut seed)).labelled_by(seed_label.id);
+                    let relief_edit = ui.add(egui::Slider::new(&mut relief, 0.0..=1.0).text(tl!("Relief")));
+                    if seed_edit.changed() || relief_edit.changed() {
+                        self.chosen = false;
+                        if let Err(error) = self.review.set_pattern_controls(seed, relief) {
+                            ui.label(error);
+                            return;
+                        }
+                    }
+                }
                 let [width, height] = self.review.canvas_size();
                 let x = ui.add(egui::Slider::new(&mut period[0], 1..=width).text(tl!("Tile width")).suffix(" px"));
                 let y = ui.add(egui::Slider::new(&mut period[1], 1..=height).text(tl!("Tile height")).suffix(" px"));

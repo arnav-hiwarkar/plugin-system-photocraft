@@ -4,7 +4,9 @@ use crate::color_cmds::ColorExt;
 use craft_cms::{Builtin, Intent, Transform};
 use craft_plugin_review::field::pattern::Texel;
 use photocraft_color::convert::linear_to_srgb;
-use photocraft_doc::{AlphaChannel, Layer, LayerContent, LayerId};
+use photocraft_doc::{AlphaChannel, Layer, LayerContent};
+mod saved;
+pub(super) use saved::Saved;
 use serde_json::json;
 
 pub(super) fn validate_period(bounds: Rect, [x, y]: [u32; 2]) -> Result<(), String> {
@@ -31,6 +33,7 @@ pub(super) fn check(s: &Session, target: &Target, period: [u32; 2]) -> Result<()
 }
 
 pub(super) struct Material {
+    outputs: [u8; 32],
     color: Surface,
     data: [Surface; 4],
 }
@@ -41,14 +44,34 @@ impl Material {
         self.data.iter().try_for_each(|plane| plane.region_health(bounds))
     }
 
-    pub(super) fn apply(self, s: &mut Session, above: LayerId) -> crate::Result<serde_json::Value> {
+    pub(super) fn apply(self, s: &mut Session, scope: &Scope) -> crate::Result<serde_json::Value> {
+        use super::super::refuse;
+        let status = s.plugin_review_status().ok_or_else(|| refuse("Package removed."))?;
+        let target = scope.target.layer;
         s.edit("Seamless pattern", move |doc, active| {
-            let layer = Layer::new("Seamless pattern", LayerContent::Raster(self.color));
-            let id = doc.insert_above(Some(above), layer);
-            let first = doc.channels.len();
-            for (plane, label) in self.data.into_iter().zip(["Height", "Normal X right", "Normal Y down", "Normal Z out"]) {
-                doc.channels.push(AlphaChannel::new(format!("Pattern #{} · {label}", id.0), plane));
-            }
+            let (id, first) = if let super::Recipe::Pattern(_, _, Some(saved)) = &scope.recipe {
+                let first = saved.first;
+                let packet = Saved::packet(scope, status, target, first, self.outputs).map_err(refuse)?;
+                if doc.channels.get(first..).is_none_or(|tail| tail.len() < 4) {
+                    return Err(refuse("Missing pattern channels."));
+                }
+                let layer = doc.layer_mut(target).ok_or(crate::EngineError::NoLayer(target))?;
+                layer.content = LayerContent::Raster(self.color);
+                layer.xmp = Some(packet);
+                for (channel, plane) in doc.channels.iter_mut().skip(first).zip(self.data) {
+                    channel.surface = plane;
+                }
+                (target, first)
+            } else {
+                let mut layer = Layer::new("Seamless pattern", LayerContent::Raster(self.color));
+                let first = doc.channels.len();
+                layer.xmp = Some(Saved::packet(scope, status, layer.id, first, self.outputs).map_err(refuse)?);
+                let id = doc.insert_above(Some(target), layer);
+                for (plane, label) in self.data.into_iter().zip(saved::LABELS) {
+                    doc.channels.push(AlphaChannel::new(saved::name(id, label), plane));
+                }
+                (id, first)
+            };
             *active = Some(id);
             Ok(json!({"layer":id.0,"height":first,"normal":[first+1,first+2,first+3]}))
         })
@@ -66,6 +89,7 @@ pub(super) fn render(
     let (w, h) = (bounds.width() as usize, bounds.height() as usize);
     let depth = scope.target.format.sample;
     let mut material = Material {
+        outputs: [0; 32],
         color: Surface::new(PixelFormat::RGBA8.with_sample(depth)),
         data: std::array::from_fn(|_| Surface::new(PixelFormat::GRAY8.with_sample(depth))),
     };
@@ -138,6 +162,7 @@ pub(super) fn render(
     for (dest, src) in preview.chunks_exact_mut(tw * 8).zip(color.chunks_exact(tw * 4)) {
         dest[..src.len()].copy_from_slice(src);
     }
+    material.outputs = saved::fingerprint(scope, &material.color, material.data.iter(), &cancelled)?;
     Ok((material, [tw * 2, th * 2], preview))
 }
 
@@ -269,6 +294,167 @@ mod tests {
             s.execute("edit.redo", json!({})).unwrap();
             assert_eq!(s.active().unwrap().doc.channels, reopened.channels);
         }
+    }
+
+    fn generated() -> Session {
+        let mut s = image(8, Builtin::Srgb);
+        s.import_plugin_for_review(&package()).unwrap();
+        let mut review = s.review_matte().unwrap().unwrap();
+        assert!(review.set_pattern_regeneration(true).is_err());
+        review.set_pattern_period([17, 11]).unwrap();
+        review.set_pattern_controls(42, 0.25).unwrap();
+        let mut tool = review.enable(&s).unwrap();
+        let output = tool.start(&s).unwrap().render(&AtomicBool::new(false)).unwrap();
+        tool.accept(&s, output).unwrap();
+        tool.apply(&mut s).unwrap();
+        s
+    }
+
+    #[test]
+    fn reopen_regenerate_and_undo_preserve_layer_and_channel_properties() {
+        let mut original = generated();
+        let id = original.active().unwrap().active_layer.unwrap();
+        original
+            .edit("Customize", |doc, _| {
+                let layer = doc.layer_mut(id).unwrap();
+                layer.mask = Some(photocraft_doc::LayerMask::hide_all());
+                layer.name = "Custom".into();
+                layer.opacity = 0.5;
+                doc.channels[1].opacity = 0.25;
+                Ok(())
+            })
+            .unwrap();
+        let bytes = photocraft_format::save_to_bytes(&original.active().unwrap().doc, &Default::default()).unwrap();
+        let mut s = crate::session();
+        s.add_document(photocraft_format::load_from_bytes(&bytes).unwrap(), None);
+        s.set_active_layer(Some(id));
+        assert!(s.review_matte().unwrap().is_none());
+        let before = s.active().unwrap().doc.clone();
+        let steps = s.active().unwrap().history.past_len();
+        s.import_plugin_for_review(&package()).unwrap();
+        let mut review = s.review_matte().unwrap().unwrap();
+        assert!(!review.regenerating_pattern());
+        review.set_pattern_regeneration(true).unwrap();
+        assert_eq!(review.pattern_period(), Some([17, 11]));
+        assert_eq!(review.pattern_controls(), Some((42, 0.25)));
+        assert!(review.set_pattern_controls(0, f32::NAN).is_err());
+        review.set_pattern_controls(123, 0.5).unwrap();
+        let mut tool = review.enable(&s).unwrap();
+        let result = tool.start(&s).unwrap().render(&AtomicBool::new(false)).unwrap();
+        tool.accept(&s, result).unwrap();
+        tool.apply(&mut s).unwrap();
+        let after = s.active().unwrap();
+        assert_eq!(after.history.past_len(), steps + 1);
+        assert_eq!(after.doc.layer_count(), before.layer_count());
+        let layer = after.doc.layer(id).unwrap();
+        let old = before.layer(id).unwrap();
+        assert_ne!(layer.surface(), old.surface());
+        assert_eq!(layer.mask, old.mask);
+        assert_eq!((&layer.name, layer.opacity), (&old.name, old.opacity));
+        assert_eq!(after.doc.channels.len(), 4);
+        assert_ne!(after.doc.channels[0].surface, before.channels[0].surface);
+        assert_eq!(after.doc.channels[1].opacity, before.channels[1].opacity);
+        let mut review = s.review_matte().unwrap().unwrap();
+        review.set_pattern_regeneration(true).unwrap();
+        assert_eq!(review.pattern_controls(), Some((123, 0.5)));
+        s.execute("edit.undo", json!({})).unwrap();
+        let restored = &s.active().unwrap().doc;
+        assert_eq!(restored.layer(id), before.layer(id));
+        assert_eq!(restored.channels, before.channels);
+    }
+
+    #[test]
+    fn refuse_painted_color_or_data_including_outside_canvas() {
+        for index in 0..5 {
+            let mut s = generated();
+            s.edit("Paint", |doc, active| {
+                let area = Rect::new(36, 0, 37, 1);
+                if index == 0 {
+                    doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap().write_region(area, &[1.; 4]);
+                } else {
+                    doc.channels[index - 1].surface.write_region(area, &[1.]);
+                }
+                Ok(())
+            })
+            .unwrap();
+            let mut review = s.review_matte().unwrap().unwrap();
+            review.set_pattern_regeneration(true).unwrap();
+            let mut tool = review.enable(&s).unwrap();
+            assert!(tool.start(&s).unwrap().render(&AtomicBool::new(false)).is_err());
+            assert!(tool.apply(&mut s).is_err());
+        }
+    }
+
+    #[test]
+    fn regeneration_requires_the_original_bytes_and_a_current_preview() {
+        let mut s = generated();
+        let replacement = Tool {
+            schema: "craft.tool.1".into(),
+            id: "studio.example.mint-islands".into(),
+            version: [1, 0, 0],
+            title: "Different package".into(),
+            command: Command::Pattern(mint()),
+        }
+        .pack()
+        .unwrap();
+        s.import_plugin_for_review(&replacement).unwrap();
+        assert!(s.review_matte().unwrap().unwrap().set_pattern_regeneration(true).is_err());
+        for replace_package in [false, true] {
+            s.import_plugin_for_review(&package()).unwrap();
+            let mut review = s.review_matte().unwrap().unwrap();
+            review.set_pattern_regeneration(true).unwrap();
+            review.set_pattern_period([3, 4]).unwrap();
+            let mut tool = review.enable(&s).unwrap();
+            let result = tool.start(&s).unwrap().render(&AtomicBool::new(false)).unwrap();
+            tool.accept(&s, result).unwrap();
+            if replace_package {
+                s.import_plugin_for_review(&package()).unwrap();
+            } else {
+                s.edit("Edit channel overlay", |doc, _| {
+                    doc.channels[0].opacity = 0.125;
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let before = s.active().unwrap().history.past_len();
+            assert!(tool.apply(&mut s).is_err());
+            assert_eq!(s.active().unwrap().history.past_len(), before);
+        }
+    }
+
+    #[test]
+    fn copied_missing_and_unknown_records_cannot_claim_existing_channels() {
+        let mut s = generated();
+        let id = s.active().unwrap().active_layer.unwrap();
+        let packet = s.active().unwrap().doc.layer(id).unwrap().xmp.clone().unwrap();
+        s.edit("Duplicate", |doc, active| {
+            let copy = doc.layer(id).unwrap().duplicate();
+            *active = Some(doc.insert_above(Some(id), copy));
+            Ok(())
+        })
+        .unwrap();
+        assert!(s.review_matte().unwrap().unwrap().set_pattern_regeneration(true).is_err());
+        s.set_active_layer(Some(id));
+        for value in [
+            None,
+            Some(packet.replace(r#""schema":1"#, r#""schema":2"#)),
+            Some(packet.replace("mint-islands", "different")),
+            Some(format!("{packet}{}", "x".repeat(4096))),
+        ] {
+            s.edit("Change metadata", |doc, _| {
+                doc.layer_mut(id).unwrap().xmp = value.map(Into::into);
+                Ok(())
+            })
+            .unwrap();
+            assert!(s.review_matte().unwrap().unwrap().set_pattern_regeneration(true).is_err());
+        }
+        s.edit("Remove data", |doc, _| {
+            doc.layer_mut(id).unwrap().xmp = Some(packet);
+            doc.channels.pop();
+            Ok(())
+        })
+        .unwrap();
+        assert!(s.review_matte().unwrap().unwrap().set_pattern_regeneration(true).is_err());
     }
 
     #[test]
