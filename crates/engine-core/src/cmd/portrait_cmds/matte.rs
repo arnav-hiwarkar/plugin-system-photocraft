@@ -1363,6 +1363,34 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn stroke_file_approval_never_outlives_a_changed_package() {
+        let folder = tempfile::tempdir().unwrap();
+        let package = folder.path().join("review.craftplugin");
+        let path = folder.path().join("existing.pcstrokes");
+        let other = folder.path().join("refused.pcstrokes");
+        let mut s = planes();
+        let samples = vec![vec![pen()]];
+        for saving in [true, false] {
+            std::fs::write(&package, stroke_package()).unwrap();
+            assert!(s.import_package_file(&package).unwrap().is_none());
+            let review = s.review_matte().unwrap().unwrap().enable(&s).unwrap();
+            if !saving {
+                review.save_strokes(&s, &path, &samples).unwrap();
+            }
+            std::fs::write(&package, b"changed").unwrap();
+            if saving {
+                assert!(review.save_strokes(&s, &other, &samples).is_err());
+                assert!(!other.exists());
+            } else {
+                assert!(review.load_strokes(&s, &path).is_err());
+            }
+            std::fs::write(&package, stroke_package()).unwrap();
+            assert!(review.check(&s).is_err());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn stroke_files_bind_coverage_and_package_but_never_restore_consent_or_history() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("paths.pcstrokes");

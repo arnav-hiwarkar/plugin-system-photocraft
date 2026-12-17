@@ -16,9 +16,13 @@ struct Format {
 }
 
 impl EnabledMatte {
+    fn check_stroke_source(&self, s: &Session) -> Result<(), String> {
+        self.grant.revalidate(&s.plugin_review, &super::Scope::read(s, &self.recipe)?)
+    }
+
     fn stroke_format(&self, s: &Session) -> Result<Format, String> {
         let Recipe::Stroke(brush, style) = &self.recipe else { return Err("Enable Stroke first.".into()) };
-        self.check(s)?;
+        self.check_stroke_source(s)?;
         let status = s.plugin_review_status().ok_or("Review closed.")?;
         let doc = &s.active().ok_or("Document closed.")?.doc;
         let selection = doc.selection.as_ref().ok_or("Missing selection.")?;
@@ -56,7 +60,7 @@ impl EnabledMatte {
     pub fn save_strokes(&self, s: &Session, path: &Path, strokes: &[Vec<PenSample>]) -> Result<(), String> {
         let bytes = self.stroke_format(s)?.encode(strokes)?;
         let stage = StagedFile::prepare(path, &bytes, || self.check(s))?;
-        self.check(s)?;
+        self.check_stroke_source(s)?;
         stage.publish()
     }
 
@@ -72,7 +76,7 @@ impl EnabledMatte {
         }
         let mut bytes = Vec::new();
         file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        self.check(s)?;
+        self.check_stroke_source(s)?;
         format.decode(&bytes)
     }
 }
