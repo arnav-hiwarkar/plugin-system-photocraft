@@ -172,18 +172,57 @@ mod tests {
         s
     }
 
-    fn import(s: &mut Session) -> Review {
-        let bytes = Tool {
+    fn package(id: &str) -> Vec<u8> {
+        Tool {
             schema: "craft.tool.1".into(),
-            id: "studio.example.inspection".into(),
+            id: id.into(),
             version: [1, 0, 0],
             title: "Check layers".into(),
             command: Command::Inspect(Rules { locked: true, ..Rules::default() }),
         }
         .pack()
-        .unwrap();
-        s.import_plugin_for_review(&bytes).unwrap();
+        .unwrap()
+    }
+
+    fn import(s: &mut Session) -> Review {
+        s.import_plugin_for_review(&package("studio.example.inspection")).unwrap();
         s.review_inspection().unwrap().unwrap()
+    }
+
+    #[test]
+    fn standalone_and_suite_consent_recheck_the_original_source() {
+        use craft_plugin_review::{
+            library::{Catalog, Route},
+            suite::Suite,
+        };
+        let mut s = image();
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("review.craftplugin");
+        let bytes = package("studio.example.inspection");
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(s.import_package_file(&path).unwrap().is_none());
+        let standalone = s.review_inspection().unwrap().unwrap();
+        let suite = Suite::build("studio.example.collection", "Collection", [1, 0, 0], &[bytes.clone(), package("studio.example.second")]).unwrap();
+        std::fs::write(&path, suite).unwrap();
+        assert!(standalone.inspect(&s).is_err());
+        let catalog = Catalog::scan(folder.path(), || false).unwrap();
+        let member = catalog.entries.iter().find(|entry| entry.descriptor.status.id == "studio.example.inspection").unwrap();
+        assert_eq!(member.target(Host::PhotoCraft).unwrap().route, Route::Tool);
+        assert!(s.import_package_entry(member).unwrap().is_none());
+        let review = s.review_inspection().unwrap().unwrap();
+        review.inspect(&s).unwrap().run(&AtomicBool::new(false)).unwrap().accept(&s).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        assert!(review.inspect(&s).is_err());
+    }
+
+    #[test]
+    fn switching_away_and_back_retires_the_offer() {
+        let mut s = image();
+        let review = import(&mut s);
+        let original = s.active_index().unwrap();
+        s.execute("file.new", json!({"width":8,"height":6,"mode":"rgb","depth":8})).unwrap();
+        s.set_active(original);
+        assert!(review.inspect(&s).is_err());
     }
 
     #[test]
