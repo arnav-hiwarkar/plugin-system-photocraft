@@ -1460,6 +1460,9 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
             return;
         }
     }
+    if let Some(form) = &mut dialog.matte {
+        form.tablet = app.stylus.use_pressure;
+    }
     dialog.pressure = app.stylus.pressure();
     if let Some(rx) = &dialog.running {
         let Some(outcome) = rx.poll() else { return };

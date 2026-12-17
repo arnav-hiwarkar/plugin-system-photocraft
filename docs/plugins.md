@@ -36,6 +36,17 @@ Luminance uses straight layer pixels, profile-specific linear RGB weights and al
 
 Use a still RGB canvas up to 8192 pixels per side and 16,777,216 pixels total. Integer layers use sRGB or Display P3, with the built-in working space for untagged documents. Float layers require embedded linear sRGB. New masks use document depth. Existing masks keep their depth. No named channel is created.
 
+## Paint a selection with a pressure brush
+
+Use the same desktop mask workflow and canvas limits above. Make a pixel selection first. Choose a Stroke package through **Filter → Plugins → Plugin Package…** or the local library. Check the settings, selection and target, then tick the destination and choose **Enable for this target**. A new mask starts black, so applying it hides everything outside the painted area. An existing mask keeps its settings and all unpainted coverage.
+
+Draw on the local grayscale selection guide. White permits full paint. The guide samples at most 320 pixels per side and can miss thin features. Lines mark the captured paths. The editor takes one reading per drawing pass, drops identical consecutive samples and shows the latest pressure and tilt locally. Enable tablet pressure for pressure-sensitive presets. Touch force can provide pressure. A mouse works only with zero pressure size, flow response, curve and tilt controls. Tilt requires tablet readings. Because the device feed has no tilt availability flag, tilt the pen away from upright at least once in each tilt-dependent stroke.
+
+Use **Remove last stroke** or **Clear strokes** to revise. **Preview coverage** replays the ordered strokes with the package seed at full document resolution. The 8-bit brush coverage multiplied by the selection moves each raw mask value toward white by that fraction. An empty change cannot be applied. Drawing again, removing a stroke or stopping the preview discards the staged result. Changing the document, layer, selection, mask or package invalidates approval. **Apply** records one undo step. Save as `.pcraft` to retain the editable mask. The session discards the input samples when review closes.
+
+- Each preview accepts 1–64 strokes of 1–256 samples each, up to 4,096 dabs per stroke and 33,554,432 total stamp area units. Each dab costs (2 × rounded-up radius + 1)², including clipped dabs. Exceeding a limit rejects the preview.
+- Radius is 0.5–64 document pixels. Spacing is 0.05–2 current radii with a minimum step of 0.25 pixels. Pressure, hardness, flow, pressure size and flow response, tilt offset and flow response, and scatter use 0–1. The pressure curve and each normalized tilt axis use −1–1. The scatter seed is an unsigned 32-bit integer.
+
 ## Package controls
 
 **Filter → Plugins → Plugin Package…** opens the host's review. Enable for the selected target to edit package controls. With **Chromapath**, try the Path curve, the Tint pad and the Finish dial. Search includes headings and hints across all tabs. **Reset visible** restores matching scalar defaults. An author can declare groups, numeric controls and canvases. Only PhotoCraft manages the dialog, target permissions and final edit. Color pickers and brush tools retain their native behavior.

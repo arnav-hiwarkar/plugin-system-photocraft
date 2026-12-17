@@ -1,6 +1,8 @@
 //! A private canvas-sized coverage proposal, consumed by the package command.
 use super::{Primaries, Target};
 use crate::Session;
+pub use craft_plugin_review::brush::strokes::PenSample;
+use craft_plugin_review::brush::{BrushSpec, PackFile, strokes::StrokeStyle};
 use craft_plugin_review::{
     field::matte::{Matte, Operation, Profile, Source, Span},
     library::Host,
@@ -17,6 +19,18 @@ use std::sync::{
 };
 
 #[derive(Clone, PartialEq)]
+enum Recipe {
+    Matte(Matte),
+    Stroke(BrushSpec, StrokeStyle),
+}
+
+impl Recipe {
+    fn load(&self) -> bool {
+        matches!(self, Self::Matte(m) if m.operation == Operation::LoadSelection)
+    }
+}
+
+#[derive(Clone, PartialEq)]
 struct Scope {
     target: Target,
     active: u64,
@@ -26,12 +40,11 @@ struct Scope {
     background: bool,
     mask: Option<u64>,
     profile: Profile,
-    recipe: Matte,
+    recipe: Recipe,
 }
 
 impl Scope {
-    fn read(s: &Session, recipe: Matte) -> Result<Self, String> {
-        recipe.validate()?;
+    fn read(s: &Session, recipe: &Recipe) -> Result<Self, String> {
         let target = super::target(s, [None, None], true).map_err(|e| e.to_string())?;
         let d = s.active().ok_or("Document closed.")?;
         let layer = d.doc.layer(target.layer).ok_or("Layer removed.")?;
@@ -54,15 +67,19 @@ impl Scope {
         {
             return Err("Expected single-channel coverage.".into());
         }
-        if (recipe.source == Source::Selection || recipe.limit_to_selection) && target.selection.is_none() {
-            return Err("Make a selection first.".into());
-        }
-        if mask.is_none()
-            && (recipe.source == Source::ExistingMask
-                || !matches!(recipe.operation, Operation::ReplaceMask | Operation::LoadSelection)
-                || (recipe.limit_to_selection && recipe.operation != Operation::LoadSelection))
-        {
-            return Err("Choose a layer with an existing pixel mask.".into());
+        if let Recipe::Matte(recipe) = recipe {
+            if (recipe.source == Source::Selection || recipe.limit_to_selection) && target.selection.is_none() {
+                return Err("Make a selection first.".into());
+            }
+            if mask.is_none()
+                && (recipe.source == Source::ExistingMask
+                    || !matches!(recipe.operation, Operation::ReplaceMask | Operation::LoadSelection)
+                    || (recipe.limit_to_selection && recipe.operation != Operation::LoadSelection))
+            {
+                return Err("Choose a layer with an existing pixel mask.".into());
+            }
+        } else if target.selection.is_none() {
+            return Err("Make a selection to limit the brush.".into());
         }
         Ok(Self {
             active: s.active_generation(),
@@ -72,7 +89,7 @@ impl Scope {
             background: d.doc.is_background(target.layer),
             mask,
             profile,
-            recipe,
+            recipe: recipe.clone(),
             target,
         })
     }
@@ -89,8 +106,13 @@ impl Session {
             return Ok(None);
         }
         let offer = self.plugin_review.tool_offer(Host::PhotoCraft)?;
-        let Command::Matte(recipe) = &offer.tool.command else { return Err("Unsupported PhotoCraft tool.".into()) };
-        let scope = Scope::read(self, *recipe)?;
+        offer.tool.command.validate()?;
+        let recipe = match &offer.tool.command {
+            Command::Matte(recipe) => Recipe::Matte(*recipe),
+            Command::Stroke { brush, style } => Recipe::Stroke(brush.clone(), style.clone()),
+            _ => return Err("Unsupported PhotoCraft tool.".into()),
+        };
+        let scope = Scope::read(self, &recipe)?;
         Ok(Some(MatteReview { offer, scope }))
     }
 }
@@ -102,8 +124,11 @@ impl MatteReview {
     pub fn destination(&self) -> String {
         let s = &self.scope;
         let t = &s.target;
-        let dest = match s.recipe.operation {
-            Operation::LoadSelection => "Replace document selection",
+        let dest = match &s.recipe {
+            Recipe::Matte(m) if m.operation == Operation::LoadSelection => "Replace document selection",
+            Recipe::Stroke(..) if s.background && s.mask.is_none() => "Convert Background and reveal only painted parts of the current selection",
+            Recipe::Stroke(..) if s.mask.is_none() => "Create a black mask and reveal only painted parts of the current selection",
+            Recipe::Stroke(..) => "Reveal painted parts of the current selection on the existing mask",
             _ if s.background => "Convert Background to a layer and write its mask",
             _ if s.mask.is_none() => "Create editable layer mask",
             _ => "Edit existing layer mask",
@@ -122,7 +147,26 @@ impl MatteReview {
         )
     }
     pub fn settings(&self) -> String {
-        let r = self.scope.recipe;
+        let r = match &self.scope.recipe {
+            Recipe::Matte(r) => *r,
+            Recipe::Stroke(b, style) => {
+                return format!(
+                    "{} · reveal within selection · radius {} px · hardness {} · flow {} · spacing {} · pressure size {} / flow {} / curve {} · tilt offset {} / flow {} · scatter {} · seed {}",
+                    b.name,
+                    b.radius,
+                    b.hardness,
+                    b.flow,
+                    style.spacing.unwrap_or(b.spacing),
+                    b.pressure_size,
+                    b.pressure_flow,
+                    style.pressure_curve,
+                    style.tilt_offset,
+                    style.tilt_flow,
+                    style.scatter,
+                    style.seed
+                );
+            }
+        };
         let source = match r.source {
             Source::Luminance => "Linear luminance × alpha",
             Source::Alpha => "Layer alpha",
@@ -149,24 +193,24 @@ impl MatteReview {
         settings
     }
     pub fn enable(&self, s: &Session) -> Result<EnabledMatte, String> {
-        if Scope::read(s, self.scope.recipe)? != self.scope {
+        if Scope::read(s, &self.scope.recipe)? != self.scope {
             return Err("Target changed. Import again.".into());
         }
         let grant = s.plugin_review.enable_tool(&self.offer, self.scope.clone())?;
-        Ok(EnabledMatte { grant, recipe: self.scope.recipe, pending: None, proposal: None })
+        Ok(EnabledMatte { grant, recipe: self.scope.recipe.clone(), pending: None, proposal: None })
     }
 }
 
 pub struct EnabledMatte {
     grant: ToolGrant<Scope>,
-    recipe: Matte,
+    recipe: Recipe,
     pending: Option<Arc<AtomicBool>>,
     proposal: Option<MatteResult>,
 }
 
 impl EnabledMatte {
     pub fn check(&self, s: &Session) -> Result<(), String> {
-        self.grant.check(&s.plugin_review, &Scope::read(s, self.recipe)?)
+        self.grant.check(&s.plugin_review, &Scope::read(s, &self.recipe)?)
     }
     pub fn invalidate(&mut self) {
         self.proposal = None;
@@ -174,9 +218,46 @@ impl EnabledMatte {
             stop.store(true, Ordering::Release);
         }
     }
+    pub fn stroke_guide(&self, s: &Session) -> Result<Option<StrokeGuide>, String> {
+        let Recipe::Stroke(b, style) = &self.recipe else { return Ok(None) };
+        self.check(s)?;
+        let doc = &s.active().ok_or("Document closed.")?.doc;
+        let selection = doc.selection.as_ref().ok_or("Missing selection.")?;
+        let w = doc.size.width as usize;
+        let h = doc.size.height as usize;
+        let step = w.max(h).div_ceil(320);
+        let size = [w.div_ceil(step), h.div_ceil(step)];
+        let mut rgba = Vec::with_capacity(size[0] * size[1] * 4);
+        let scratch = spill::read_error_generation();
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                let at = |i: usize, n: usize, len: usize| ((2 * i + 1) * len / (2 * n)) as i32;
+                let v = (selection.sample_channel(at(x, size[0], w), at(y, size[1], h), 0) * 255.).round() as u8;
+                rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        spill::check_since(scratch)?;
+        Ok(Some(StrokeGuide {
+            size,
+            rgba,
+            extent: [w as f32, h as f32],
+            pressure: b.pressure_size > 0. || b.pressure_flow > 0. || style.pressure_curve != 0.,
+            tilt: style.tilt_offset > 0. || style.tilt_flow > 0.,
+        }))
+    }
     pub fn start(&mut self, s: &Session) -> Result<MatteJob, String> {
+        self.start_strokes(s, &[])
+    }
+    pub fn start_strokes(&mut self, s: &Session, strokes: &[Vec<PenSample>]) -> Result<MatteJob, String> {
         self.invalidate();
-        let scope = Scope::read(s, self.recipe)?;
+        match &self.recipe {
+            Recipe::Stroke(..) if !(1..=64).contains(&strokes.len()) || strokes.iter().any(|v| !(1..=256).contains(&v.len())) => {
+                return Err("Draw 1–64 strokes of 1–256 samples each.".into());
+            }
+            Recipe::Matte(_) if !strokes.is_empty() => return Err("This tool does not take strokes.".into()),
+            _ => {}
+        }
+        let scope = Scope::read(s, &self.recipe)?;
         let ticket = self.grant.begin(&s.plugin_review, &scope)?;
         let doc = &s.active().ok_or("Document closed.")?.doc;
         let layer = doc.layer(scope.target.layer).ok_or("Layer removed.")?;
@@ -184,6 +265,7 @@ impl EnabledMatte {
         self.pending = Some(stop.clone());
         Ok(MatteJob {
             scope,
+            strokes: strokes.to_vec(),
             pixels: layer.surface().ok_or("Missing pixels.")?.clone(),
             mask: layer.mask.as_ref().map(|m| m.surface.clone()),
             selection: doc.selection.clone(),
@@ -212,9 +294,9 @@ impl EnabledMatte {
     }
     pub(super) fn commit(self, s: &mut Session) -> crate::Result<serde_json::Value> {
         let result = self.proposal.ok_or_else(|| super::refuse("Preview first."))?;
-        let scope = Scope::read(s, self.recipe).map_err(super::refuse)?;
+        let scope = Scope::read(s, &self.recipe).map_err(super::refuse)?;
         let id = scope.target.layer;
-        let load = self.recipe.operation == Operation::LoadSelection;
+        let load = self.recipe.load();
         self.grant.finish(&s.plugin_review, &scope, &result.ticket).map_err(super::refuse)?;
         s.edit(if load { "Load Selection" } else { "Edit Layer Mask" }, move |doc, _| {
             if load {
@@ -230,8 +312,17 @@ impl EnabledMatte {
     }
 }
 
+pub struct StrokeGuide {
+    pub size: [usize; 2],
+    pub rgba: Vec<u8>,
+    pub extent: [f32; 2],
+    pub pressure: bool,
+    pub tilt: bool,
+}
+
 pub struct MatteJob {
     scope: Scope,
+    strokes: Vec<Vec<PenSample>>,
     pixels: Surface,
     mask: Option<Surface>,
     selection: Option<Surface>,
@@ -251,10 +342,24 @@ pub struct MatteResult {
 impl MatteJob {
     pub fn render(self, interrupt: &AtomicBool) -> Result<MatteResult, String> {
         let cancelled = || interrupt.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) || self.ticket.is_cancelled();
-        let recipe = self.scope.recipe;
-        let load = recipe.operation == Operation::LoadSelection;
+        let load = self.scope.recipe.load();
         let bounds = self.scope.target.bounds;
         let (w, h) = (bounds.width() as usize, bounds.height() as usize);
+        let coverage = match &self.scope.recipe {
+            Recipe::Matte(_) => None,
+            Recipe::Stroke(b, style) => {
+                let error = |e| format!("Brush replay failed: {e:?}");
+                let file = PackFile::new("Stroke", vec![b.clone()]).map_err(error)?;
+                let mut host = vec!["mask.paint"];
+                if self.strokes.iter().flatten().all(|p| p.pressure.is_some()) {
+                    host.push("input.pressure");
+                }
+                let pack = file.bind(&host).map_err(error)?;
+                let brush = pack.brush(&b.name).map_err(error)?;
+                let mask = style.coverage_until(brush, w, h, &self.strokes, [0., 0.], cancelled).map_err(error)?;
+                Some(mask)
+            }
+        };
         let step = w.max(h).div_ceil(384);
         let size = [w.div_ceil(step), h.div_ceil(step)];
         let mut sums = vec![0.0_f64; size[0] * size[1]];
@@ -264,9 +369,17 @@ impl MatteJob {
             self.mask.clone().unwrap_or_else(|| Surface::new(PixelFormat::GRAY8.with_sample(self.scope.target.format.sample)))
         };
         let mut nonempty = false;
-        let mut changed = !load && self.mask.is_none();
+        let mut changed = coverage.is_none() && !load && self.mask.is_none();
         let scratch = spill::read_error_generation();
         let rows = Matte::MAX_SPAN / w;
+        let (read_pixels, read_selection, read_mask) = match &self.scope.recipe {
+            Recipe::Stroke(..) => (false, true, true),
+            Recipe::Matte(m) => (
+                matches!(m.source, Source::Alpha | Source::Luminance),
+                load || m.source == Source::Selection || m.limit_to_selection,
+                !load || m.source == Source::ExistingMask,
+            ),
+        };
         let mut pixels = Vec::new();
         let mut out = Vec::new();
         for first in (0..h).step_by(rows) {
@@ -276,16 +389,32 @@ impl MatteJob {
             let end = (first + rows).min(h);
             let band = Rect::new(0, first as i32, w as i32, end as i32);
             let n = (end - first) * w;
-            if matches!(recipe.source, Source::Alpha | Source::Luminance) {
+            if read_pixels {
                 pixels.resize(n, [0.; 4]);
                 self.pixels.read_rgba_into(band, &mut pixels);
             }
             let read = |plane: &Surface| plane.try_read_region(band).map_err(|e| e.to_string());
-            let selection =
-                self.selection.as_ref().filter(|_| load || recipe.source == Source::Selection || recipe.limit_to_selection).map(read).transpose()?;
-            let mask = self.mask.as_ref().filter(|_| !load || recipe.source == Source::ExistingMask).map(read).transpose()?;
+            let selection = self.selection.as_ref().filter(|_| read_selection).map(read).transpose()?;
+            let mask = self.mask.as_ref().filter(|_| read_mask).map(read).transpose()?;
             out.resize(n, 0.);
-            recipe.process(Span { profile: self.scope.profile, rgba: &pixels, mask: mask.as_deref(), selection: selection.as_deref() }, &mut out, cancelled)?;
+            if let Recipe::Matte(recipe) = &self.scope.recipe {
+                recipe.process(
+                    Span { profile: self.scope.profile, rgba: &pixels, mask: mask.as_deref(), selection: selection.as_deref() },
+                    &mut out,
+                    cancelled,
+                )?;
+            } else {
+                let selection = selection.as_ref().ok_or("Missing selection.")?;
+                let stamps = coverage.as_ref().ok_or("Missing brush coverage.")?.data();
+                for (i, value) in out.iter_mut().enumerate() {
+                    let old = mask.as_ref().map_or(0., |m| m[i]);
+                    if !(0.0..=1.0).contains(&old) {
+                        return Err("The existing mask has invalid coverage.".into());
+                    }
+                    let amount = f32::from(stamps[first * w + i]) / 255. * selection[i];
+                    *value = if amount == 0. { old } else { old + (1. - old) * amount };
+                }
+            }
             surface.write_region(band, &out);
             // Inspect the actual quantized edit, including the empty-selection convention.
             let stored = read(&surface)?;
@@ -540,5 +669,115 @@ mod tests {
         assert!(enabled.accept(&s, result).is_err());
         assert!(enabled.apply(&mut s).is_err());
         assert_eq!(before + 1, s.active().unwrap().history.past_len());
+    }
+
+    fn stroke_package() -> Vec<u8> {
+        let mut brush = BrushSpec::round("Round", 3.);
+        brush.pressure_flow = 1.;
+        let style = StrokeStyle { tilt_flow: 0.5, scatter: 0.05, seed: 71, ..Default::default() };
+        Tool {
+            schema: "craft.tool.1".into(),
+            id: "studio.example.stroke".into(),
+            version: [1, 0, 0],
+            title: "Round".into(),
+            command: Command::Stroke { brush, style },
+        }
+        .pack()
+        .unwrap()
+    }
+
+    fn pen() -> PenSample {
+        PenSample { x: 0.5, y: 0.5, pressure: Some(0.5), tilt: Some([1., 0.]) }
+    }
+
+    fn replay(s: &Session, tool: &mut EnabledMatte, point: PenSample) -> Result<Vec<u8>, String> {
+        let result = tool.start_strokes(s, &[vec![point]])?.render(&AtomicBool::new(false))?;
+        Ok(tool.accept(s, result)?.1)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stroke_picker_and_library_bind_selection_and_save_one_native_edit() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("brush.craftplugin");
+        std::fs::write(&path, stroke_package()).unwrap();
+        let catalog = super::super::library::Catalog::scan(folder.path(), || false).unwrap();
+        let mut s = image(16, craft_cms::Builtin::Srgb);
+        assert!(s.import_package_file(&path).unwrap().is_none());
+        assert!(s.review_matte().is_err());
+        s.edit("Select", |doc, _| {
+            let mut selection = Surface::new(PixelFormat::GRAY8);
+            selection.write_region(doc.bounds(), &[0.4, 0.]);
+            doc.selection = Some(selection);
+            Ok(())
+        })
+        .unwrap();
+        let id = crate::active_layer_of(&s).unwrap().id;
+        let selection = s.active().unwrap().doc.selection.clone();
+        let before = s.active().unwrap().history.past_len();
+        assert!(s.execute(super::super::ID, json!({})).is_err());
+        let mut first = s.review_matte().unwrap().unwrap().enable(&s).unwrap();
+        let pixels = replay(&s, &mut first, pen()).unwrap();
+        assert!(s.import_package_entry(&catalog.entries[0]).unwrap().is_none());
+        assert!(first.apply(&mut s).is_err());
+        assert!(!s.plugin_review_status().unwrap().enabled);
+        let mut tool = s.review_matte().unwrap().unwrap().enable(&s).unwrap();
+        let guide = tool.stroke_guide(&s).unwrap().unwrap();
+        assert!(guide.pressure && guide.tilt);
+        assert_eq!([guide.rgba[0], guide.rgba[4]], [102, 0]);
+        assert_eq!(pixels, replay(&s, &mut tool, pen()).unwrap());
+        assert_eq!([pixels[0], pixels[4]], [26, 0]);
+        assert!(crate::active_layer_of(&s).unwrap().mask.is_none());
+        tool.apply(&mut s).unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), before + 1);
+        assert_eq!(s.active().unwrap().doc.selection, selection);
+        assert_eq!(mask(&s).surface.format().sample, s.active().unwrap().doc.depth);
+        assert!((mask(&s).surface.sample_channel(0, 0, 0) - 64. / 255. * 0.4).abs() < 0.00002);
+        assert_eq!(mask(&s).surface.sample_channel(1, 0, 0), 0.);
+        let bytes = photocraft_format::save_to_bytes(&s.active().unwrap().doc, &Default::default()).unwrap();
+        let reopened = photocraft_format::load_from_bytes(&bytes).unwrap();
+        assert_eq!(reopened.layer(id).unwrap().mask.as_ref().unwrap(), mask(&s));
+        s.execute("edit.undo", json!({})).unwrap();
+        assert!(crate::active_layer_of(&s).unwrap().mask.is_none());
+        s.execute("edit.redo", json!({})).unwrap();
+        assert_eq!(reopened.layer(id).unwrap().mask.as_ref().unwrap(), mask(&s));
+    }
+
+    #[test]
+    fn stroke_requires_channels_and_rejects_cancelled_oversized_and_stale_work() {
+        let mut s = planes();
+        s.import_plugin_for_review(&stroke_package()).unwrap();
+        let mut tool = s.review_matte().unwrap().unwrap().enable(&s).unwrap();
+        let old = mask(&s).clone();
+        let history = s.active().unwrap().history.past_len();
+        assert!(replay(&s, &mut tool, PenSample { pressure: None, ..pen() }).is_err());
+        assert!(replay(&s, &mut tool, PenSample { tilt: None, ..pen() }).is_err());
+        assert!(replay(&s, &mut tool, PenSample { pressure: Some(f32::NAN), ..pen() }).is_err());
+        assert!(tool.start_strokes(&s, &vec![vec![pen()]; 65]).is_err());
+        assert!(tool.start_strokes(&s, &[vec![pen(); 257]]).is_err());
+        let long = [vec![pen(), PenSample { x: 4096., ..pen() }]];
+        assert!(tool.start_strokes(&s, &long).unwrap().render(&AtomicBool::new(false)).is_err());
+        let strokes = [vec![pen()]];
+        let stale = tool.start_strokes(&s, &strokes).unwrap().render(&AtomicBool::new(false)).unwrap();
+        let pending = tool.start_strokes(&s, &strokes).unwrap();
+        assert!(tool.accept(&s, stale).is_err());
+        assert!(pending.render(&AtomicBool::new(true)).is_err());
+        let job = tool.start_strokes(&s, &strokes).unwrap();
+        tool.invalidate();
+        assert!(job.render(&AtomicBool::new(false)).is_err());
+        let light = replay(&s, &mut tool, pen()).unwrap();
+        assert_eq!([light[0], light[4]], [163, 92]);
+        assert!(light[0] < replay(&s, &mut tool, PenSample { pressure: Some(1.), ..pen() }).unwrap()[0]);
+        assert!(light[0] < replay(&s, &mut tool, PenSample { tilt: Some([0., 0.]), ..pen() }).unwrap()[0]);
+        assert_eq!(light, replay(&s, &mut tool, pen()).unwrap());
+        assert_eq!(history, s.active().unwrap().history.past_len());
+        s.edit("Move selection", |doc, _| {
+            doc.selection.as_mut().unwrap().fill_rect(Rect::new(0, 0, 1, 1), &[0.]);
+            Ok(())
+        })
+        .unwrap();
+        assert!(tool.apply(&mut s).is_err());
+        assert_eq!(mask(&s), &old);
+        assert_eq!(history + 1, s.active().unwrap().history.past_len());
     }
 }

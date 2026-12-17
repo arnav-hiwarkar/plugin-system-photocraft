@@ -1,12 +1,14 @@
 use super::{Action, Politeness, PreviewTask, Thumbnail, announce};
 use photocraft_engine::{
     Session,
-    portrait_cmds::matte::{EnabledMatte, MatteResult, MatteReview},
+    portrait_cmds::matte::{EnabledMatte, MatteResult, MatteReview, PenSample, StrokeGuide},
 };
 
 pub(super) struct Form {
     review: MatteReview,
     chosen: bool,
+    pad: Option<Pad>,
+    pub(super) tablet: bool,
     pub(super) enabled: Option<EnabledMatte>,
     preview: Option<Thumbnail>,
     running: Option<PreviewTask<MatteResult>>,
@@ -15,7 +17,7 @@ pub(super) struct Form {
 impl Form {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn new(review: MatteReview) -> Self {
-        Self { review, chosen: false, enabled: None, preview: None, running: None }
+        Self { review, pad: None, tablet: false, chosen: false, enabled: None, preview: None, running: None }
     }
 
     pub(super) fn ready(&self) -> bool {
@@ -26,7 +28,9 @@ impl Form {
         if !self.chosen || self.enabled.is_some() {
             return Err("Choose the target first.".into());
         }
-        self.enabled = Some(self.review.enable(s)?);
+        let enabled = self.review.enable(s)?;
+        self.pad = enabled.stroke_guide(s)?.map(Pad::new);
+        self.enabled = Some(enabled);
         Ok(())
     }
 
@@ -40,7 +44,8 @@ impl Form {
 
     pub(super) fn preview(&mut self, s: &Session, ctx: &egui::Context) -> Result<(), String> {
         self.invalidate();
-        let job = self.enabled.as_mut().ok_or("Enable the mask tool first.")?.start(s)?;
+        let enabled = self.enabled.as_mut().ok_or("Enable the mask tool first.")?;
+        let job = if let Some(pad) = &self.pad { enabled.start_strokes(s, &pad.strokes)? } else { enabled.start(s)? };
         let wake = ctx.clone();
         self.running =
             Some(PreviewTask::start_interruptible(move |stop| job.render(&stop), move || wake.request_repaint()).inspect_err(|_| self.invalidate())?);
@@ -76,13 +81,18 @@ impl Form {
             }
         } else {
             ui.strong(self.review.destination());
+            if let Some(pad) = &mut self.pad
+                && pad.show(ui, self.tablet)
+            {
+                self.invalidate();
+            }
             if self.running.is_some() {
                 ui.label(tl!("Rendering private preview…"));
                 if ui.button(tl!("Stop preview")).clicked() {
                     self.invalidate();
                     announce(ui.ctx(), tl!("Preview stopped.").to_string(), Politeness::Polite);
                 }
-            } else if ui.button(tl!("Preview coverage")).clicked() {
+            } else if ui.add_enabled(self.pad.as_ref().is_none_or(Pad::ready), egui::Button::new(tl!("Preview coverage"))).clicked() {
                 self.invalidate();
                 *action = Some(Action::MattePreview);
             }
@@ -103,5 +113,176 @@ impl Form {
                 *action = Some(Action::Choose);
             }
         });
+    }
+}
+
+struct Pad {
+    image: Thumbnail,
+    extent: egui::Vec2,
+    pressure: bool,
+    tilt: bool,
+    strokes: Vec<Vec<PenSample>>,
+    drawing: bool,
+    error: Option<String>,
+}
+
+impl Pad {
+    fn new(guide: StrokeGuide) -> Self {
+        Self {
+            image: Thumbnail::Pixels(guide.size, guide.rgba),
+            extent: egui::vec2(guide.extent[0], guide.extent[1]),
+            pressure: guide.pressure,
+            tilt: guide.tilt,
+            strokes: Vec::new(),
+            drawing: false,
+            error: None,
+        }
+    }
+
+    fn ready(&self) -> bool {
+        !self.drawing && !self.strokes.is_empty() && self.error.is_none()
+    }
+
+    fn record(&mut self, mut sample: PenSample) -> Result<bool, String> {
+        if !self.drawing {
+            if self.strokes.len() >= 64 {
+                return Err(tl!("Remove a stroke before drawing more.").to_string());
+            }
+            self.strokes.push(Vec::new());
+            self.drawing = true;
+        }
+        if self.pressure && sample.pressure.is_none() {
+            return Err(tl!("Remove the last stroke and use a pressure pen with tablet pressure enabled.").to_string());
+        }
+        let stroke = self.strokes.last_mut().ok_or("Missing stroke.")?;
+        if sample.tilt == Some([0.; 2]) && !stroke.iter().any(|p| p.tilt.is_some()) {
+            sample.tilt = None;
+        }
+        if sample.tilt.is_some() && !stroke.iter().any(|p| p.tilt.is_some()) {
+            for p in stroke.iter_mut().filter(|p| p.pressure.is_some() && p.tilt.is_none()) {
+                p.tilt = Some([0.; 2]);
+            }
+        }
+        if stroke.last() == Some(&sample) {
+            return Ok(false);
+        }
+        if stroke.len() >= 256 {
+            return Err(tl!("Stroke exceeds 256 samples. Remove it and draw shorter strokes.").to_string());
+        }
+        stroke.push(sample);
+        Ok(true)
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, tablet: bool) -> bool {
+        ui.label(tl!("Paint on the sampled selection. White allows full coverage. Lines show paths. Preview shows the resulting mask."));
+        if self.pressure {
+            ui.label(tl!("Pen pressure required."));
+        }
+        if self.tilt {
+            ui.label(tl!("Tilt the pen during each stroke to confirm tilt support."));
+        }
+        let texture = self.image.texture(ui.ctx(), "Brush selection", egui::TextureOptions::NEAREST);
+        let scale = (ui.available_width().max(1.) / self.extent.x).min(240. / self.extent.y);
+        let response = ui.add(
+            egui::Image::from_texture(texture)
+                .maintain_aspect_ratio(false)
+                .fit_to_exact_size(self.extent * scale)
+                .sense(egui::Sense::click_and_drag())
+                .alt_text(tl!("Paint editable brush paths on the selection.")),
+        );
+        let rect = response.rect;
+        let frame = craft::ui::runtime::pointer::frame(ui.ctx());
+        let down = response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+        let mut changed = false;
+        if self.error.is_none()
+            && (!self.drawing || ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) || frame.sample.is_some())
+            && (down || (!self.drawing && response.clicked_by(egui::PointerButton::Primary)))
+            && let Some(pos) = response.interact_pointer_pos().filter(|p| rect.contains(*p))
+        {
+            let pen = frame.sample.filter(|_| tablet);
+            let point = (pos - rect.min) / scale;
+            let sample = PenSample {
+                x: point.x,
+                y: point.y,
+                pressure: pen.map(|p| p.pressure),
+                tilt: pen.filter(|_| frame.kind == craft::behavior::PointerKind::Pen).map(|p| p.tilt.map(|v| (v / std::f32::consts::FRAC_PI_2).clamp(-1., 1.))),
+            };
+            match self.record(sample) {
+                Ok(edit) => changed = edit,
+                Err(e) => {
+                    announce(ui.ctx(), e.clone(), Politeness::Polite);
+                    self.error = Some(e);
+                    changed = true;
+                }
+            }
+        }
+        if !down && self.drawing {
+            self.drawing = false;
+            if self.error.is_none() && self.tilt && self.strokes.last().is_some_and(|stroke| stroke.iter().any(|p| p.tilt.is_none())) {
+                let error = tl!("Missing tilt. Remove the last stroke and try again with a tilt pen.").to_string();
+                announce(ui.ctx(), error.clone(), Politeness::Polite);
+                self.error = Some(error);
+            }
+            ui.ctx().request_repaint();
+        }
+        let painter = ui.painter_at(rect);
+        for stroke in &self.strokes {
+            let path: Vec<_> = stroke.iter().map(|p| rect.min + egui::vec2(p.x, p.y) * scale).collect();
+            for (width, color) in [(4., ui.visuals().extreme_bg_color), (2., ui.visuals().strong_text_color())] {
+                if let [p] = path.as_slice() {
+                    painter.circle_filled(*p, width, color);
+                } else {
+                    painter.add(egui::Shape::line(path.clone(), egui::Stroke::new(width, color)));
+                }
+            }
+        }
+        if let Some(error) = &self.error {
+            ui.label(error);
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{} / 64 {}", self.strokes.len(), tl!("strokes")));
+            if let Some(p) = self.strokes.last().and_then(|s| s.last())
+                && let Some(pressure) = p.pressure
+            {
+                ui.label(format!("{} {:.0}%", tl!("Pressure"), 100. * pressure));
+                if let Some([x, y]) = p.tilt {
+                    ui.label(format!("{} {x:.2}, {y:.2}", tl!("Tilt")));
+                }
+            }
+            if ui.add_enabled(!self.strokes.is_empty(), egui::Button::new(tl!("Remove last stroke"))).clicked() {
+                self.strokes.pop();
+                self.error = None;
+                changed = true;
+            }
+            if ui.button(tl!("Clear strokes")).clicked() {
+                self.strokes.clear();
+                self.error = None;
+                changed = true;
+            }
+        });
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pad_keeps_device_values_and_never_truncates_a_long_stroke_silently() {
+        let mut pad = Pad::new(StrokeGuide { size: [1, 1], rgba: vec![255; 4], extent: [512., 512.], pressure: true, tilt: true });
+        let p = PenSample { x: 0., y: 0., pressure: Some(0.33), tilt: Some([0., 0.]) };
+        assert!(pad.record(p).unwrap());
+        assert!(!pad.record(p).unwrap());
+        assert_eq!(pad.strokes[0][0].tilt, None);
+        let tilted = PenSample { x: 1., tilt: Some([0.1, -0.2]), ..p };
+        assert!(pad.record(tilted).unwrap());
+        assert_eq!(pad.strokes[0], vec![p, tilted]);
+        for i in 2..256 {
+            assert!(pad.record(PenSample { x: i as f32, ..tilted }).unwrap());
+        }
+        assert!(pad.record(p).is_err());
+        assert_eq!(pad.strokes[0].len(), 256);
+        assert!(pad.record(PenSample { pressure: None, ..p }).is_err());
     }
 }
