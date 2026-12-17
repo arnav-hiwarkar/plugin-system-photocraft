@@ -25,6 +25,13 @@ pub(super) struct Samples {
     weights: Option<Vec<f32>>,
 }
 
+struct Frame {
+    pixels: Vec<[f32; 4]>,
+    backend: PreviewBackend,
+    parity: Option<Parity>,
+    correction: bool,
+}
+
 pub(super) struct Output {
     pub highlights: Option<HighlightReview>,
     pub range_proof: Option<RangeProof>,
@@ -311,15 +318,7 @@ impl Crop<'_> {
         check()?;
         let verifying = draft.is_some();
         let mut parity = None;
-        let mut proposal = None;
         let backend = if accelerated && mode == RenderMode::Tune {
-            let mut linear = Vec::new();
-            linear.try_reserve_exact(frame.len()).map_err(|_| "Insufficient memory for optical verification.")?;
-            for chunk in frame.chunks(16384) {
-                check()?;
-                linear.extend_from_slice(chunk);
-            }
-            proposal = Some(linear);
             PreviewBackend::Provisional
         } else if accelerated || verifying {
             let candidate = match draft {
@@ -333,6 +332,40 @@ impl Crop<'_> {
             PreviewBackend::Cpu
         } else {
             PreviewBackend::CpuFallback
+        };
+        let frame = Frame { pixels: frame, backend, parity, correction: verifying && backend == PreviewBackend::CpuFallback };
+        self.review(Samples { source, weights }, frame, values, stop)
+    }
+
+    fn review(self, samples: Samples, result: Frame, values: Vec<f32>, stop: impl Fn() -> bool) -> Result<Output, String> {
+        let Frame { pixels: mut frame, backend, parity, correction } = result;
+        let provisional = backend == PreviewBackend::Provisional;
+        let Samples { source, weights } = samples;
+        let area = self.area;
+        let (w, h) = (area.width() as usize, area.height() as usize);
+        let check = || if stop() { Err("Preview cancelled.") } else { Ok(()) };
+        let linear = self.surface.format().sample == SampleType::F32;
+        let decode = decoder(linear, source.len());
+        let convert = |i: usize, mut p: [f32; 4]| -> Result<[f32; 4], &'static str> {
+            let original = source[i];
+            let alpha = original[3];
+            if alpha > 0.0 {
+                let weight = weights.as_ref().map_or(1.0, |values| values[i]);
+                for c in 0..3 {
+                    let from = decode(original[c]);
+                    if p[c] == from * alpha {
+                        p[c] = original[c];
+                        continue;
+                    }
+                    let to = p[c] / alpha;
+                    let value = if weight == 1.0 { to } else { from + (to - from) * weight };
+                    if !value.is_finite() {
+                        return Err("Optical result exceeds the raster range.");
+                    }
+                    p[c] = if linear { value } else { f32::from(code16(linear_to_srgb(value))) / 65535.0 };
+                }
+            }
+            Ok(p)
         };
         let thumbnail = |pixel| thumbnail(pixel, linear, self.hdr);
         let mut touched = 0;
@@ -349,34 +382,24 @@ impl Crop<'_> {
         for (y, row) in frame.chunks_exact_mut(w).enumerate() {
             check()?;
             let sample_row = y % step == 0;
-            for (x, p) in row.iter_mut().enumerate() {
+            for (x, raw) in row.iter_mut().enumerate() {
                 let i = y * w + x;
                 let original = source[i];
                 let alpha = original[3];
+                let p = convert(i, *raw)?;
+                if !provisional {
+                    *raw = p;
+                }
                 if alpha > 0.0 {
                     touched += 1;
-                    let weight = weights.as_ref().map_or(1.0, |values| values[i]);
-                    for c in 0..3 {
-                        let from = decode(original[c]);
-                        if p[c] == from * alpha {
-                            p[c] = original[c];
-                            continue;
-                        }
-                        let to = p[c] / alpha;
-                        let value = if weight == 1.0 { to } else { from + (to - from) * weight };
-                        if !value.is_finite() {
-                            return Err("Optical result exceeds the raster range.".into());
-                        }
-                        p[c] = if linear { value } else { f32::from(code16(linear_to_srgb(value))) / 65535.0 };
-                    }
                     if let Some(proof) = &mut range_proof {
-                        let high = proof.record(x, y, original, *p);
+                        let high = proof.record(x, y, original, p);
                         if high > peak {
                             peak = high;
                             brightest = Some((x, y));
                         }
                     }
-                    if *p != original {
+                    if p != original {
                         changed += 1;
                         let difference = (0..3).map(|c| (p[c] - original[c]).abs()).fold(0.0, f32::max) * alpha;
                         if focus.is_none() || difference > strongest {
@@ -388,58 +411,58 @@ impl Crop<'_> {
                 if sample_row && x % step == 0 {
                     let input = thumbnail(original);
                     before.extend_from_slice(&input);
-                    after.extend_from_slice(&if *p == original { input } else { thumbnail(*p) });
+                    after.extend_from_slice(&if p == original { input } else { thumbnail(p) });
                 }
             }
         }
-        let change = focus.map(|(x, y)| {
+        let reviewed = |i: usize| if provisional { convert(i, frame[i]) } else { Ok(frame[i]) };
+        let change = if let Some((x, y)) = focus {
             let i = y * w + x;
-            super::NativeChange { position: [area.x0 + x as i32, area.y0 + y as i32], before: source[i], after: frame[i] }
-        });
+            Some(super::NativeChange { position: [area.x0 + x as i32, area.y0 + y as i32], before: source[i], after: reviewed(i)? })
+        } else {
+            None
+        };
         let window = |(x, y): (usize, usize)| {
             let (cw, ch) = (w.min(92), h.min(92));
             let left = x.saturating_sub(cw / 2).min(w - cw);
             let top = y.saturating_sub(ch / 2).min(h - ch);
             (left, top, cw, ch)
         };
-        let closeup = focus.map(|position| {
+        let pair_at = |position| -> Result<_, String> {
             let (left, top, cw, ch) = window(position);
-            let mut pair = Vec::with_capacity(cw * ch * 8);
-            for row in top..top + ch {
-                let start = row * w + left;
-                for plane in [&source, &frame] {
-                    for &pixel in &plane[start..start + cw] {
-                        pair.extend_from_slice(&thumbnail(pixel));
-                    }
-                }
-            }
-            ([cw * 2, ch], pair)
-        });
-        let before = display_bytes(before, self.display.as_deref(), &stop)?;
-        let after = if changed == 0 { before.clone() } else { display_bytes(after, self.display.as_deref(), &stop)? };
-        let closeup = match closeup {
-            Some((size, pair)) => Some((size, display_bytes(pair, self.display.as_deref(), &stop)?)),
-            None => None,
-        };
-        let replacement = if let Some(linear) = proposal {
-            Replacement::NativeDraft { linear, values }
-        } else {
-            let staged = if changed == 0 { self.surface.snapshot_tiles(Rect::EMPTY) } else { self.stage(&source, &frame, check)? };
-            if verifying && backend == PreviewBackend::CpuFallback { Replacement::Correction(staged) } else { Replacement::Pixels(staged) }
-        };
-        let highlights = if let Some((x, y)) = brightest {
-            let (left, top, cw, ch) = window((x, y));
             let mut pair = Vec::with_capacity(cw * ch * 2);
             for row in top..top + ch {
                 check()?;
                 let start = row * w + left;
-                for plane in [&source, &frame] {
-                    pair.extend_from_slice(&plane[start..start + cw]);
+                pair.extend_from_slice(&source[start..start + cw]);
+                for i in start..start + cw {
+                    pair.push(reviewed(i)?);
                 }
             }
-            Some(HighlightReview { position: [area.x0 + x as i32, area.y0 + y as i32], size: [cw * 2, ch], pair, display: self.display })
+            Ok(([cw * 2, ch], pair))
+        };
+        let before = display_bytes(before, self.display.as_deref(), &stop)?;
+        let after = if changed == 0 { before.clone() } else { display_bytes(after, self.display.as_deref(), &stop)? };
+        let closeup = if let Some(position) = focus {
+            let (size, mut pair) = pair_at(position)?;
+            for pixel in &mut pair {
+                *pixel = thumbnail(*pixel);
+            }
+            Some((size, display_bytes(pair.into_flattened(), self.display.as_deref(), &stop)?))
         } else {
             None
+        };
+        let highlights = if let Some((x, y)) = brightest {
+            let (size, pair) = pair_at((x, y))?;
+            Some(HighlightReview { position: [area.x0 + x as i32, area.y0 + y as i32], size, pair, display: self.display.clone() })
+        } else {
+            None
+        };
+        let replacement = if provisional {
+            Replacement::NativeDraft { linear: frame, values }
+        } else {
+            let staged = if changed == 0 { self.surface.snapshot_tiles(Rect::EMPTY) } else { self.stage(&source, &frame, changed, check)? };
+            if correction { Replacement::Correction(staged) } else { Replacement::Pixels(staged) }
         };
         Ok(Output {
             highlights,
@@ -458,14 +481,15 @@ impl Crop<'_> {
         })
     }
 
-    fn stage(&self, source: &[[f32; 4]], frame: &[[f32; 4]], check: impl Fn() -> Result<(), &'static str>) -> Result<Surface, String> {
+    fn stage(&self, source: &[[f32; 4]], frame: &[[f32; 4]], changed: usize, check: impl Fn() -> Result<(), &'static str>) -> Result<Surface, String> {
         let area = self.area;
         let w = area.width() as usize;
         let mut staged = self.surface.snapshot_tiles(Rect::EMPTY);
         let format = self.surface.format();
         let stride = format.bytes_per_pixel();
         let offset = |x: i32, y: i32| (y - area.y0) as usize * w + (x - area.x0) as usize;
-        let differs = |i: usize| source[i][3] > 0.0 && source[i] != frame[i];
+        let dense = changed == frame.len();
+        let differs = |i: usize| dense || (source[i][3] > 0.0 && source[i] != frame[i]);
         for key in area.tiles() {
             check()?;
             let rect = area.intersect(&key.rect());
@@ -497,6 +521,64 @@ impl Crop<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_optics_draft_reuses_linear_frame_and_matches_staged_proofs() {
+        use craft_plugin_review::recipe::optics::{Optics, Pass};
+        use photocraft_doc::PixelFormat;
+
+        let stack =
+            Optics { version: 1, passes: vec![Pass::Bloom { radius: 2, threshold: 0., knee: 0., gain: 0.25, tint: [1.; 3] }] }.bind(None, 1., 1., 1.).unwrap();
+        for format in [PixelFormat::RGBA16, PixelFormat::RGBA32F] {
+            let mut surface = Surface::new(format);
+            let area = Rect::new(252, 7, 356, 9);
+            surface.fill_rect(area, &[0.25, 0.5, 0.75, 0.5]);
+            let crop = || Crop { surface: &surface, display: None, hdr: None, area, selection: None, paint: None, space: Primaries::Rec709, stack: &stack };
+            let samples = || Samples { source: vec![[0.25, 0.5, 0.75, 0.5]; 208], weights: Some(vec![0.25; 208]) };
+            let mut pixels = vec![[0.25, 0.125, 0.375, 0.5]; 208];
+            pixels[207] = [4.0, -0.5, 0.25, 0.5];
+            let original = pixels.clone();
+            let allocation = pixels.as_ptr();
+            let review = |pixels, backend| crop().review(samples(), Frame { pixels, backend, parity: None, correction: false }, vec![], || false).unwrap();
+            let draft = review(pixels, PreviewBackend::Provisional);
+            let Replacement::NativeDraft { linear, .. } = draft.replacement else { panic!() };
+            assert_eq!(linear.as_ptr(), allocation);
+            assert_eq!(linear, original);
+            let staged = review(original, PreviewBackend::Cpu);
+            assert_eq!(staged.changed, linear.len());
+            let Replacement::Pixels(ref output) = staged.replacement else { panic!() };
+            let output = output.read_region(area);
+            let input = surface.read_region(area);
+            for (before, after) in input.chunks_exact(4).zip(output.chunks_exact(4)) {
+                assert_eq!(before[3], after[3]);
+                assert_ne!(before[..3], after[..3]);
+            }
+            assert_eq!(draft.before, staged.before);
+            assert_eq!(draft.after, staged.after);
+            assert_eq!(draft.closeup, staged.closeup);
+            assert_eq!(draft.range_proof, staged.range_proof);
+            assert_eq!(draft.change.unwrap().after, staged.change.unwrap().after);
+            if format.sample == SampleType::F32 {
+                let highlights = draft.highlights.unwrap();
+                assert_eq!(highlights.position, [355, 8]);
+                assert_eq!(highlights.pair, staged.highlights.unwrap().pair);
+                assert_eq!(highlights.pair.last(), Some(&[2.1875, 0.125, 0.6875, 0.5]));
+            }
+        }
+    }
+
+    #[test]
+    fn native_optics_verification_reports_one_ulp_even_when_display_clips() {
+        let cpu = vec![[4.0, -0.25, 0.125, 0.5]; 4097];
+        let mut draft = cpu.clone();
+        draft[4096][0] = 4.0_f32.next_up();
+        assert_eq!(thumbnail(cpu[4096], true, None).map(code16), thumbnail(draft[4096], true, None).map(code16));
+        let Parity::Linear { differing, peak } = compare_linear(&draft, &cpu, true, &|| false).unwrap() else { panic!() };
+        assert_eq!(differing, 1);
+        assert_eq!(peak, draft[4096][0] - cpu[4096][0]);
+        let calls = std::cell::Cell::new(0);
+        assert!(compare_linear(&draft, &cpu, true, &|| calls.replace(calls.get() + 1) > 0).is_err());
+    }
 
     #[test]
     fn native_optics_display_p3_transforms_before_rounding_to_bytes() {
