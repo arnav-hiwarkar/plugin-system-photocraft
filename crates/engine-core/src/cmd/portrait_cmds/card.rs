@@ -1,7 +1,7 @@
 //! Two explicitly mapped variables. No data-set lookup, pixel replacement or file access.
 use crate::{Session, color_cmds::ColorExt};
 pub use craft_plugin_review::card::Values;
-use craft_plugin_review::card::{CardGrant, CardOffer};
+use craft_plugin_review::card::{CardGrant, CardOffer, CardRequest};
 use photocraft_doc::{DocId, Document, LayerContent, LayerId, TextLayer, VarKind, VariableDef};
 use serde_json::json;
 use std::sync::{
@@ -194,7 +194,7 @@ impl CardReview {
 
 struct Proposal {
     text: Option<TextLayer>,
-    values: Values,
+    card: CardRequest,
 }
 
 impl Proposal {
@@ -205,7 +205,7 @@ impl Proposal {
             let Some(LayerContent::Text(dest)) = doc.layer_mut(text).map(|l| &mut l.content) else { return Err(crate::EngineError::NoLayer(text)) };
             *dest = t.clone();
         }
-        doc.layer_mut(badge).ok_or(crate::EngineError::NoLayer(badge))?.visible = self.values.badge;
+        doc.layer_mut(badge).ok_or(crate::EngineError::NoLayer(badge))?.visible = self.card.values().badge;
         Ok(())
     }
 }
@@ -230,6 +230,7 @@ impl EnabledCard {
         Ok(())
     }
     pub fn invalidate(&mut self) {
+        self.grant.invalidate_preview();
         self.proposal = None;
         if let Some(stop) = self.pending.take() {
             stop.store(true, Ordering::Release);
@@ -239,8 +240,8 @@ impl EnabledCard {
     pub fn start(&mut self, s: &Session, values: &Values) -> Result<CardJob, String> {
         self.invalidate();
         self.check(s)?;
-        let values = self.grant.propose(&s.plugin_review, &self.target.current(s)?, values)?;
-        if values == self.original {
+        let card = self.grant.begin_preview(&s.plugin_review, &self.target.current(s)?, values)?;
+        if card.values() == &self.original {
             return Err("No changes. Edit the text or visibility first.".into());
         }
         let doc = &s.active().ok_or("Document closed.")?.doc;
@@ -265,7 +266,7 @@ impl EnabledCard {
             original_headline: self.original.headline.clone(),
             linear: canvas.encode_srgb,
             hdr: color.hdr_preview(doc),
-            values,
+            card,
             transform,
             cancellation,
             request,
@@ -278,7 +279,7 @@ impl EnabledCard {
         }
         self.pending = None;
         self.check(s)?;
-        if result.request.load(Ordering::Acquire) || &result.proposal.values != values {
+        if result.request.load(Ordering::Acquire) || result.proposal.card.values() != values {
             return Err("Preview changed. Preview again.".into());
         }
         self.proposal = Some(result.proposal);
@@ -305,7 +306,7 @@ impl EnabledCard {
         self.check(s).map_err(super::refuse)?;
         let proposal = self.proposal.ok_or_else(|| super::refuse("Preview first."))?;
         let current = self.target.current(s).map_err(super::refuse)?;
-        self.grant.finish_preview(&s.plugin_review, &current, &proposal.values).map_err(super::refuse)?;
+        self.grant.finish_request(&s.plugin_review, &current, &proposal.card).map_err(super::refuse)?;
         s.edit("Fill Variables", |doc, _| proposal.write(doc, &current))?;
         Ok(json!({"applied":true}))
     }
@@ -318,7 +319,7 @@ pub struct CardJob {
     original_headline: String,
     linear: bool,
     hdr: Option<crate::proof_sim::HdrPreview>,
-    values: Values,
+    card: CardRequest,
     transform: Option<Arc<craft_cms::Transform>>,
     cancellation: craft_plugin_review::Cancellation,
     request: Arc<AtomicBool>,
@@ -338,7 +339,7 @@ impl CardJob {
         check_stop()?;
         let generation = photocraft_raster::spill::read_error_generation();
         let doc = &self.doc;
-        let values = self.values;
+        let values = self.card.values();
         doc.scratch_health()?;
         let layers = doc.walk();
         if layers.len() != doc.layer_count() {
@@ -362,7 +363,7 @@ impl CardJob {
         } else {
             None
         };
-        let proposal = Proposal { text, values };
+        let proposal = Proposal { text, card: self.card };
         check_stop()?;
         let mut copy = (**doc).clone();
         proposal.write(&mut copy, &self.target).map_err(|e| e.to_string())?;
