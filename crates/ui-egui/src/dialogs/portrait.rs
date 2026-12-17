@@ -4,6 +4,8 @@ mod card;
 mod guides;
 mod matte;
 mod mix;
+#[cfg(not(target_arch = "wasm32"))]
+mod place;
 use craft::ui::contract::{Bind, Politeness, announce};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
@@ -19,6 +21,8 @@ use crate::PhotocraftApp;
 enum Accepted {
     #[cfg(not(target_arch = "wasm32"))]
     Art(Box<photocraft_engine::portrait_cmds::art::Preview>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Place(Box<place::Form>),
     Mix(Box<photocraft_engine::portrait_cmds::mix::Enabled>),
     Guides(Box<photocraft_engine::portrait_cmds::guides::Enabled>),
     Matte(Box<photocraft_engine::portrait_cmds::matte::EnabledMatte>),
@@ -29,6 +33,8 @@ enum Accepted {
 enum Action {
     #[cfg(not(target_arch = "wasm32"))]
     Art(art::Request),
+    #[cfg(not(target_arch = "wasm32"))]
+    Place(place::Request),
     MixEnable,
     MixPreview,
     GuideEnable,
@@ -244,6 +250,8 @@ struct Portrait {
     card: Option<card::Form>,
     #[cfg(not(target_arch = "wasm32"))]
     art: Option<art::Form>,
+    #[cfg(not(target_arch = "wasm32"))]
+    place: Option<place::Form>,
     mix: Option<mix::Form>,
     guides: Option<guides::Form>,
     matte: Option<matte::Form>,
@@ -334,6 +342,8 @@ impl Portrait {
         let result = import(session).and_then(|card| {
             if let Some(review) = card {
                 self.card = Some(card::Form::new(review));
+            } else if let Some(review) = session.review_place()? {
+                self.place = Some(place::Form::new(review));
             } else if let Some(review) = session.review_art()? {
                 self.art = Some(art::Form::new(review));
             } else if let Some(review) = session.review_mix()? {
@@ -364,6 +374,14 @@ impl Portrait {
     fn body(&mut self, ui: &mut egui::Ui) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(form) = &mut self.art {
+            form.show(ui, &mut self.action);
+            if let Some(error) = &self.error {
+                ui.label(error);
+            }
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(form) = &mut self.place {
             form.show(ui, &mut self.action);
             if let Some(error) = &self.error {
                 ui.label(error);
@@ -1070,6 +1088,10 @@ impl Portrait {
         if let Some(form) = &self.art {
             return form.ready();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(form) = &self.place {
+            return form.ready();
+        }
         if let Some(form) = &self.mix {
             return form.ready();
         }
@@ -1211,7 +1233,7 @@ impl Portrait {
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Action::Choose | Action::ChooseFolder | Action::Art(_) => return Ok(()),
+            Action::Choose | Action::ChooseFolder | Action::Place(_) | Action::Art(_) => return Ok(()),
             #[cfg(not(target_arch = "wasm32"))]
             Action::ReviewEntry(entry) => {
                 self.open_package(session, |s| s.import_package_entry(&entry))?;
@@ -1402,6 +1424,10 @@ impl StackDialog for Portrait {
             if let Some(form) = &mut self.art {
                 return form.accept().map(|p| DialogResult::Ok(Accepted::Art(p)));
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(form) = self.place.take() {
+                return Some(DialogResult::Ok(Accepted::Place(Box::new(form))));
+            }
             if let Some(form) = &mut self.mix {
                 return form.enabled.take().map(|tool| DialogResult::Ok(Accepted::Mix(Box::new(tool))));
             }
@@ -1430,6 +1456,24 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 let outcome = match enabled {
                     #[cfg(not(target_arch = "wasm32"))]
                     Accepted::Art(tool) => tool.apply(&mut app.session),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Accepted::Place(mut form) => {
+                        let Some(tool) = form.accept() else {
+                            app.session.clear_plugin_review();
+                            return;
+                        };
+                        let result = tool.apply(&mut app.session);
+                        if let Err(error) = &result
+                            && form.check(&app.session).is_ok()
+                        {
+                            form.reset();
+                            announce(ctx, error.to_string(), Politeness::Polite);
+                            app.framework.dialogs.open(Portrait { place: Some(*form), error: Some(error.to_string()), ..Portrait::default() });
+                            ctx.request_repaint();
+                            return;
+                        }
+                        result
+                    }
                     Accepted::Mix(tool) => tool.apply(&mut app.session),
                     Accepted::Guides(tool) => tool.apply(&mut app.session),
                     Accepted::Matte(tool) => tool.apply(&mut app.session),
@@ -1455,6 +1499,29 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         dialog.imported(Err(error));
         ctx.request_repaint();
         return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(form) = &mut dialog.place {
+        if let Err(error) = form.check(&app.session) {
+            app.session.clear_plugin_review();
+            announce(ctx, error.clone(), Politeness::Polite);
+            dialog.imported(Err(error));
+            ctx.request_repaint();
+            return;
+        }
+        if dialog.action.is_none()
+            && let Some(result) = form.poll(&app.session)
+        {
+            match result {
+                Ok(()) => announce(ctx, tl!("Private placement preview ready.").to_string(), Politeness::Polite),
+                Err(error) => {
+                    announce(ctx, error.clone(), Politeness::Polite);
+                    dialog.error = Some(error);
+                }
+            }
+            ctx.request_repaint();
+            return;
+        }
     }
     if let Some(Err(error)) = dialog
         .guides
@@ -1567,6 +1634,16 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     ctx.request_repaint();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Action::Place(request) = action {
+        if let Err(e) = place::request(app, ctx, request) {
+            announce(ctx, e.clone(), Politeness::Polite);
+            if let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>() {
+                dialog.error = Some(e);
+            }
+        }
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if let Action::Art(request) = action {
         if let Err(e) = art::request(app, ctx, request) {

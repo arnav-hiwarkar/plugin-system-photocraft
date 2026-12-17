@@ -213,6 +213,10 @@ pub struct Session {
     art_apply: Option<Box<portrait_cmds::art::Preview>>,
     #[cfg(not(target_arch = "wasm32"))]
     art_generation: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    place_generation: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    place_apply: Option<Box<portrait_cmds::place::Preview>>,
     guide_apply: Option<Box<portrait_cmds::guides::Enabled>>,
     mix_apply: Option<Box<portrait_cmds::mix::Enabled>>,
     matte_apply: Option<Box<portrait_cmds::matte::EnabledMatte>>,

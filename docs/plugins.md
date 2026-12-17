@@ -12,7 +12,18 @@ Open **Filter → Plugins → Plugin Package…** with a document open. Each pac
 
 Use Tab and Shift+Tab to move between search, favorites and the package controls. Press Space on a focused button to activate it. Search or mark favorites while packages are Off. Check any conflict or compatibility message. Refresh after changing files. Browsing grants no access to the document.
 
-Review a guide layout, pattern, path or mask tool, selection package or card. PhotoCraft reopens the file and checks its digest before showing the permissions and available targets. **Back to packages** leaves a selection review. For a mask tool, card or enabled selection, use **Disable and discard preview** to return to the list. A replacement attempt discards the old preview and consent even if the file is missing or has changed. Enable the new selection or mapped variables explicitly, preview privately and choose **Apply** for one undoable edit.
+Review a placement, guide layout, pattern, path or mask tool, selection package or card. PhotoCraft reopens the file and checks its digest before showing the permissions and available targets. **Back to packages** leaves a selection review. For a mask tool, card or enabled selection, use **Disable and discard preview** to return to the list. A replacement attempt discards the old preview and consent even if the file is missing or has changed. Enable the new selection or mapped variables explicitly, preview privately and choose **Apply** for one undoable edit.
+
+## Place a PNG as an editable layer on desktop
+
+In a still 8-bit sRGB document, activate an unlocked pixel layer in composite view. Turn off HDR preview, proof colors and gamut warnings. Use a single canvas up to 8192 pixels per side and 16,777,216 pixels total.
+
+1. Open **Filter → Plugins → Plugin Package…** and choose a placement package from a file or the local library. Check the package identity and destination. The package chooses **Fit inside canvas** or **Natural size**. It cannot supply an image path.
+2. Use **Choose PNG…** to select one regular local file. PhotoCraft reads that file to show its thumbnail, filename, dimensions and BLAKE3 digest. No neighboring images are discovered. Choose a still PNG up to 16 MiB, 4096 pixels per side and 8,388,608 pixels total. The decoder must produce 8-bit samples without warnings. Untagged pixels are treated as sRGB. Non-sRGB ICC profiles and CICP tags are refused.
+3. Set **Left (px)** and **Top (px)** or center the image. Fit scales up or down proportionally to the nearest whole pixel using nearest-neighbor sampling. Natural size keeps one source pixel per canvas pixel and requires the entire image to fit. The current selection does not clip the new layer.
+4. Approve the image and position, then choose **Preview placement**. The private preview shows the new layer alone across the canvas. **Stop preview**, changing position or choosing another file clears approval. **Disable and discard preview** returns to the package list.
+5. Use **Check file again** to verify the source. Preview and Apply also recheck its digest. If it changed or went missing, use **Change or relink PNG…**, inspect the new thumbnail and approve again. A document, selection or package change requires a fresh review.
+6. Choose **Apply** to add one editable top pixel layer. Undo removes it in one step. Save the native document and reopen it without the PNG or the package. The document contains the placed pixels and stores no source link.
 
 ## Add editable layout guides on desktop
 

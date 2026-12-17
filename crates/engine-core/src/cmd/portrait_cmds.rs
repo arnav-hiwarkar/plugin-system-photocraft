@@ -5,6 +5,8 @@ pub mod guides;
 pub mod matte;
 pub mod mix;
 mod native_optics;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod place;
 pub use native_optics::{HighlightReview, LinearRange, RangeProof};
 
 use crate::color_cmds::ColorExt;
@@ -1423,6 +1425,10 @@ pub(crate) fn preflight(s: &Session) -> Result<()> {
     if let Some(art) = &s.art_apply {
         return art.check(s).map_err(refuse);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(place) = &s.place_apply {
+        return place.check(s).map_err(refuse);
+    }
     if let Some(guides) = &s.guide_apply {
         return guides.check(s).map_err(refuse);
     }
@@ -1445,6 +1451,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(art) = s.art_apply.take() {
         return art.commit(s);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(place) = s.place_apply.take() {
+        return place.commit(s);
     }
     if let Some(guides) = s.guide_apply.take() {
         return guides.commit(s);
