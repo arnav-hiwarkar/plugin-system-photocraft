@@ -338,6 +338,7 @@ impl PatternRecovery {
     /// suite digest so the existing grant verifies it again at Enable and Apply.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn recover_from_library(&self, session: &mut super::Session, catalog: &Catalog, shown: &Entry) -> Result<MatteReview, String> {
+        session.clear_plugin_review();
         if session.authorize.is_some() {
             return Err("Choose the package directly in the editor.".into());
         }
@@ -348,7 +349,6 @@ impl PatternRecovery {
         {
             return Err("The library match changed. Review the current source again.".into());
         }
-        session.clear_plugin_review();
         let result = entry.open(&mut session.plugin_review).and_then(|_| self.review(session));
         if result.is_err() {
             session.clear_plugin_review();

@@ -108,3 +108,27 @@ fn swapping_only_a_sibling_expires_library_recovery_and_pending_pattern_edits() 
     assert!(tool.apply(&mut s).is_err());
     assert!(std::sync::Arc::ptr_eq(&before, &s.active().unwrap().doc));
 }
+
+#[test]
+fn failed_explicit_recovery_invalidates_a_prior_preview_even_for_identical_bytes() {
+    let mut s = generated();
+    let saved = s.saved_pattern().unwrap().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let package = collection(1);
+    std::fs::write(folder.path().join("first.craftplugin"), &package).unwrap();
+    let original = Catalog::scan(folder.path(), || false).unwrap();
+    let shown = saved.library_entry(&original).unwrap();
+    let mut review = saved.recover_from_library(&mut s, &original, shown).unwrap();
+    review.set_pattern_controls(77, 0.5).unwrap();
+    let mut tool = review.enable(&s).unwrap();
+    let output = tool.start(&s).unwrap().render(&AtomicBool::new(false)).unwrap();
+    tool.accept(&s, output).unwrap();
+    std::fs::write(folder.path().join("second.craftplugin"), &package).unwrap();
+    let refreshed = Catalog::scan(folder.path(), || false).unwrap();
+    assert!(saved.library_entry(&refreshed).is_err());
+    assert!(s.plugin_review_status().is_some());
+    assert!(saved.recover_from_library(&mut s, &refreshed, shown).is_err());
+    assert!(s.plugin_review_status().is_none());
+    assert!(tool.apply(&mut s).is_err());
+    assert!(s.saved_pattern().unwrap().unwrap() == saved);
+}
