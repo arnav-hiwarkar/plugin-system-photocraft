@@ -116,14 +116,19 @@ fn filtered(job: &MatteJob, filter: Filter, selection: &Surface, area: Rect, sto
     Ok(surface)
 }
 
-pub(super) fn curves(s: &crate::Session, rows: &[Curves], plan: Option<Box<super::develop::Plan>>) -> Result<Recipe, String> {
-    let doc = &s.active().ok_or("Document closed.")?.doc;
+pub(super) fn check_budget(doc: &Document, added: usize) -> Result<(), String> {
     super::check_canvas(doc.size)?;
-    let count = doc.layer_count().saturating_add(rows.len());
+    let count = doc.layer_count().saturating_add(added);
     let pixels = doc.size.width as usize * doc.size.height as usize;
     if count > 512 || count.saturating_mul(pixels) > 268_435_456 {
         return Err("Reduce the layer count or canvas size before previewing Curves.".into());
     }
+    Ok(())
+}
+
+pub(super) fn curves(s: &crate::Session, rows: &[Curves], plan: Option<Box<super::develop::Plan>>) -> Result<Recipe, String> {
+    let doc = &s.active().ok_or("Document closed.")?.doc;
+    check_budget(doc, rows.len())?;
     let mut taken: std::collections::HashSet<String> = doc.walk().into_iter().map(|(_, _, l)| l.name.clone()).collect();
     let mut effects = Vec::with_capacity(rows.len());
     for row in rows {
@@ -139,30 +144,51 @@ pub(super) fn insert(doc: &mut Document, source: LayerId, layers: impl IntoItera
     layers.into_iter().fold(source, |below, layer| doc.insert_above(Some(below), layer))
 }
 
-type Preview = (Vec<Layer>, [usize; 2], Vec<u8>);
+type Preview = (Vec<Layer>, [usize; 2], Vec<u8>, Option<String>);
 
 pub(super) fn render(job: &MatteJob, stop: impl Fn() -> bool) -> Result<Preview, String> {
     check(&stop)?;
     let bounds = job.scope.target.bounds;
     let scratch = spill::read_error_generation();
+    let mut proposal = None;
     let (layers, preview) = match &job.scope.recipe {
-        Recipe::Curves(rows, plan) => {
+        Recipe::Curves(..) | Recipe::Match(..) => {
             let source = job.scope.composite.as_ref().and_then(|c| c.0.upgrade()).ok_or("Document changed.")?;
             source.scratch_health()?;
-            let mask = if let Some(plan) = plan {
-                plan.coverage(&source, bounds, &stop)?
+            let (area, mask) = if let Recipe::Curves(_, Some(plan)) = &job.scope.recipe {
+                (bounds, plan.coverage(&source, bounds, &stop)?)
             } else {
                 let selection = job.selection.as_ref().ok_or("Missing selection.")?;
-                let (_, mask) = scan(selection, bounds, false, &stop)?;
+                let (area, mask) = scan(selection, bounds, false, &stop)?;
                 selection.region_health(bounds)?;
-                mask
+                (area, mask)
             };
             spill::check_since(scratch)?;
+            let matched;
+            let rows = match &job.scope.recipe {
+                Recipe::Curves(rows, _) => rows.as_slice(),
+                Recipe::Match(transfer, Some(reference)) => {
+                    let estimate = super::matching::estimate(&source, [*reference, job.scope.target.layer], area, &mask, transfer, &stop)?;
+                    let c = estimate.curves;
+                    let name = crate::presets::unique_name_by("Curves", |name| source.walk().into_iter().any(|(_, _, layer)| layer.name == name));
+                    proposal = Some(format!(
+                        "{name} · sample confidence {:.1}% · input → output (0–255)\nRed {:?}\nGreen {:?}\nBlue {:?}",
+                        estimate.confidence * 100.,
+                        c.red,
+                        c.green,
+                        c.blue
+                    ));
+                    matched = [(name, c)];
+                    &matched[..]
+                }
+                _ => return Err("Missing Curves inputs.".into()),
+            };
             let mut doc = (*source).clone();
             let mut layers = Vec::with_capacity(rows.len());
             for (name, c) in rows {
                 check(&stop)?;
                 let mut layer = Layer::new(name.clone(), LayerContent::Adjustment(adjustment(c)?));
+                layer.clipped = matches!(job.scope.recipe, Recipe::Match(..));
                 // Surface clones share the immutable coverage tiles until edited.
                 layer.mask = Some(LayerMask { surface: mask.clone(), ..LayerMask::hide_all() });
                 layers.push(layer);
@@ -214,7 +240,7 @@ pub(super) fn render(job: &MatteJob, stop: impl Fn() -> bool) -> Result<Preview,
     let (size, rgba) = preview.finish(job.display.as_deref(), &stop)?;
     spill::check_since(scratch)?;
     check(&stop)?;
-    Ok((layers, size, rgba))
+    Ok((layers, size, rgba, proposal))
 }
 
 // Alpha-weight straight color and average the independent mask (filter alpha

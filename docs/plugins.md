@@ -270,6 +270,16 @@ The package can sample original selected color up to 64 source pixels in each di
 
 Use **Compare the strongest change up close** for a magnified pair of crops around the largest opacity-weighted RGB channel difference. The left half is the original. The right half uses the same full-resolution pixels staged for Apply. The changed count excludes pixels that round back to their original color. A preview with no color changes cannot overwrite the source. An explicitly requested copy is still available. Undo restores the previous layer and visibility in one edit.
 
+## Match color between layers
+
+Place the reference below the active target so you can see the result. Use two distinct visible, unmasked, top-level Normal pixel layers at full opacity in an 8-bit sRGB document. Unlock and unlink the target. Make a selection covering useful color variation on both layers. Its bounding rectangle can contain up to 4,194,304 pixels. The canvas and composite limits for Curves also apply.
+
+Open a Match package from the picker or library. Choose **Reference**, check both layer names and IDs, then approve and enable. Both samples use the same selection. Gaps and transparent pixels contribute nothing. Partial coverage and alpha reduce sample weight. Small or flat samples may be rejected.
+
+Choose **Preview color and mask** to inspect the private composite, selection mask and proposed RGB channel points. Confidence measures sample support and tonal spread. Judge the visual result yourself. **Stop preview** discards the attempt. Changes to the document require fresh review.
+
+**Apply** adds one editable Curves layer clipped to the target with a copy of the selection as its mask. The reference and target pixels stay intact. Undo once to remove the adjustment, or save as `.pcraft` to edit it later without the package.
+
 ## Combine saved channels for Curves
 
 Open a Develop package on the same layer and canvas described for Curves below. A selection is optional and stays unchanged. Use a document with at most 64 saved channels. Choose **First alpha** and **Second alpha** by number and name. Each must be a different named 8-bit grayscale alpha with a valid channel name. Spot channels are excluded.

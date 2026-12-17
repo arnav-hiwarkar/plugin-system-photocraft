@@ -2,6 +2,7 @@
 mod channel;
 mod develop;
 pub use channel::NewChannel;
+mod matching;
 mod native;
 mod pattern;
 mod retouch;
@@ -30,6 +31,7 @@ use std::sync::{
 #[derive(Clone, PartialEq)]
 enum Recipe {
     Curves(Vec<(String, Curves)>, Option<Box<develop::Plan>>),
+    Match(craft_plugin_review::field::matching::Transfer, Option<LayerId>),
     Filter(Filter),
     Pattern(Pattern, [u32; 2]),
     Retouch(Retouch, Rect),
@@ -82,7 +84,8 @@ fn check_canvas(size: photocraft_geom::Size) -> Result<(), String> {
 
 impl Scope {
     fn read(s: &Session, recipe: &Recipe) -> Result<Self, String> {
-        let target = super::target(s, [None, None], true).map_err(|e| e.to_string())?;
+        let reference = if let Recipe::Match(_, id) = recipe { *id } else { None };
+        let target = super::target(s, [reference, None], true).map_err(|e| e.to_string())?;
         let d = s.active().ok_or("Document closed.")?;
         let layer = d.doc.layer(target.layer).ok_or("Layer removed.")?;
         if s.authorize.is_some() || s.color_restrict.is_some() || s.filter_mask_layer.is_some() || d.doc.timeline.is_some() || layer.video.is_some() {
@@ -125,7 +128,7 @@ impl Scope {
         } else if target.selection.is_none() {
             return Err("Make a selection to limit this tool.".into());
         }
-        let display = if matches!(recipe, Recipe::Curves(..) | Recipe::Filter(_)) {
+        let display = if matches!(recipe, Recipe::Curves(..) | Recipe::Match(..) | Recipe::Filter(_)) {
             super::unlinked_target(s, target.layer).map_err(|e| e.to_string())?;
             if target.format.sample != SampleType::U8 || profile != Profile::Srgb || layer.locks != Default::default() {
                 return Err("Choose an unlocked 8-bit sRGB layer.".into());
@@ -147,7 +150,7 @@ impl Scope {
             None
         };
         Ok(Self {
-            composite: matches!(recipe, Recipe::Curves(..)).then(|| Composite(Arc::downgrade(&d.doc))),
+            composite: matches!(recipe, Recipe::Curves(..) | Recipe::Match(..)).then(|| Composite(Arc::downgrade(&d.doc))),
             display,
             active: s.active_generation(),
             selected: d.selected_layers().to_vec(),
@@ -164,6 +167,7 @@ impl Scope {
 
 pub struct MatteReview {
     offer: ToolOffer,
+    references: Vec<(LayerId, u64, String)>,
     scope: Scope,
 }
 
@@ -180,6 +184,10 @@ impl Session {
             Command::Develop(recipe) => {
                 let plan = develop::Plan::new(&self.active().ok_or("Document closed.")?.doc, recipe)?;
                 native::curves(self, &recipe.adjustments, Some(Box::new(plan)))?
+            }
+            Command::Match(transfer) => {
+                native::check_budget(&self.active().ok_or("Document closed.")?.doc, 1)?;
+                Recipe::Match(craft_plugin_review::field::matching::Transfer { strength: transfer.strength }, None)
             }
             Command::Filter(f) => Recipe::Filter(*f),
             Command::Pattern(p) => {
@@ -211,7 +219,17 @@ impl Session {
             _ => return Err("Unsupported PhotoCraft tool.".into()),
         };
         let scope = Scope::read(self, &recipe)?;
-        Ok(Some(MatteReview { offer, scope }))
+        let references = if matches!(recipe, Recipe::Match(..)) {
+            let doc = &self.active().ok_or("Document closed.")?.doc;
+            let choices = super::reference_layers(doc, scope.target.layer);
+            if choices.is_empty() {
+                return Err("Add a different visible, unmasked Normal 8-bit RGB reference layer.".into());
+            }
+            choices
+        } else {
+            Vec::new()
+        };
+        Ok(Some(MatteReview { offer, scope, references }))
     }
 }
 
@@ -238,7 +256,7 @@ impl MatteReview {
     }
 
     pub fn is_curves(&self) -> bool {
-        matches!(self.scope.recipe, Recipe::Curves(..))
+        matches!(self.scope.recipe, Recipe::Curves(..) | Recipe::Match(..))
     }
     pub fn is_filter(&self) -> bool {
         matches!(self.scope.recipe, Recipe::Filter(_))
@@ -266,6 +284,19 @@ impl MatteReview {
                     t.bounds.height(),
                     s.profile,
                     t.format.sample
+                );
+            }
+            Recipe::Match(_, id) => {
+                let reference = self.references.iter().find(|item| Some(item.0) == *id).map_or("choose a layer", |item| item.2.as_str());
+                return format!(
+                    "Read selected pixels from reference {reference} and target {} (#{}). Clip editable Curves to the target using the selection as a mask. {} #{} · revision {} · {} × {} · 8-bit sRGB",
+                    s.layer,
+                    t.layer.0,
+                    s.document,
+                    t.doc.0,
+                    t.revision,
+                    t.bounds.width(),
+                    t.bounds.height()
                 );
             }
             Recipe::Curves(_, Some(plan)) => {
@@ -302,6 +333,7 @@ impl MatteReview {
     }
     pub fn settings(&self) -> String {
         let r = match &self.scope.recipe {
+            Recipe::Match(t, _) => return format!("Match strength {:.1}% · selected sRGB pixels on both layers", t.strength * 100.),
             Recipe::Curves(rows, plan) => {
                 let mut list = String::from("Apply from bottom to top · input → output (0–255)");
                 if let Some(plan) = plan {
@@ -379,6 +411,9 @@ impl MatteReview {
         settings
     }
     pub fn enable(&self, s: &Session) -> Result<EnabledMatte, String> {
+        if matches!(self.scope.recipe, Recipe::Match(_, None)) {
+            return Err("Choose a reference layer first.".into());
+        }
         if let Recipe::Curves(_, Some(plan)) = &self.scope.recipe {
             plan.pair()?;
         }
@@ -448,7 +483,7 @@ impl EnabledMatte {
             Recipe::Stroke(..) | Recipe::Retouch(..) if !(1..=64).contains(&strokes.len()) || strokes.iter().any(|v| !(1..=256).contains(&v.len())) => {
                 return Err("Draw 1–64 strokes of 1–256 samples each.".into());
             }
-            Recipe::Curves(..) | Recipe::Filter(_) | Recipe::Matte(..) | Recipe::Pattern(..) if !strokes.is_empty() => {
+            Recipe::Curves(..) | Recipe::Match(..) | Recipe::Filter(_) | Recipe::Matte(..) | Recipe::Pattern(..) if !strokes.is_empty() => {
                 return Err("This tool does not take strokes.".into());
             }
             _ => {}
@@ -461,7 +496,7 @@ impl EnabledMatte {
             (None, s.color().canvas_display(doc).map_err(|e| e.to_string())?.transform.clone(), None, None)
         } else if matches!(self.recipe, Recipe::Curves(_, Some(_))) {
             (None, retouch::display(s)?, None, None)
-        } else if matches!(self.recipe, Recipe::Curves(..) | Recipe::Filter(_)) {
+        } else if matches!(self.recipe, Recipe::Curves(..) | Recipe::Match(..) | Recipe::Filter(_)) {
             let bounds = scope.target.bounds;
             let selection = doc.selection.as_ref().ok_or("Missing selection.")?.snapshot_tiles(bounds);
             if matches!(self.recipe, Recipe::Filter(_)) {
@@ -510,7 +545,7 @@ impl EnabledMatte {
         let id = scope.target.layer;
         let load = self.recipe.load();
         match result.output {
-            Output::Layers(layers) => {
+            Output::Layers(layers, _) => {
                 let bounds = scope.target.bounds;
                 let doc = &s.active().ok_or(crate::EngineError::NoDocument)?.doc;
                 let saved = if let Recipe::Curves(_, Some(plan)) = &self.recipe {
@@ -619,7 +654,7 @@ pub struct MatteJob {
 }
 
 enum Output {
-    Layers(Vec<photocraft_doc::Layer>),
+    Layers(Vec<photocraft_doc::Layer>, Option<String>),
     Pattern(Box<pattern::Material>),
     Correction { correction: Surface, surface: Surface, area: Rect },
     Channel(photocraft_doc::AlphaChannel),
@@ -640,9 +675,9 @@ impl MatteJob {
         let bounds = self.scope.target.bounds;
         let (w, h) = (bounds.width() as usize, bounds.height() as usize);
         let coverage = match &self.scope.recipe {
-            Recipe::Curves(..) | Recipe::Filter(_) => {
-                let (layers, size, rgba) = native::render(&self, cancelled)?;
-                return Ok(MatteResult { output: Output::Layers(layers), size, rgba, stop: self.stop, ticket: self.ticket });
+            Recipe::Curves(..) | Recipe::Match(..) | Recipe::Filter(_) => {
+                let (layers, size, rgba, proposal) = native::render(&self, cancelled)?;
+                return Ok(MatteResult { output: Output::Layers(layers, proposal), size, rgba, stop: self.stop, ticket: self.ticket });
             }
             Recipe::Pattern(p, period) => {
                 let (material, size, rgba) = pattern::render(p, *period, &self.scope, self.display.as_deref(), cancelled)?;
@@ -689,7 +724,7 @@ impl MatteJob {
         let scratch = spill::read_error_generation();
         let rows = Matte::MAX_SPAN / w;
         let (read_pixels, read_selection, read_mask) = match &self.scope.recipe {
-            Recipe::Curves(..) | Recipe::Filter(_) | Recipe::Pattern(..) => return Err("Unexpected layer in coverage pass.".into()),
+            Recipe::Curves(..) | Recipe::Match(..) | Recipe::Filter(_) | Recipe::Pattern(..) => return Err("Unexpected layer in coverage pass.".into()),
             Recipe::Stroke(..) | Recipe::Retouch(..) => (false, true, true),
             Recipe::Matte(m, _) => (
                 matches!(m.source, Source::Alpha | Source::Luminance),

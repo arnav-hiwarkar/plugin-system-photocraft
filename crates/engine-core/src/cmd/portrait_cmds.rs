@@ -326,6 +326,19 @@ fn visible_target(s: &Session, id: LayerId) -> Result<()> {
     Ok(())
 }
 
+fn reference_layers(doc: &photocraft_doc::Document, target: LayerId) -> Vec<(LayerId, u64, String)> {
+    let mut references = Vec::new();
+    for (index, layer) in doc.layers.iter().enumerate().rev() {
+        if layer.id != target
+            && plain_visible(layer, doc.layers.get(index + 1))
+            && let Ok(surface) = plain_rgb(layer)
+        {
+            references.push((layer.id, surface.generation(), format!("{} (#{})", layer.name, layer.id.0)));
+        }
+    }
+    references
+}
+
 fn plain_visible(layer: &Layer, above: Option<&Layer>) -> bool {
     layer.visible
         && !layer.clipped
@@ -1192,14 +1205,7 @@ impl Session {
             }
             flat_target(self, target.layer).map_err(|e| e.to_string())?;
             plain_rgb(crate::active_layer_of(self)?).map_err(|e| e.to_string())?;
-            for (index, layer) in d.doc.layers.iter().enumerate().rev() {
-                if layer.id != target.layer
-                    && plain_visible(layer, d.doc.layers.get(index + 1))
-                    && let Ok(surface) = plain_rgb(layer)
-                {
-                    references.push((layer.id, surface.generation(), format!("{} (#{})", layer.name, layer.id.0)));
-                }
-            }
+            references = reference_layers(&d.doc, target.layer);
         }
         let copy_allowed = !offer.required.reference
             && matches!(offer.settings, Settings::Portrait { .. } | Settings::Grade { .. })

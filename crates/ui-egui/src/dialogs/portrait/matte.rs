@@ -7,6 +7,7 @@ use photocraft_engine::{
 pub(super) struct Form {
     review: MatteReview,
     chosen: bool,
+    reference: Option<usize>,
     pad: Option<Pad>,
     pub(super) tablet: bool,
     pub(super) enabled: Option<EnabledMatte>,
@@ -17,7 +18,7 @@ pub(super) struct Form {
 impl Form {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn new(review: MatteReview) -> Self {
-        Self { review, pad: None, tablet: false, chosen: false, enabled: None, preview: None, running: None }
+        Self { review, reference: None, pad: None, tablet: false, chosen: false, enabled: None, preview: None, running: None }
     }
 
     pub(super) fn ready(&self) -> bool {
@@ -77,7 +78,27 @@ impl Form {
         ui.label(self.review.settings());
         let retouch = self.review.is_retouch();
         let pattern = self.review.pattern_period();
-        if let Some(sources) = sources {
+        let matching = self.review.match_references().next().is_some();
+        if matching {
+            ui.label(tl!(
+                "Choose a reference. Match compares selected pixels on both layers. One undo removes the clipped Curves layer and its editable selection mask."
+            ));
+            if self.enabled.is_none() {
+                let mut selected = None;
+                for (index, label) in self.review.match_references().enumerate() {
+                    if ui.radio_value(&mut self.reference, Some(index), format!("{} · {label}", tl!("Reference"))).changed() {
+                        selected = Some(index);
+                    }
+                }
+                if let Some(index) = selected {
+                    self.chosen = false;
+                    if let Err(error) = self.review.choose_match_reference(index) {
+                        self.reference = None;
+                        ui.label(error);
+                    }
+                }
+            }
+        } else if let Some(sources) = sources {
             ui.label(tl!("Choose two different saved channels in order. The selection stays unchanged. One undo removes the new alpha and all adjustments with their separate masks."));
             if self.enabled.is_none()
                 && let Some((choices, name)) = self.review.alpha_inputs()
@@ -139,7 +160,9 @@ impl Form {
         ui.separator();
         if self.enabled.is_none() {
             ui.strong(tl!("Off"));
-            ui.checkbox(&mut self.chosen, self.review.destination());
+            ui.add_enabled_ui(!matching || self.reference.is_some(), |ui| {
+                ui.checkbox(&mut self.chosen, self.review.destination());
+            });
             if ui.add_enabled(self.chosen, egui::Button::new(tl!("Enable for this target"))).clicked() {
                 *action = Some(Action::MatteEnable);
             }
@@ -177,6 +200,10 @@ impl Form {
                 *action = Some(Action::MattePreview);
             }
             if let Some(image) = &mut self.preview {
+                if let Some(proposal) = self.enabled.as_ref().and_then(EnabledMatte::match_proposal) {
+                    ui.label(proposal);
+                    ui.label(tl!("Confidence reflects sample coverage and channel spread. Check the color match visually."));
+                }
                 let caption = ui.label(if self.review.is_filter() {
                     tl!("Fully selected bounds · isolated output above, alpha below. White is opaque.")
                 } else if develop {

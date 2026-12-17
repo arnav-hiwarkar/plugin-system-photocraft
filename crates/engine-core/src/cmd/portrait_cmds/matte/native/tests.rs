@@ -333,3 +333,100 @@ fn develop_respects_reversed_source_order_and_ignores_an_existing_selection() {
     assert_eq!(doc.selection, selection);
     assert_eq!(doc.channels[2].surface.sample_channel(3, 0, 0), 1.);
 }
+
+fn match_session(space: craft_cms::Builtin) -> Session {
+    let mut s = crate::session();
+    s.execute("file.new", json!({"width":96,"height":1,"mode":"rgb","depth":8})).unwrap();
+    s.edit("Two ramps", |doc, active| {
+        let id = active.unwrap();
+        crate::extra_cmds::background_to_layer_for_mask(doc, id);
+        doc.icc_profile = Some(space.profile().to_bytes());
+        let mut target = Surface::new(PixelFormat::RGBA8);
+        let mut reference = Surface::new(PixelFormat::RGBA8);
+        let mut selection = Surface::new(PixelFormat::GRAY8);
+        for x in 0..96 {
+            let v = (x as f32 + 10.) / 160.;
+            target.write_pixel(x, 0, &[v, v, v, if x == 40 { 0. } else { 1. }]);
+            reference.write_pixel(x, 0, &[v + 0.2, v + 0.2, v + 0.2, 1.]);
+            selection.write_pixel(
+                x,
+                0,
+                &[match x {
+                    0..=5 | 32 => 0.,
+                    33 => 0.5,
+                    _ => 1.,
+                }],
+            );
+        }
+        doc.layer_mut(id).unwrap().content = LayerContent::Raster(target);
+        doc.layers.insert(0, Layer::new("Reference", LayerContent::Raster(reference)));
+        doc.selection = Some(selection);
+        Ok(())
+    })
+    .unwrap();
+    let bytes = Tool {
+        schema: "craft.tool.1".into(),
+        id: "studio.example.match".into(),
+        title: "Match".into(),
+        version: [1, 0, 0],
+        command: Command::Match(Default::default()),
+    }
+    .pack()
+    .unwrap();
+    s.import_plugin_for_review(&bytes).unwrap();
+    s
+}
+
+#[test]
+fn match_requires_a_distinct_reference_and_rejects_stale_or_cancelled_samples() {
+    assert!(match_session(craft_cms::Builtin::DisplayP3).review_matte().is_err());
+    let mut s = match_session(craft_cms::Builtin::Srgb);
+    let mut review = s.review_matte().unwrap().unwrap();
+    assert_eq!(review.match_references().count(), 1);
+    assert!(review.match_references().next().unwrap().contains("Reference"));
+    assert!(review.enable(&s).is_err());
+    review.choose_match_reference(0).unwrap();
+    let mut tool = review.enable(&s).unwrap();
+    assert!(tool.start(&s).unwrap().render(&AtomicBool::new(true)).is_err());
+    assert!(tool.match_proposal().is_none());
+    let result = tool.start(&s).unwrap().render(&AtomicBool::new(false)).unwrap();
+    tool.accept(&s, result).unwrap();
+    let doc = std::sync::Arc::make_mut(s.active_mut().unwrap().doc_mut());
+    doc.layers[0].surface_mut().unwrap().write_pixel(21, 0, &[0.; 4]);
+    assert!(tool.apply(&mut s).is_err());
+    assert_eq!(s.active().unwrap().doc.layers.len(), 2);
+}
+
+#[test]
+fn match_preview_is_a_single_persistent_clipped_edit_with_selection_coverage() {
+    let mut s = match_session(craft_cms::Builtin::Srgb);
+    let mut review = s.review_matte().unwrap().unwrap();
+    review.choose_match_reference(0).unwrap();
+    let mut tool = review.enable(&s).unwrap();
+    let before = &s.active().unwrap().doc;
+    let original = photocraft_compose::render(before, before.bounds()).into_px();
+    let job = tool.start(&s).unwrap();
+    let display = job.display.clone();
+    let (_, preview) = tool.accept(&s, job.render(&AtomicBool::new(false)).unwrap()).unwrap();
+    assert!(tool.match_proposal().unwrap().contains("confidence"));
+    assert_eq!(s.active().unwrap().doc.layers.len(), 2);
+    tool.apply(&mut s).unwrap();
+    s.clear_plugin_review();
+    let bytes = photocraft_format::save_to_bytes(&s.active().unwrap().doc, &Default::default()).unwrap();
+    let doc = photocraft_format::load_from_bytes(&bytes).unwrap();
+    let layer = &doc.layers[2];
+    assert!(layer.clipped);
+    assert!(matches!(layer.content, LayerContent::Adjustment(Adjustment::Curves { .. })));
+    assert_eq!(layer.mask.as_ref().unwrap().surface.sample_channel(33, 0, 0), doc.selection.as_ref().unwrap().sample_channel(33, 0, 0));
+    let native = photocraft_compose::render(&doc, doc.bounds()).into_px();
+    assert!(native[50][0] > original[50][0]);
+    for i in [0, 32, 40] {
+        assert_eq!(native[i], original[i]);
+    }
+    let expected = super::super::super::native_optics::display_bytes(native.into_flattened(), display.as_deref(), &|| false).unwrap();
+    assert_eq!(&preview[..expected.len()], expected.as_slice());
+    s.execute("edit.undo", json!({})).unwrap();
+    let restored = &s.active().unwrap().doc;
+    assert_eq!(restored.layers.len(), 2);
+    assert_eq!(photocraft_compose::render(restored, restored.bounds()).into_px(), original);
+}
