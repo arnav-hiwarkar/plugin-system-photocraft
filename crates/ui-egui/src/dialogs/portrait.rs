@@ -255,6 +255,7 @@ impl RangeView {
 
 #[derive(Default)]
 struct Portrait {
+    automated: bool,
     document: std::sync::Arc<()>,
     #[cfg(not(target_arch = "wasm32"))]
     library: library::Library,
@@ -1476,9 +1477,9 @@ impl StackDialog for Portrait {
     }
 
     fn show(&mut self, ui: &mut egui::Ui, _stack: &DialogStack) -> Option<DialogResult<Self::Result>> {
-        let injected = craft::ui::runtime::windows::WindowHost::of(ui.ctx()).injected_pass();
-        if injected {
-            ui.disable();
+        if self.automated || craft::ui::runtime::windows::WindowHost::of(ui.ctx()).injected_pass() {
+            self.action = None;
+            return None;
         }
         let mut ready = self.ready();
         let form = FormDialog::new(tl!("Plugin Package").to_string(), Bind::bound(&mut ready));
@@ -1512,10 +1513,6 @@ impl StackDialog for Portrait {
                 *ready = self.ready();
                 *ready
             });
-        if injected {
-            self.action = None;
-            return None;
-        }
         if shown.accepted.is_some() && self.ready() {
             let document = self.document.clone();
             let accept = |value| DialogResult::Ok((document, value));
@@ -1548,6 +1545,14 @@ impl StackDialog for Portrait {
     }
 }
 
+fn automated_review(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
+    app.automation_input
+        || app.control_invoked
+        || app.programmatic_playback
+        || app.session.authorize.is_some()
+        || craft::ui::runtime::windows::WindowHost::of(ctx).injected_pass()
+}
+
 pub(super) fn has_review(app: &PhotocraftApp) -> bool {
     app.framework.dialogs.is_open::<Portrait>() || app.session.plugin_review_status().is_some()
 }
@@ -1557,6 +1562,13 @@ pub(super) fn has_review(app: &PhotocraftApp) -> bool {
 pub(super) fn dismiss_stale(app: &mut PhotocraftApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     app.retire_stale_pick();
+    let automated = automated_review(app, ctx);
+    if let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>() {
+        dialog.automated = automated;
+        if automated {
+            dialog.action = None;
+        }
+    }
     let current = app.session.plugin_document();
     if app.framework.dialogs.get_mut::<Portrait>().is_some_and(|dialog| !std::sync::Arc::ptr_eq(&dialog.document, current)) {
         app.framework.dialogs.cancel::<Portrait>(ctx);
@@ -1566,6 +1578,7 @@ pub(super) fn dismiss_stale(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>()
+        && !automated
         && let Some(form) = &dialog.inspection
         && let Err(error) = form.review.check(&app.session)
     {
@@ -1586,7 +1599,7 @@ pub(super) fn quit(app: &mut PhotocraftApp) {
 
 pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
     dismiss_stale(app, ctx);
-    let automated = app.automation_input || app.control_invoked || app.programmatic_playback || app.session.authorize.is_some();
+    let automated = automated_review(app, ctx);
     if let Some(result) = app.framework.dialogs.take::<Portrait>() {
         if let DialogResult::Ok((document, enabled)) = result {
             if !std::sync::Arc::ptr_eq(&document, app.session.plugin_document()) {
@@ -1639,6 +1652,10 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>() else { return };
+    #[cfg(not(target_arch = "wasm32"))]
+    if automated && dialog.inspection.is_some() {
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if dialog.action.is_none()
         && let Some(outcome) = dialog.inspection.as_mut().and_then(|form| form.poll(&app.session))
@@ -1950,6 +1967,41 @@ mod tests {
         dialog.show_before = false;
         dialog.dirty = true;
         assert!(!dialog.ready());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn automated_passes_hide_private_review_labels_and_drop_queued_inspections() {
+        use super::{Action, PhotocraftApp, Portrait, StackDialog, dismiss_stale, open};
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width":40,"height":30})).unwrap();
+        open(&mut app).unwrap();
+        let dialog = app.framework.dialogs.get_mut::<Portrait>().unwrap();
+        dialog.pattern = Some(Err("Private layer label".into()));
+        let mut h = Harness::builder().build_ui_state(
+            |ui, app| {
+                dismiss_stale(app, ui.ctx());
+                let dialog = app.framework.dialogs.get_mut::<Portrait>().unwrap();
+                let _ = dialog.show(ui, &Default::default());
+            },
+            app,
+        );
+        for signal in 0..4 {
+            let app = h.state_mut();
+            app.automation_input = signal == 0;
+            app.control_invoked = signal == 1;
+            app.programmatic_playback = signal == 2;
+            app.session.authorize = if signal == 3 { Some(|_, _| Ok(())) } else { None };
+            app.framework.dialogs.get_mut::<Portrait>().unwrap().action = Some(Action::InspectDocument);
+            h.run_steps(2);
+            assert!(h.query_by_label("Private layer label").is_none());
+            assert!(h.state_mut().framework.dialogs.get_mut::<Portrait>().unwrap().action.is_none());
+        }
+        h.state_mut().session.authorize = None;
+        h.run_steps(2);
+        assert!(h.query_by_label("Private layer label").is_some());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
