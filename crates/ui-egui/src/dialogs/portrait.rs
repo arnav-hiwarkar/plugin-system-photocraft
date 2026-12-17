@@ -10,6 +10,8 @@ mod mix;
 #[cfg(not(target_arch = "wasm32"))]
 mod place;
 #[cfg(not(target_arch = "wasm32"))]
+mod presets;
+#[cfg(not(target_arch = "wasm32"))]
 mod removal;
 use craft::ui::contract::{Bind, Politeness, announce};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
@@ -18,7 +20,7 @@ use photocraft_engine::color_cmds::ColorExt;
 use photocraft_engine::portrait_cmds::{Control, Enabled, Parity, Preview, PreviewBackend, PreviewTask, ReferencePreview, Review, Settings};
 use photocraft_engine::portrait_cmds::{HighlightReview, RangeProof};
 #[cfg(not(target_arch = "wasm32"))]
-use photocraft_engine::portrait_cmds::{library, library_panel, matte::PatternRecovery};
+use photocraft_engine::portrait_cmds::{PresetFiles, PresetPicker, library, library_panel, matte::PatternRecovery, preset_files};
 use serde_json::json;
 
 use crate::PhotocraftApp;
@@ -53,6 +55,8 @@ enum Action {
     GuidePreview,
     #[cfg(not(target_arch = "wasm32"))]
     StrokeFile(matte::stroke_files::Request),
+    #[cfg(not(target_arch = "wasm32"))]
+    PresetFile(PresetPicker),
     MatteEnable,
     MattePreview,
     CardEnable,
@@ -286,6 +290,8 @@ struct Portrait {
     high_depth: bool,
     review: Option<Review>,
     enabled: Option<Enabled>,
+    #[cfg(not(target_arch = "wasm32"))]
+    presets: PresetFiles,
     action: Option<Action>,
     radius: usize,
     detail: f32,
@@ -677,6 +683,14 @@ impl Portrait {
                     let values: &mut [f32] = &mut self.values;
                     self.edited |= photocraft_engine::portrait_cmds::control_panel!(ui, ("photocraft.selection", &status.id, &status.digest), controls, values);
                     self.edited |= photocraft_engine::portrait_cmds::preference_panel!(ui, status, controls, values);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let response = preset_files!(ui, &mut self.presets, status, controls, values);
+                        self.edited |= response.changed;
+                        if let Some(picker) = response.picker {
+                            self.action = Some(Action::PresetFile(picker));
+                        }
+                    }
                 });
             }
             if let Some((reach, texture, strength)) = &mut self.repair {
@@ -1182,8 +1196,19 @@ impl Portrait {
         self.error = Some(error);
     }
 
+    fn pending_preset(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.presets.pending()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
     fn ready(&self) -> bool {
-        if self.action.is_some() {
+        if self.action.is_some() || self.pending_preset() {
             return false;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1358,6 +1383,7 @@ impl Portrait {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Action::StrokeFile(_)
+            | Action::PresetFile(_)
             | Action::Choose
             | Action::LocatePattern
             | Action::UpdatePattern
@@ -1531,7 +1557,9 @@ impl StackDialog for Portrait {
             .ok_label(tl!("Apply").to_string())
             .ok_enabled(self.ready())
             .ok_reason(
-                if self.state == ReviewState::Provisional {
+                if self.pending_preset() {
+                    tl!("Finish or cancel the preset choice before applying.")
+                } else if self.state == ReviewState::Provisional {
                     tl!("Verify the provisional preview on CPU first.")
                 } else if self.state == ReviewState::Correction {
                     tl!("Review and accept the corrected CPU preview first.")
@@ -1607,6 +1635,11 @@ pub(super) fn dismiss_stale(app: &mut PhotocraftApp, ctx: &egui::Context) {
         dialog.automated = automated;
         if automated {
             dialog.action = None;
+        }
+        // File confirmations run inside the shared panel, before the normal post-frame guard.
+        #[cfg(not(target_arch = "wasm32"))]
+        if dialog.presets.pending() && dialog.enabled.as_ref().is_none_or(|enabled| enabled.controls(&app.session).is_err()) {
+            dialog.presets.reset();
         }
     }
     let current = app.session.plugin_document();
@@ -1826,6 +1859,20 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         form.tablet = app.stylus.use_pressure;
     }
     dialog.pressure = app.stylus.pressure();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(Action::PresetFile(picker)) = &dialog.action {
+        let picker = picker.clone();
+        dialog.action = None;
+        dialog.error = None;
+        if let Err(error) = presets::request(app, ctx, picker) {
+            announce(ctx, error.clone(), Politeness::Polite);
+            if let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>() {
+                dialog.error = Some(error);
+            }
+        }
+        ctx.request_repaint();
+        return;
+    }
     if let Some(rx) = &dialog.running {
         let Some(outcome) = rx.poll() else { return };
         let task = dialog.running.take();

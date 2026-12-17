@@ -22,7 +22,12 @@ use craft_plugin_lab::{
 use craft_plugin_review::{Adapter, BoundProgram, Cancellation, Grant, Offer, reference::Reference};
 pub use craft_plugin_review::{Control, PreviewTask, Settings, control_panel, control_widget, preference_panel};
 #[cfg(not(target_arch = "wasm32"))]
-pub use craft_plugin_review::{library, library_panel, output::Destination as StrokeDestination};
+pub use craft_plugin_review::{
+    library, library_panel,
+    output::Destination as StrokeDestination,
+    preferences::files::{Files as PresetFiles, Picker as PresetPicker},
+    preset_files,
+};
 use photocraft_color::{ColorMode, SampleType};
 use photocraft_doc::{BlendMode, DocId, Layer, LayerContent, LayerId, PixelFormat};
 use photocraft_geom::{Rect, TILE_SIZE, TileCoord};

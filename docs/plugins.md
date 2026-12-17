@@ -170,6 +170,12 @@ Choose Preview manually or enable **Auto-preview after edits**. The editor waits
 
 **Filter → Plugins → Plugin Package…** opens the host's review. Enable for the selected target to edit package controls. With **Chromapath**, try the Path curve, the Tint pad and the Finish dial. Search includes headings and hints across all tabs. **Reset visible** restores matching scalar defaults. An author can declare groups, numeric controls and canvases. Only PhotoCraft manages the dialog, target permissions and final edit. Color pickers and brush tools retain their native behavior.
 
+### Save or load package settings
+
+On desktop, enable the package and choose **Save preset…** beside the numeric controls. Select an unused local JSON filename and confirm **Save new preset**. The file includes the package ID, version, digest, numeric controls and colors, including hidden rows. It omits project content, brush strokes and permissions. Use a local folder that supports hard links.
+
+For the exact same package build, choose **Load preset…**, select one JSON file up to 8 KiB and confirm **Read preset once**. Review each proposed value before choosing **Use reviewed settings**. Changing the draft or closing the review retires the pending choice. **Cancel preset** keeps the current draft. Preview changed controls before applying them to the document. File actions are unavailable to automation and the web editor.
+
 ## Fill two template variables
 
 In an existing still RGB document, define a Text Replacement variable on editable type and a Visibility variable on a different layer. Open **Filter → Plugins → Plugin Package…** without a pixel selection. Choose a packed Guest Card or another compatible card. Check the package ID, version and digest. Map each slot by variable name and layer number, then choose **Enable for these variables**.
