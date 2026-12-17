@@ -99,7 +99,7 @@ fn encode(path: &Path, canvas: [u32; 2]) -> Result<Vec<u8>, String> {
 }
 
 fn native(input: &Import, placement: Affine) -> Result<Path, String> {
-    let point = |[x, y]| Point::new(x, y);
+    let point = |[x, y]: art::Point| Point::new(x, y);
     let path = Path::new(
         input
             .art()

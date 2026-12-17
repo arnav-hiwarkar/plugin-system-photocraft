@@ -210,7 +210,7 @@ impl Saved {
 // snapshot through commit, so these checks can run on the preview worker.
 pub(super) fn fingerprint<'a>(
     scope: &Scope,
-    color: &Surface,
+    color: &'a Surface,
     data: impl Iterator<Item = &'a Surface>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<[u8; 32], String> {
