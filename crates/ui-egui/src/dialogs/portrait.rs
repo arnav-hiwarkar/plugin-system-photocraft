@@ -1,6 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod art;
 mod card;
+mod guides;
 mod matte;
 use craft::ui::contract::{Bind, Politeness, announce};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
@@ -17,6 +18,7 @@ use crate::PhotocraftApp;
 enum Accepted {
     #[cfg(not(target_arch = "wasm32"))]
     Art(Box<photocraft_engine::portrait_cmds::art::Preview>),
+    Guides(Box<photocraft_engine::portrait_cmds::guides::Enabled>),
     Matte(Box<photocraft_engine::portrait_cmds::matte::EnabledMatte>),
     Pixels(Box<Enabled>),
     Variables(Box<photocraft_engine::portrait_cmds::card::EnabledCard>),
@@ -25,6 +27,8 @@ enum Accepted {
 enum Action {
     #[cfg(not(target_arch = "wasm32"))]
     Art(art::Request),
+    GuideEnable,
+    GuidePreview,
     MatteEnable,
     MattePreview,
     CardEnable,
@@ -236,6 +240,7 @@ struct Portrait {
     card: Option<card::Form>,
     #[cfg(not(target_arch = "wasm32"))]
     art: Option<art::Form>,
+    guides: Option<guides::Form>,
     matte: Option<matte::Form>,
     range: RangeView,
     high_depth: bool,
@@ -326,6 +331,8 @@ impl Portrait {
                 self.card = Some(card::Form::new(review));
             } else if let Some(review) = session.review_art()? {
                 self.art = Some(art::Form::new(review));
+            } else if let Some(review) = session.review_guides()? {
+                self.guides = Some(guides::Form::new(review));
             } else if let Some(review) = session.review_matte()? {
                 self.matte = Some(matte::Form::new(review));
             } else {
@@ -350,6 +357,13 @@ impl Portrait {
     fn body(&mut self, ui: &mut egui::Ui) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(form) = &mut self.art {
+            form.show(ui, &mut self.action);
+            if let Some(error) = &self.error {
+                ui.label(error);
+            }
+            return;
+        }
+        if let Some(form) = &mut self.guides {
             form.show(ui, &mut self.action);
             if let Some(error) = &self.error {
                 ui.label(error);
@@ -1042,6 +1056,9 @@ impl Portrait {
         if let Some(form) = &self.art {
             return form.ready();
         }
+        if let Some(form) = &self.guides {
+            return form.ready();
+        }
         if let Some(form) = &self.matte {
             return form.ready();
         }
@@ -1136,6 +1153,16 @@ impl Portrait {
     fn update(&mut self, session: &mut photocraft_engine::Session, ctx: &egui::Context, action: Action) -> Result<(), String> {
         self.error = None;
         match action {
+            Action::GuideEnable | Action::GuidePreview => {
+                let form = self.guides.as_mut().ok_or("Import a guide layout first.")?;
+                if matches!(action, Action::GuideEnable) {
+                    form.enable(session)?;
+                    announce(ctx, tl!("Guides enabled for this target.").to_string(), Politeness::Polite);
+                } else {
+                    form.start(session, ctx)?;
+                    announce(ctx, tl!("Planning guides…").to_string(), Politeness::Polite);
+                }
+            }
             Action::MatteEnable | Action::MattePreview => {
                 let form = self.matte.as_mut().ok_or("Import a tool first.")?;
                 if matches!(action, Action::MatteEnable) {
@@ -1348,6 +1375,9 @@ impl StackDialog for Portrait {
             if let Some(form) = &mut self.art {
                 return form.accept().map(|p| DialogResult::Ok(Accepted::Art(p)));
             }
+            if let Some(form) = &mut self.guides {
+                return form.enabled.take().map(|tool| DialogResult::Ok(Accepted::Guides(Box::new(tool))));
+            }
             if let Some(form) = &mut self.matte {
                 return form.enabled.take().map(|tool| DialogResult::Ok(Accepted::Matte(Box::new(tool))));
             }
@@ -1370,6 +1400,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 let outcome = match enabled {
                     #[cfg(not(target_arch = "wasm32"))]
                     Accepted::Art(tool) => tool.apply(&mut app.session),
+                    Accepted::Guides(tool) => tool.apply(&mut app.session),
                     Accepted::Matte(tool) => tool.apply(&mut app.session),
                     Accepted::Pixels(enabled) => enabled.apply(&mut app.session),
                     Accepted::Variables(card) => card.apply(&mut app.session),
@@ -1394,8 +1425,12 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         ctx.request_repaint();
         return;
     }
-    if let Some(enabled) = dialog.matte.as_ref().and_then(|form| form.enabled.as_ref())
-        && let Err(error) = enabled.check(&app.session)
+    if let Some(Err(error)) = dialog
+        .guides
+        .as_ref()
+        .and_then(|form| form.enabled.as_ref())
+        .map(|tool| tool.check(&app.session))
+        .or_else(|| dialog.matte.as_ref().and_then(|form| form.enabled.as_ref()).map(|tool| tool.check(&app.session)))
     {
         app.session.clear_plugin_review();
         announce(ctx, error.clone(), Politeness::Polite);
@@ -1413,8 +1448,12 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     // A queued replacement or discard wins even if the old worker has finished.
     if dialog.action.is_none()
-        && let Some(outcome) =
-            dialog.matte.as_mut().and_then(|form| form.poll(&app.session)).or_else(|| dialog.card.as_mut().and_then(|form| form.poll(&app.session)))
+        && let Some(outcome) = dialog
+            .guides
+            .as_mut()
+            .and_then(|form| form.poll(&app.session))
+            .or_else(|| dialog.matte.as_mut().and_then(|form| form.poll(&app.session)))
+            .or_else(|| dialog.card.as_mut().and_then(|form| form.poll(&app.session)))
     {
         match outcome {
             Ok(()) => announce(ctx, tl!("Private preview ready.").to_string(), Politeness::Polite),
@@ -1539,7 +1578,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     if let Err(e) = dialog.update(&mut app.session, ctx, action) {
-        if dialog.card.is_some() || dialog.matte.is_some() {
+        if dialog.guides.is_some() || dialog.card.is_some() || dialog.matte.is_some() {
             announce(ctx, e.clone(), Politeness::Polite);
             dialog.error = Some(e);
         } else if dialog.enabled.is_some() {

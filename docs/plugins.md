@@ -8,11 +8,21 @@ The engine accepts package bytes through `Session::import_plugin_for_review`. Us
 
 ## Browse a local folder on desktop
 
-Open **Filter → Plugins → Plugin Package…** with an editable RGB raster, a selection or template variables. Choose a folder in the local library, or use **Choose .craftplugin…** to open one file directly. The library scans only the folder you choose. Canceling the folder picker keeps the previous list. Closing the dialog ends the scan.
+Open **Filter → Plugins → Plugin Package…** with a document open. Each package checks its own requirements. Choose a folder in the local library, or use **Choose .craftplugin…** to open one file directly. The library scans only the folder you choose. Canceling the folder picker keeps the previous list. Closing the dialog ends the scan.
 
 Use Tab and Shift+Tab to move between search, favorites and the package controls. Press Space on a focused button to activate it. Search or mark favorites while packages are Off. Check any conflict or compatibility message. Refresh after changing files. Browsing grants no access to the document.
 
-Review a pattern, path or mask tool, selection package or card. PhotoCraft reopens the file and checks its digest before showing the permissions and available targets. **Back to packages** leaves a selection review. For a mask tool, card or enabled selection, use **Disable and discard preview** to return to the list. A replacement attempt discards the old preview and consent even if the file is missing or has changed. Enable the new selection or mapped variables explicitly, preview privately and choose **Apply** for one undoable edit.
+Review a guide layout, pattern, path or mask tool, selection package or card. PhotoCraft reopens the file and checks its digest before showing the permissions and available targets. **Back to packages** leaves a selection review. For a mask tool, card or enabled selection, use **Disable and discard preview** to return to the list. A replacement attempt discards the old preview and consent even if the file is missing or has changed. Enable the new selection or mapped variables explicitly, preview privately and choose **Apply** for one undoable edit.
+
+## Add editable layout guides on desktop
+
+In **Filter → Plugins → Plugin Package…**, open a layout tool. Check the digest, document number, grid, gutters, margins, baseline and safe zones. Choose **Entire canvas** or **Selection bounds inside canvas**, then **Enable for this target** and **Preview guides**. The selection option uses the bounding rectangle of nonzero coverage inside the canvas, including feathered pixels. It requires an 8-bit selection and a canvas of at most 16,777,216 pixels. Canvas mode skips the selection scan.
+
+Check the shaded selection rectangle, line counts and sample positions in document pixels. Thin lines show existing guides and thick lines show additions. Coordinates less than 0.01 px apart on the same axis count as duplicates. The layout allows up to 16,000 candidate edges and up to 16,000 total guides after applying. A fully duplicated layout makes no edit.
+
+**Stop preview** keeps the target enabled. **Disable and discard preview** returns to the package list so you can choose another target. Cancel closes the review. A document, selection or package change requires a fresh review.
+
+**Apply** appends full-length native guides in one undo step. Existing guides and colors stay in place. Show guides and unlock them in View to move individual lines. Save as `.pcraft` to keep editable positions without the package.
 
 ## Exchange editable paths on desktop
 

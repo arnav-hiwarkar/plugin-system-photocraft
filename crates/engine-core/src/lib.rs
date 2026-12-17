@@ -213,6 +213,7 @@ pub struct Session {
     art_apply: Option<Box<portrait_cmds::art::Preview>>,
     #[cfg(not(target_arch = "wasm32"))]
     art_generation: u64,
+    guide_apply: Option<Box<portrait_cmds::guides::Enabled>>,
     matte_apply: Option<Box<portrait_cmds::matte::EnabledMatte>>,
     card_apply: Option<Box<portrait_cmds::card::EnabledCard>>,
     /// The open documents, each in a `Tracked`: views key on its revision, which every write moves.

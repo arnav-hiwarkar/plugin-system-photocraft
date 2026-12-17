@@ -1,6 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod art;
 pub mod card;
+pub mod guides;
 pub mod matte;
 mod native_optics;
 pub use native_optics::{HighlightReview, LinearRange, RangeProof};
@@ -1421,6 +1422,9 @@ pub(crate) fn preflight(s: &Session) -> Result<()> {
     if let Some(art) = &s.art_apply {
         return art.check(s).map_err(refuse);
     }
+    if let Some(guides) = &s.guide_apply {
+        return guides.check(s).map_err(refuse);
+    }
     if let Some(matte) = &s.matte_apply {
         return matte.check(s).map_err(refuse);
     }
@@ -1437,6 +1441,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(art) = s.art_apply.take() {
         return art.commit(s);
+    }
+    if let Some(guides) = s.guide_apply.take() {
+        return guides.commit(s);
     }
     if let Some(matte) = s.matte_apply.take() {
         return matte.commit(s);
@@ -1514,7 +1521,12 @@ pub fn specs() -> Vec<CommandSpec> {
         shortcut: None,
         params: r##"{"detail":0..200=40,"tone":0..200=100,"radius":1..8=3,"strength":0..1?,"reach":1..128?,"texture":0..1?,"brush":string?,"strokes":json?}"##,
         enabled: |s| {
-            if s.active().is_some_and(|d| !d.doc.variables.defs.is_empty()) { Ok(()) } else { enabled(s) }
+            #[cfg(target_arch = "wasm32")]
+            if s.active().is_none_or(|d| d.doc.variables.defs.is_empty()) {
+                return enabled(s);
+            }
+            // Desktop guide layouts need only a document. Each package checks its own targets.
+            s.active().map(|_| ()).ok_or_else(|| "Open a document first.".into())
         },
         run,
         journal: false,
