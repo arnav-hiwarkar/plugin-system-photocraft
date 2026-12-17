@@ -129,6 +129,10 @@ pub(super) fn check_budget(doc: &Document, added: usize) -> Result<(), String> {
 pub(super) fn curves(s: &crate::Session, rows: &[Curves], plan: Option<Box<super::develop::Plan>>) -> Result<Recipe, String> {
     let doc = &s.active().ok_or("Document closed.")?.doc;
     check_budget(doc, rows.len())?;
+    Ok(Recipe::Curves(named_curves(doc, rows), plan))
+}
+
+pub(super) fn named_curves(doc: &Document, rows: &[Curves]) -> Vec<(String, Curves)> {
     let mut taken: std::collections::HashSet<String> = doc.walk().into_iter().map(|(_, _, l)| l.name.clone()).collect();
     let mut effects = Vec::with_capacity(rows.len());
     for row in rows {
@@ -136,7 +140,7 @@ pub(super) fn curves(s: &crate::Session, rows: &[Curves], plan: Option<Box<super
         taken.insert(name.clone());
         effects.push((name, row.clone()));
     }
-    Ok(Recipe::Curves(effects, plan))
+    effects
 }
 
 // Both paths insert each next adjustment above the previous one.
@@ -152,10 +156,10 @@ pub(super) fn render(job: &MatteJob, stop: impl Fn() -> bool) -> Result<Preview,
     let scratch = spill::read_error_generation();
     let mut proposal = None;
     let (layers, preview) = match &job.scope.recipe {
-        Recipe::Curves(..) | Recipe::Match(..) => {
+        Recipe::Finish(_) | Recipe::Curves(..) | Recipe::Match(..) => {
             let source = job.scope.composite.as_ref().and_then(|c| c.0.upgrade()).ok_or("Document changed.")?;
             source.scratch_health()?;
-            let (area, mask) = if let Recipe::Curves(_, Some(plan)) = &job.scope.recipe {
+            let (area, mut mask) = if let Recipe::Curves(_, Some(plan)) = &job.scope.recipe {
                 (bounds, plan.coverage(&source, bounds, &stop)?)
             } else {
                 let selection = job.selection.as_ref().ok_or("Missing selection.")?;
@@ -164,8 +168,13 @@ pub(super) fn render(job: &MatteJob, stop: impl Fn() -> bool) -> Result<Preview,
                 (area, mask)
             };
             spill::check_since(scratch)?;
+            let mut layers = Vec::new();
             let matched;
             let rows = match &job.scope.recipe {
+                Recipe::Finish(plan) => {
+                    plan.stage(job, area, &mut mask, &mut layers, &stop)?;
+                    plan.rows.as_slice()
+                }
                 Recipe::Curves(rows, _) => rows.as_slice(),
                 Recipe::Match(transfer, Some(reference)) => {
                     let estimate = super::matching::estimate(&source, [*reference, job.scope.target.layer], area, &mask, transfer, &stop)?;
@@ -184,11 +193,10 @@ pub(super) fn render(job: &MatteJob, stop: impl Fn() -> bool) -> Result<Preview,
                 _ => return Err("Missing Curves inputs.".into()),
             };
             let mut doc = (*source).clone();
-            let mut layers = Vec::with_capacity(rows.len());
             for (name, c) in rows {
                 check(&stop)?;
                 let mut layer = Layer::new(name.clone(), LayerContent::Adjustment(adjustment(c)?));
-                layer.clipped = matches!(job.scope.recipe, Recipe::Match(..));
+                layer.clipped = matches!(job.scope.recipe, Recipe::Match(..) | Recipe::Finish(_));
                 // Surface clones share the immutable coverage tiles until edited.
                 layer.mask = Some(LayerMask { surface: mask.clone(), ..LayerMask::hide_all() });
                 layers.push(layer);

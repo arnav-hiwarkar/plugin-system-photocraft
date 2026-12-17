@@ -55,6 +55,21 @@ pub(super) struct Staged {
     pub rgba: Vec<u8>,
 }
 
+/// Read only nonzero selection runs. Clear gaps even when reusing a row buffer.
+pub(super) fn read_selected(pixels: &Surface, band: Rect, weights: &[u8], out: &mut [[u8; 4]]) {
+    let mut x = 0;
+    for run in weights.chunk_by(|a, b| (*a == 0) == (*b == 0)) {
+        let dst = &mut out[x..x + run.len()];
+        if run[0] == 0 {
+            dst.fill([0; 4]);
+        } else {
+            let left = band.x0 + x as i32;
+            pixels.read_rgba8_into(Rect::new(left, band.y0, left + run.len() as i32, band.y1), dst);
+        }
+        x += run.len();
+    }
+}
+
 pub(super) fn render(job: &MatteJob, settings: &Retouch, area: Rect, cancelled: impl Fn() -> bool) -> Result<Staged, String> {
     let (width, height) = (area.width() as usize, area.height() as usize);
     let n = settings.cost(width, height)?.pixels;
@@ -79,15 +94,7 @@ pub(super) fn render(job: &MatteJob, settings: &Retouch, area: Rect, cancelled: 
         }
         let band = row(y);
         selection.extend(selected.try_read_region(band).map_err(|e| e.to_string())?.into_iter().map(|v| (v * 255.).round() as u8));
-        let mut x = 0;
-        for run in selection[y * width..].chunk_by(|a, b| (*a == 0) == (*b == 0)) {
-            if run[0] != 0 {
-                let start = y * width + x;
-                let left = area.x0 + x as i32;
-                pixels.read_rgba8_into(Rect::new(left, band.y0, left + run.len() as i32, band.y1), &mut source[start..start + run.len()]);
-            }
-            x += run.len();
-        }
+        read_selected(pixels, band, &selection[y * width..], &mut source[y * width..(y + 1) * width]);
     }
     spill::check_since(scratch)?;
     pixels.region_health(area)?;

@@ -284,6 +284,18 @@ Choose **Preview color and mask** to inspect the private composite, selection ma
 
 **Apply** adds one editable Curves layer clipped to the target with a copy of the selection as its mask. The reference and target pixels stay intact. Undo once to remove the adjustment, or save as `.pcraft` to edit it later without the package.
 
+## Finish a selection with a generated mask
+
+Open a Finish package through **Filter → Plugins → Plugin Package…**. Use the same unlocked, unmasked 8-bit sRGB target and canvas and composite limits as Curves below. Turn off proof colors and gamut warnings. Select visible pixels. Check the mask settings and the list of layers in bottom-to-top order, tick the destination and choose **Enable for this target**.
+
+A `craft.tool.1` Finish plan requires a `matte` with `ReplaceMask`, `limit_to_selection = true` and either `Alpha` or `Luminance` (linear luminance times alpha). Range, falloff and inversion operate on the original layer. Soft selection scales the result against black. The plan supplies an optional `retouch` and zero to four ordered Curves in `adjustments`. At least one result is required.
+
+Only selected source pixels supply color. The optional tone and texture correction uses selected neighbors within the selection bounds and must fit the retouch processing budget. It runs first, without brush strokes. Its raster is opaque at visible selected centers and transparent elsewhere. Clipping preserves source transparency. Each generated layer gets its own editable copy of the mask, including soft edges. Editing a mask later can increase its strength.
+
+Choose **Preview color and mask** to see the proposed full document above the mask. White reveals each result. A mask with no visible selected coverage is refused. **Stop preview** discards pending work. Changes to the document, selection, display or package require a fresh review. **Apply** adds the clipped layers together, leaving the source and selection intact. Undo once to remove them all. Save as `.pcraft` to edit them independently without the package.
+
+The engine’s `finish_` cases in `crates/engine-core/src/cmd/portrait_cmds/matte/native/tests.rs` cover correction alone, Curves alone and both together. They compare preview and applied color, check alpha and luminance masks, reopen the native layers, exercise undo and redo, and reject cancelled, superseded and stale proposals after manual edits.
+
 ## Combine saved channels for Curves
 
 Open a Develop package on the same layer and canvas described for Curves below. A selection is optional and stays unchanged. Use a document with at most 64 saved channels. Choose **First alpha** and **Second alpha** by number and name. Each must be a different named 8-bit grayscale alpha with a valid channel name. Spot channels are excluded.

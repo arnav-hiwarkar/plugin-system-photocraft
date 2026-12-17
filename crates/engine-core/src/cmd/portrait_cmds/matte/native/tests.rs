@@ -430,3 +430,112 @@ fn match_preview_is_a_single_persistent_clipped_edit_with_selection_coverage() {
     assert_eq!(restored.layers.len(), 2);
     assert_eq!(photocraft_compose::render(restored, restored.bounds()).into_px(), original);
 }
+
+fn finish(retouch: bool, count: usize) -> Command {
+    use craft_plugin_review::field::{
+        matte::{Matte, Operation, Source},
+        retouch::Retouch,
+    };
+    let Command::CurveStack(adjustments) = stack(count) else { unreachable!() };
+    Command::Finish(craft_plugin_review::finish::Finish {
+        matte: Matte { operation: Operation::ReplaceMask, source: Source::Alpha, limit_to_selection: true, ..Default::default() },
+        retouch: retouch.then(|| Retouch { texture_gain: 0., tone_smoothing: 0., ..Default::default() }),
+        adjustments,
+    })
+}
+
+#[test]
+fn finish_previews_and_persists_only_the_requested_layers_in_one_edit() {
+    for (retouch, count) in [(true, 0), (false, 2), (true, 4)] {
+        let (mut s, mut tool) = fixture(finish(retouch, count));
+        let before = s.active().unwrap().history.past_len();
+        let original = s.active().unwrap().doc.clone();
+        let job = tool.start(&s).unwrap();
+        let display = job.display.clone();
+        let result = job.render(&AtomicBool::new(false)).unwrap();
+        let (size, preview) = tool.accept(&s, result).unwrap();
+        assert_eq!(size, [6, 2]);
+        assert_eq!(s.active().unwrap().history.past_len(), before);
+        assert_eq!(s.active().unwrap().doc.layers.len(), 1);
+        tool.apply(&mut s).unwrap();
+        let d = s.active().unwrap();
+        assert_eq!(d.history.past_len(), before + 1);
+        assert_eq!(d.doc.layers.len(), 1 + usize::from(retouch) + count);
+        assert_eq!(d.doc.layers[0], original.layers[0]);
+        assert_eq!(d.doc.selection, original.selection);
+        let native = photocraft_compose::render(&d.doc, d.doc.bounds()).into_px();
+        if !retouch {
+            assert!(native[1][0] > 0.4 && native[1][0] < 0.6);
+        }
+        let expected = super::super::super::native_optics::display_bytes(native.into_flattened(), display.as_deref(), &|| false).unwrap();
+        assert_eq!(&preview[..24], expected.as_slice());
+        // Soft selection, half-alpha source, then a selection gap.
+        assert_eq!([preview[32], preview[40], preview[44]], [128, 128, 0]);
+        let bytes = photocraft_format::save_to_bytes(&d.doc, &Default::default()).unwrap();
+        let mut doc = photocraft_format::load_from_bytes(&bytes).unwrap();
+        for (i, layer) in doc.layers.iter().skip(1).enumerate() {
+            assert!(layer.clipped);
+            if retouch && i == 0 {
+                let correction = layer.surface().unwrap();
+                assert_eq!(correction.rgba(5, 0), [0.; 4]);
+                assert_eq!(correction.rgba(2, 0)[3], 1.);
+            } else {
+                assert!(matches!(layer.content, LayerContent::Adjustment(Adjustment::Curves { .. })));
+            }
+            let mask = &layer.mask.as_ref().unwrap().surface;
+            for x in 0..6 {
+                assert_eq!((mask.sample_channel(x, 0, 0) * 255.).round() as u8, preview[24 + x as usize * 4]);
+            }
+        }
+        if count > 0 {
+            doc.layers[1].mask.as_mut().unwrap().surface.write_pixel(2, 0, &[0.]);
+            assert!(doc.layers[2].mask.as_ref().unwrap().surface.sample_channel(2, 0, 0) > 0.);
+        }
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(s.active().unwrap().doc.layers, original.layers);
+        s.execute("edit.redo", json!({})).unwrap();
+        assert_eq!(s.active().unwrap().doc.layers.len(), doc.layers.len());
+    }
+}
+
+#[test]
+fn finish_rejects_superseded_work_and_preserves_manual_masks() {
+    let (mut s, mut tool) = fixture(finish(true, 1));
+    let old = tool.start(&s).unwrap().render(&AtomicBool::new(false)).unwrap();
+    let cancelled = tool.start(&s).unwrap();
+    assert!(tool.accept(&s, old).is_err());
+    assert!(cancelled.render(&AtomicBool::new(true)).is_err());
+    let result = tool.start(&s).unwrap().render(&AtomicBool::new(false)).unwrap();
+    tool.accept(&s, result).unwrap();
+    s.edit("Manual mask", |doc, _| {
+        doc.layers[0].mask = Some(LayerMask::hide_all());
+        Ok(())
+    })
+    .unwrap();
+    let history = s.active().unwrap().history.past_len();
+    assert!(tool.apply(&mut s).is_err());
+    assert!(s.review_matte().is_err());
+    let d = s.active().unwrap();
+    assert_eq!(d.history.past_len(), history);
+    assert_eq!(d.doc.layers.len(), 1);
+    assert_eq!(d.doc.layers[0].mask, Some(LayerMask::hide_all()));
+}
+
+#[test]
+fn finish_derives_luminance_from_the_target_and_binds_the_overlying_composite() {
+    let Command::Finish(mut plan) = finish(false, 1) else { unreachable!() };
+    plan.matte.source = craft_plugin_review::field::matte::Source::Luminance;
+    let (mut s, mut tool) = fixture_with_overlay(Command::Finish(plan), true);
+    let result = tool.start(&s).unwrap().render(&AtomicBool::new(false)).unwrap();
+    let (_, preview) = tool.accept(&s, result).unwrap();
+    // The blue overlay covers green, yet the mask uses green. Magenta is half selected.
+    for (x, value) in [(1, 0.7152_f32), (2, 0.2848 * 0.5), (4, 0.0722 * 0.5), (5, 0.)] {
+        assert!((f32::from(preview[24 + x * 4]) / 255. - value).abs() < 0.003);
+    }
+    let doc = std::sync::Arc::make_mut(s.active_mut().unwrap().doc_mut());
+    doc.layers[1].name = "Manual edit".into();
+    let before = s.active().unwrap().history.past_len();
+    assert!(tool.apply(&mut s).is_err());
+    assert_eq!(s.active().unwrap().history.past_len(), before);
+    assert_eq!(s.active().unwrap().doc.layers[1].name, "Manual edit");
+}

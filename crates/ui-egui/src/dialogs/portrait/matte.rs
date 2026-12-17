@@ -115,6 +115,8 @@ impl Form {
                     self.chosen = false;
                 }
             }
+        } else if self.review.is_finish() {
+            ui.label(tl!("Read selected pixels and selection coverage. PhotoCraft privately previews the whole document. Each new layer has its own editable mask. One undo removes all additions."));
         } else if self.review.is_curves() {
             ui.label(tl!(
                 "The package uses selection coverage only. PhotoCraft renders the document privately for preview. Each adjustment has its own editable copy of the same mask. One undo removes all listed adjustments."
@@ -220,7 +222,7 @@ impl Form {
                     self.pad.as_ref().is_none_or(Pad::ready),
                     egui::Button::new(if self.review.is_filter() {
                         tl!("Preview filtered layer")
-                    } else if self.review.is_curves() {
+                    } else if self.review.is_curves() || self.review.is_finish() {
                         tl!("Preview color and mask")
                     } else if pattern.is_some() {
                         tl!("Preview pattern")
@@ -242,6 +244,8 @@ impl Form {
                 }
                 let caption = ui.label(if self.review.is_filter() {
                     tl!("Fully selected bounds · isolated output above, alpha below. White is opaque.")
+                } else if self.review.is_finish() {
+                    tl!("Full canvas · combined color above, generated mask below. White reveals each result and black protects the image.")
                 } else if develop {
                     tl!("Full canvas · combined color without proofing or gamut warnings above, saved alpha and adjustment masks below. White applies each adjustment.")
                 } else if self.review.is_curves() {
