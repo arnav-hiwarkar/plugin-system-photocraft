@@ -64,6 +64,7 @@ pub(super) fn render(job: &MatteJob, settings: &Retouch, area: Rect, cancelled: 
     let paint = StrokeStyle::default()
         .coverage_until(pack.brush("Round").map_err(brush_error)?, width, height, &job.strokes, [area.x0 as f32, area.y0 as f32], &cancelled)
         .map_err(brush_error)?;
+    let pixels = job.pixels.as_ref().ok_or("Missing retouch pixels.")?;
     let selected = job.selection.as_ref().ok_or("Missing selection.")?;
     let mut selection = Vec::new();
     let mut source = Vec::new();
@@ -83,13 +84,13 @@ pub(super) fn render(job: &MatteJob, settings: &Retouch, area: Rect, cancelled: 
             if run[0] != 0 {
                 let start = y * width + x;
                 let left = area.x0 + x as i32;
-                job.pixels.read_rgba8_into(Rect::new(left, band.y0, left + run.len() as i32, band.y1), &mut source[start..start + run.len()]);
+                pixels.read_rgba8_into(Rect::new(left, band.y0, left + run.len() as i32, band.y1), &mut source[start..start + run.len()]);
             }
             x += run.len();
         }
     }
     spill::check_since(scratch)?;
-    job.pixels.region_health(area)?;
+    pixels.region_health(area)?;
     let input = Input { width, height, source: &source, selection: &selection, mask: paint.data() };
     let mut pixels = Surface::new(PixelFormat::RGBA8);
     let mut mask = Surface::new(PixelFormat::GRAY8);

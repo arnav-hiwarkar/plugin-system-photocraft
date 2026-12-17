@@ -397,7 +397,7 @@ impl Portrait {
                 }
             });
             if self.high_depth {
-                ui.label(tl!("Choose a mask tool or optical Grade for 16-bit or float RGB. Diffusion adds warm light around highlights."));
+                ui.label(tl!("Choose a pattern, mask tool or optical Grade for 16-bit or float RGB. Diffusion adds warm light around highlights."));
             } else if self.review.is_none() {
                 ui.label(tl!("Diffusion softens highlights. Portrait adjusts detail, Mend repairs painted areas and Grade changes color."));
             }
@@ -1137,7 +1137,7 @@ impl Portrait {
         self.error = None;
         match action {
             Action::MatteEnable | Action::MattePreview => {
-                let form = self.matte.as_mut().ok_or("Import a mask tool first.")?;
+                let form = self.matte.as_mut().ok_or("Import a tool first.")?;
                 if matches!(action, Action::MatteEnable) {
                     form.enable(session)?;
                     announce(ctx, tl!("Mask tool enabled for this target.").to_string(), Politeness::Polite);

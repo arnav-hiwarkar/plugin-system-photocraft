@@ -12,7 +12,7 @@ Open **Filter → Plugins → Plugin Package…** with an editable RGB raster, a
 
 Use Tab and Shift+Tab to move between search, favorites and the package controls. Press Space on a focused button to activate it. Search or mark favorites while packages are Off. Check any conflict or compatibility message. Refresh after changing files. Browsing grants no access to the document.
 
-Review a path or mask tool, selection package or card. PhotoCraft reopens the file and checks its digest before showing the permissions and available targets. **Back to packages** leaves a selection review. For a mask tool, card or enabled selection, use **Disable and discard preview** to return to the list. A replacement attempt discards the old preview and consent even if the file is missing or has changed. Enable the new selection or mapped variables explicitly, preview privately and choose **Apply** for one undoable edit.
+Review a pattern, path or mask tool, selection package or card. PhotoCraft reopens the file and checks its digest before showing the permissions and available targets. **Back to packages** leaves a selection review. For a mask tool, card or enabled selection, use **Disable and discard preview** to return to the list. A replacement attempt discards the old preview and consent even if the file is missing or has changed. Enable the new selection or mapped variables explicitly, preview privately and choose **Apply** for one undoable edit.
 
 ## Exchange editable paths on desktop
 
@@ -25,6 +25,18 @@ Open a still RGB document with an unlocked raster layer active in composite view
 **Discard and choose another source** drops the preview and approval. Cancel, disable or reimport to end the review. Changes to the document or selection invalidate the preview. Applying uses the reviewed snapshot without reopening the file. Neither file paths nor access permissions travel in the package command.
 
 Only static Combine outlines transfer. PhotoCraft keeps open and closed contours, absolute cubic controls and smooth hints. Other editors may lose the hints. Export rejects symmetry paths, inverted paths, other fill rules and compound operations. Paint, feather, mask properties, timing and live links are outside this format.
+
+## Generate a seamless pattern
+
+Open **Filter → Plugins → Plugin Package…** and choose a packed Pattern tool such as Mint Islands from the local library or file picker. Select an editable top-level RGB raster outside clipping stacks in a still document. The canvas limit is 8192 pixels per side and 16,777,216 pixels total. Use 8- or 16-bit sRGB or Display P3, or 32-bit RGB with an embedded linear sRGB profile. Untagged integer documents use the built-in RGB working space. Turn off proof colors and gamut warnings and reset any 32-bit preview adjustments.
+
+Check both straight linear-sRGB colors and their alpha values, seed, cell counts, detail, threshold, feather and relief. These values come from the package. **Tile width** and **Tile height** set the repeat period in pixels before approval. The upper left is the origin. Each axis defaults to one full canvas span. Choose divisors of the canvas dimensions for a whole number of repeats. Partial final tiles are cropped. Changing either slider clears the destination checkbox.
+
+Approve the document, layer and dimensions and choose **Enable for this target**. **Preview pattern** generates across the full canvas without reading any source pixels, mask or selection. Existing selections do not limit coverage. The top row shows monitor-converted paint with transparency and a separate alpha view. The bottom row shows raw height and encoded XYZ normals. Each view averages blocks of the private full-resolution result at up to 256 pixels per side. Stop or discard to leave the document untouched. A changed target or replacement package requires fresh approval.
+
+**Apply** adds a straight RGBA raster above the chosen layer and four saved grayscale channels in one undo step. RGB converts to the document profile. Alpha stays linear and comes from the palette blend. Height is the underlying scalar field from 0 to 1, including under transparent paint. Normals describe slopes in normalized tile coordinates, with +X right, +Y down and +Z out. Relief scales those slopes. Each component stores `(n + 1) / 2`. Decode with `2 × value − 1` and normalize after integer quantization. The four data channels bypass RGB color conversion and use document precision.
+
+Save as `.pcraft` to reopen the raster and channels without the package. They are independent editable snapshots. Changing the raster does not regenerate the channels. The tool does not create a live material, light the image or export texture maps.
 
 ## Paint a tone and texture correction
 

@@ -44,7 +44,7 @@ impl Form {
 
     pub(super) fn preview(&mut self, s: &Session, ctx: &egui::Context) -> Result<(), String> {
         self.invalidate();
-        let enabled = self.enabled.as_mut().ok_or("Enable the mask tool first.")?;
+        let enabled = self.enabled.as_mut().ok_or("Enable the tool first.")?;
         let job = if let Some(pad) = &self.pad { enabled.start_strokes(s, &pad.strokes)? } else { enabled.start(s)? };
         let wake = ctx.clone();
         self.running =
@@ -57,7 +57,7 @@ impl Form {
         self.running = None;
         Some(
             result
-                .and_then(|r| self.enabled.as_mut().ok_or("Enable the mask tool first.")?.accept(s, r))
+                .and_then(|r| self.enabled.as_mut().ok_or("Enable the tool first.")?.accept(s, r))
                 .map(|(size, rgba)| self.preview = Some(Thumbnail::Pixels(size, rgba)))
                 .inspect_err(|_| self.invalidate()),
         )
@@ -72,7 +72,25 @@ impl Form {
         ui.label(offer.tool.command.permission());
         ui.label(self.review.settings());
         let retouch = self.review.is_retouch();
-        if retouch {
+        let pattern = self.review.pattern_period();
+        if let Some(mut period) = pattern {
+            ui.label(tl!(
+                "Generate across the whole canvas, ignoring selections. No source pixels are read. One undo removes the RGBA layer and four saved channels."
+            ));
+            ui.label(tl!("Height is linear from 0 to 1. Tile normals point right, down and out along +X, +Y and +Z. Each channel stores (component + 1) / 2."));
+            if self.enabled.is_none() {
+                let [width, height] = self.review.canvas_size();
+                let x = ui.add(egui::Slider::new(&mut period[0], 1..=width).text(tl!("Tile width")).suffix(" px"));
+                let y = ui.add(egui::Slider::new(&mut period[1], 1..=height).text(tl!("Tile height")).suffix(" px"));
+                if x.changed() || y.changed() {
+                    self.chosen = false;
+                    if let Err(error) = self.review.set_pattern_period(period) {
+                        ui.label(error);
+                        return;
+                    }
+                }
+            }
+        } else if retouch {
             ui.label(tl!("Paint on selected pixels. Apply adds one clipped layer in one undo step. The source stays unchanged."));
         } else {
             ui.label(tl!("Read the active layer, raw mask and selection locally. Apply writes only the chosen destination in one undo step."));
@@ -100,7 +118,13 @@ impl Form {
             } else if ui
                 .add_enabled(
                     self.pad.as_ref().is_none_or(Pad::ready),
-                    egui::Button::new(if retouch { tl!("Preview retouch") } else { tl!("Preview coverage") }),
+                    egui::Button::new(if pattern.is_some() {
+                        tl!("Preview pattern")
+                    } else if retouch {
+                        tl!("Preview retouch")
+                    } else {
+                        tl!("Preview coverage")
+                    }),
                 )
                 .clicked()
             {
@@ -108,7 +132,9 @@ impl Form {
                 *action = Some(Action::MattePreview);
             }
             if let Some(image) = &mut self.preview {
-                let caption = ui.label(if retouch {
+                let caption = ui.label(if pattern.is_some() {
+                    tl!("Top row, color with transparency and alpha. Bottom row, height and encoded XYZ normals.")
+                } else if retouch {
                     tl!("Corrected selection · source alpha preserved")
                 } else {
                     tl!("Raw coverage · black is empty, white is full. Mask density and feather are unchanged.")

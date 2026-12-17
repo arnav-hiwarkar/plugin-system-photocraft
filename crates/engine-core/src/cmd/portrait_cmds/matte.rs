@@ -1,5 +1,7 @@
 //! Private coverage and clipped retouch proposals consumed by the package command.
+mod pattern;
 mod retouch;
+use craft_plugin_review::field::pattern::Pattern;
 
 use super::{Primaries, Target};
 use crate::{Session, color_cmds::ColorExt};
@@ -23,6 +25,7 @@ use std::sync::{
 
 #[derive(Clone, PartialEq)]
 enum Recipe {
+    Pattern(Pattern, [u32; 2]),
     Retouch(Retouch, Rect),
     Matte(Matte),
     Stroke(BrushSpec, StrokeStyle),
@@ -87,10 +90,14 @@ impl Scope {
             {
                 return Err("Choose a layer with an existing pixel mask.".into());
             }
+        } else if let Recipe::Pattern(_, period) = recipe {
+            pattern::check(s, &target, *period)?;
         } else if target.selection.is_none() {
             return Err("Make a selection to limit the brush.".into());
         }
-        let display = if let Recipe::Retouch(settings, area) = recipe {
+        let display = if matches!(recipe, Recipe::Pattern(..)) {
+            Some(s.color().display_signature(&d.doc))
+        } else if let Recipe::Retouch(settings, area) = recipe {
             super::copy_target(s, target.layer).map_err(|e| e.to_string())?;
             if target.format.sample != SampleType::U8 || s.color().proof_ref(d.doc.id).is_some_and(|p| p.enabled || p.gamut_warning) {
                 return Err("Use an 8-bit RGB layer and turn off proof colors and gamut warnings.".into());
@@ -128,6 +135,10 @@ impl Session {
         let offer = self.plugin_review.tool_offer(Host::PhotoCraft)?;
         offer.tool.command.validate()?;
         let recipe = match &offer.tool.command {
+            Command::Pattern(p) => {
+                let size = self.active().ok_or("Document closed.")?.doc.size;
+                Recipe::Pattern(p.clone(), [size.width, size.height])
+            }
             Command::Retouch(r) => {
                 let doc = &self.active().ok_or("Document closed.")?.doc;
                 check_canvas(doc.size)?;
@@ -154,6 +165,19 @@ impl Session {
 }
 
 impl MatteReview {
+    pub fn canvas_size(&self) -> [u32; 2] {
+        let bounds = self.scope.target.bounds;
+        [bounds.width(), bounds.height()]
+    }
+    pub fn pattern_period(&self) -> Option<[u32; 2]> {
+        if let Recipe::Pattern(_, period) = self.scope.recipe { Some(period) } else { None }
+    }
+    pub fn set_pattern_period(&mut self, value: [u32; 2]) -> Result<(), String> {
+        let Recipe::Pattern(_, period) = &mut self.scope.recipe else { return Err("Choose a pattern package.".into()) };
+        pattern::validate_period(self.scope.target.bounds, value)?;
+        *period = value;
+        Ok(())
+    }
     pub fn is_retouch(&self) -> bool {
         matches!(self.scope.recipe, Recipe::Retouch(..))
     }
@@ -164,6 +188,20 @@ impl MatteReview {
         let s = &self.scope;
         let t = &s.target;
         let dest = match &s.recipe {
+            Recipe::Pattern(_, [w, h]) => {
+                return format!(
+                    "Add a full-canvas RGBA layer above {} #{} and four data channels · {} #{} · revision {} · {} × {} · tile {w} × {h} px · {:?} {:?}",
+                    s.layer,
+                    t.layer.0,
+                    s.document,
+                    t.doc.0,
+                    t.revision,
+                    t.bounds.width(),
+                    t.bounds.height(),
+                    s.profile,
+                    t.format.sample
+                );
+            }
             Recipe::Retouch(..) => "Add a clipped correction with an editable mask",
             Recipe::Matte(m) if m.operation == Operation::LoadSelection => "Replace document selection",
             Recipe::Stroke(..) if s.background && s.mask.is_none() => "Convert Background and reveal only painted parts of the current selection",
@@ -188,6 +226,12 @@ impl MatteReview {
     }
     pub fn settings(&self) -> String {
         let r = match &self.scope.recipe {
+            Recipe::Pattern(p, _) => {
+                return format!(
+                    "Straight linear sRGB + alpha · low {:?} · high {:?} · seed {} · cells {} × {} · detail {} · threshold {} · feather {} · relief {}",
+                    p.low_linear_srgba, p.high_linear_srgba, p.seed, p.cells[0], p.cells[1], p.detail, p.threshold, p.feather, p.relief
+                );
+            }
             Recipe::Retouch(r, area) => {
                 return format!(
                     "Selected pixels only · ({}, {}) · {} × {} px · detail {} px · tone {} px · smoothing {} · texture gain {} · round brush {} px radius",
@@ -313,33 +357,29 @@ impl EnabledMatte {
             Recipe::Stroke(..) | Recipe::Retouch(..) if !(1..=64).contains(&strokes.len()) || strokes.iter().any(|v| !(1..=256).contains(&v.len())) => {
                 return Err("Draw 1–64 strokes of 1–256 samples each.".into());
             }
-            Recipe::Matte(_) if !strokes.is_empty() => return Err("This tool does not take strokes.".into()),
+            Recipe::Matte(_) | Recipe::Pattern(..) if !strokes.is_empty() => return Err("This tool does not take strokes.".into()),
             _ => {}
         }
         let scope = Scope::read(s, &self.recipe)?;
         let ticket = self.grant.begin(&s.plugin_review, &scope)?;
         let doc = &s.active().ok_or("Document closed.")?.doc;
         let layer = doc.layer(scope.target.layer).ok_or("Layer removed.")?;
-        let pixels = layer.surface().ok_or("Missing pixels.")?;
-        let (pixels, display) =
-            if let Recipe::Retouch(_, area) = self.recipe { (pixels.snapshot_tiles(area), retouch::display(s)?) } else { (pixels.clone(), None) };
+        let (pixels, display, mask, selection) = if matches!(self.recipe, Recipe::Pattern(..)) {
+            (None, s.color().canvas_display(doc).map_err(|e| e.to_string())?.transform.clone(), None, None)
+        } else {
+            let pixels = layer.surface().ok_or("Missing pixels.")?;
+            let (pixels, display) =
+                if let Recipe::Retouch(_, area) = self.recipe { (pixels.snapshot_tiles(area), retouch::display(s)?) } else { (pixels.clone(), None) };
+            (Some(pixels), display, layer.mask.as_ref().map(|m| m.surface.clone()), doc.selection.clone())
+        };
         let stop = Arc::new(AtomicBool::new(false));
         self.pending = Some(stop.clone());
-        Ok(MatteJob {
-            scope,
-            strokes: strokes.to_vec(),
-            pixels,
-            display,
-            mask: layer.mask.as_ref().map(|m| m.surface.clone()),
-            selection: doc.selection.clone(),
-            stop,
-            ticket,
-        })
+        Ok(MatteJob { scope, strokes: strokes.to_vec(), pixels, display, mask, selection, stop, ticket })
     }
     pub fn accept(&mut self, s: &Session, mut result: MatteResult) -> Result<([usize; 2], Vec<u8>), String> {
         self.check(s)?;
         if result.ticket.is_cancelled() || self.pending.as_ref().is_none_or(|p| !Arc::ptr_eq(p, &result.stop)) || result.stop.load(Ordering::Acquire) {
-            return Err("Discarded mask preview.".into());
+            return Err("Discarded tool preview.".into());
         }
         self.pending = None;
         let image = (result.size, std::mem::take(&mut result.rgba));
@@ -360,35 +400,43 @@ impl EnabledMatte {
         let scope = Scope::read(s, &self.recipe).map_err(super::refuse)?;
         let id = scope.target.layer;
         let load = self.recipe.load();
-        if let Recipe::Retouch(_, area) = self.recipe {
-            let correction = result.correction.ok_or_else(|| super::refuse("Missing correction."))?;
-            let doc = &s.active().ok_or(crate::EngineError::NoDocument)?.doc;
-            doc.selection.as_ref().ok_or_else(|| super::refuse("Missing selection."))?.region_health(area).map_err(super::refuse)?;
-            super::plain_rgb(doc.layer(id).ok_or(crate::EngineError::NoLayer(id))?)?.region_health(area).map_err(super::refuse)?;
-            correction.region_health(area).map_err(super::refuse)?;
-            result.surface.region_health(area).map_err(super::refuse)?;
-            self.grant.finish(&s.plugin_review, &scope, &result.ticket).map_err(super::refuse)?;
-            return s.edit("Tone and texture", move |doc, active| {
-                let mut layer = photocraft_doc::Layer::new("Tone and texture", photocraft_doc::LayerContent::Raster(correction));
-                layer.clipped = true;
-                layer.mask = Some(LayerMask { surface: result.surface, ..LayerMask::hide_all() });
-                let output = doc.insert_above(Some(id), layer);
-                *active = Some(output);
-                Ok(json!({"layer":output.0,"source":id.0}))
-            });
-        }
-        self.grant.finish(&s.plugin_review, &scope, &result.ticket).map_err(super::refuse)?;
-        s.edit(if load { "Load Selection" } else { "Edit Layer Mask" }, move |doc, _| {
-            if load {
-                doc.selection = result.nonempty.then_some(result.surface);
-            } else {
-                crate::extra_cmds::background_to_layer_for_mask(doc, id);
-                let layer = doc.layer_mut(id).ok_or(crate::EngineError::NoLayer(id))?;
-                layer.mask.get_or_insert_with(LayerMask::hide_all).surface = result.surface;
+        match result.output {
+            Output::Pattern(material) => {
+                material.check(scope.target.bounds).map_err(super::refuse)?;
+                self.grant.finish(&s.plugin_review, &scope, &result.ticket).map_err(super::refuse)?;
+                material.apply(s, id)
             }
-            Ok(())
-        })?;
-        Ok(json!({"applied":true}))
+            Output::Correction { correction, surface, area } => {
+                let doc = &s.active().ok_or(crate::EngineError::NoDocument)?.doc;
+                doc.selection.as_ref().ok_or_else(|| super::refuse("Missing selection."))?.region_health(area).map_err(super::refuse)?;
+                super::plain_rgb(doc.layer(id).ok_or(crate::EngineError::NoLayer(id))?)?.region_health(area).map_err(super::refuse)?;
+                correction.region_health(area).map_err(super::refuse)?;
+                surface.region_health(area).map_err(super::refuse)?;
+                self.grant.finish(&s.plugin_review, &scope, &result.ticket).map_err(super::refuse)?;
+                s.edit("Tone and texture", move |doc, active| {
+                    let mut layer = photocraft_doc::Layer::new("Tone and texture", photocraft_doc::LayerContent::Raster(correction));
+                    layer.clipped = true;
+                    layer.mask = Some(LayerMask { surface, ..LayerMask::hide_all() });
+                    let output = doc.insert_above(Some(id), layer);
+                    *active = Some(output);
+                    Ok(json!({"layer":output.0,"source":id.0}))
+                })
+            }
+            Output::Coverage { surface, nonempty } => {
+                self.grant.finish(&s.plugin_review, &scope, &result.ticket).map_err(super::refuse)?;
+                s.edit(if load { "Load Selection" } else { "Edit Layer Mask" }, move |doc, _| {
+                    if load {
+                        doc.selection = nonempty.then_some(surface);
+                    } else {
+                        crate::extra_cmds::background_to_layer_for_mask(doc, id);
+                        let layer = doc.layer_mut(id).ok_or(crate::EngineError::NoLayer(id))?;
+                        layer.mask.get_or_insert_with(LayerMask::hide_all).surface = surface;
+                    }
+                    Ok(())
+                })?;
+                Ok(json!({"applied":true}))
+            }
+        }
     }
 }
 
@@ -405,17 +453,20 @@ pub struct MatteJob {
     display: Option<Arc<craft_cms::Transform>>,
     scope: Scope,
     strokes: Vec<Vec<PenSample>>,
-    pixels: Surface,
+    pixels: Option<Surface>,
     mask: Option<Surface>,
     selection: Option<Surface>,
     stop: Arc<AtomicBool>,
     ticket: Ticket,
 }
 
+enum Output {
+    Pattern(Box<pattern::Material>),
+    Correction { correction: Surface, surface: Surface, area: Rect },
+    Coverage { surface: Surface, nonempty: bool },
+}
 pub struct MatteResult {
-    correction: Option<Surface>,
-    surface: Surface,
-    nonempty: bool,
+    output: Output,
     size: [usize; 2],
     rgba: Vec<u8>,
     stop: Arc<AtomicBool>,
@@ -429,12 +480,14 @@ impl MatteJob {
         let bounds = self.scope.target.bounds;
         let (w, h) = (bounds.width() as usize, bounds.height() as usize);
         let coverage = match &self.scope.recipe {
+            Recipe::Pattern(p, period) => {
+                let (material, size, rgba) = pattern::render(p, *period, &self.scope, self.display.as_deref(), cancelled)?;
+                return Ok(MatteResult { output: Output::Pattern(Box::new(material)), size, rgba, stop: self.stop, ticket: self.ticket });
+            }
             Recipe::Retouch(settings, area) => {
                 let staged = retouch::render(&self, settings, *area, cancelled)?;
                 return Ok(MatteResult {
-                    correction: Some(staged.pixels),
-                    surface: staged.mask,
-                    nonempty: true,
+                    output: Output::Correction { correction: staged.pixels, surface: staged.mask, area: *area },
                     size: staged.size,
                     rgba: staged.rgba,
                     stop: self.stop,
@@ -468,6 +521,7 @@ impl MatteJob {
         let scratch = spill::read_error_generation();
         let rows = Matte::MAX_SPAN / w;
         let (read_pixels, read_selection, read_mask) = match &self.scope.recipe {
+            Recipe::Pattern(..) => return Err("Unexpected pattern in coverage pass.".into()),
             Recipe::Stroke(..) | Recipe::Retouch(..) => (false, true, true),
             Recipe::Matte(m) => (
                 matches!(m.source, Source::Alpha | Source::Luminance),
@@ -486,7 +540,7 @@ impl MatteJob {
             let n = (end - first) * w;
             if read_pixels {
                 pixels.resize(n, [0.; 4]);
-                self.pixels.read_rgba_into(band, &mut pixels);
+                self.pixels.as_ref().ok_or("Missing pixels.")?.read_rgba_into(band, &mut pixels);
             }
             let read = |plane: &Surface| plane.try_read_region(band).map_err(|e| e.to_string());
             let selection = self.selection.as_ref().filter(|_| read_selection).map(read).transpose()?;
@@ -548,7 +602,7 @@ impl MatteJob {
                 rgba.extend_from_slice(&[byte, byte, byte, 255]);
             }
         }
-        Ok(MatteResult { correction: None, surface, nonempty, size, rgba, stop: self.stop, ticket: self.ticket })
+        Ok(MatteResult { output: Output::Coverage { surface, nonempty }, size, rgba, stop: self.stop, ticket: self.ticket })
     }
 }
 
