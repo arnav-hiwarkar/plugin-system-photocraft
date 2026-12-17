@@ -26,6 +26,18 @@ Open a still RGB document with an unlocked raster layer active in composite view
 
 Only static Combine outlines transfer. PhotoCraft keeps open and closed contours, absolute cubic controls and smooth hints. Other editors may lose the hints. Export rejects symmetry paths, inverted paths, other fill rules and compound operations. Paint, feather, mask properties, timing and live links are outside this format.
 
+## Paint a tone and texture correction
+
+Choose a still 8-bit RGB document in sRGB or Display P3. Untagged images use the built-in RGB working space. Turn off proof colors and gamut warnings. Select part of a visible, unlocked, unlinked top-level Normal raster at full opacity and fill, without masks, styles or clipping. The canvas limit is 8192 pixels per side and 16,777,216 pixels total.
+
+Open a retouch package through **Filter → Plugins → Plugin Package…** from a file or the local library. Check the source, profile, selection rectangle and recipe. The smaller radius separates detail from tone. Smoothing evens out broad variations. Texture gain below 1 softens detail and above 1 emphasizes it. Tick the destination and choose **Enable for this target**.
+
+Draw on the original selection with the 16-pixel-radius round brush. Each of up to 64 strokes can contain 256 samples. Selected neighbors contribute to smoothing even where you have yet to paint. Excluded pixels supply no color. Choose **Preview retouch** to see the corrected selection alone, reduced to at most 384 pixels per side for display. The calculation uses the document's RGB encoding. Only the preview and guide use the monitor transform.
+
+**Stop preview** discards work in progress. Editing strokes requires another preview. Changing the source, selection, profile, display or package invalidates the review. **Apply** inserts the full-resolution result in one undo step. The original stays in place. Save as `.pcraft` to reopen and paint on the new layer's mask without the package.
+
+Keep the correction clipped to its source to preserve source transparency. Its pixel alpha holds the original selection ceiling, with transparent centers excluded. The editable gray mask stores coverage relative to that ceiling, so white reveals at most the selected amount. The product rounds to the reviewed 8-bit coverage even on soft edges.
+
 ## Make an editable mask or load a selection
 
 On desktop, select the RGB pixel layer and return to the composite view. Open a mask tool from the package picker or local library. Check the digest, permission, operation, document, layer number and profile. Tick the displayed destination and choose **Enable for this target**. To target another layer, close the dialog, select it and import again. The package fixes the recipe and destination type. A Background becomes a regular layer when you write its mask.

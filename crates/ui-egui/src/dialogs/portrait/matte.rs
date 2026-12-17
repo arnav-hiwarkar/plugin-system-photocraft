@@ -71,7 +71,12 @@ impl Form {
         ui.monospace(&offer.status.digest);
         ui.label(offer.tool.command.permission());
         ui.label(self.review.settings());
-        ui.label(tl!("Read the active layer, raw mask and selection locally. Apply writes only the chosen destination in one undo step."));
+        let retouch = self.review.is_retouch();
+        if retouch {
+            ui.label(tl!("Paint on selected pixels. Apply adds one clipped layer in one undo step. The source stays unchanged."));
+        } else {
+            ui.label(tl!("Read the active layer, raw mask and selection locally. Apply writes only the chosen destination in one undo step."));
+        }
         ui.separator();
         if self.enabled.is_none() {
             ui.strong(tl!("Off"));
@@ -82,7 +87,7 @@ impl Form {
         } else {
             ui.strong(self.review.destination());
             if let Some(pad) = &mut self.pad
-                && pad.show(ui, self.tablet)
+                && pad.show(ui, self.tablet, retouch)
             {
                 self.invalidate();
             }
@@ -92,12 +97,22 @@ impl Form {
                     self.invalidate();
                     announce(ui.ctx(), tl!("Preview stopped.").to_string(), Politeness::Polite);
                 }
-            } else if ui.add_enabled(self.pad.as_ref().is_none_or(Pad::ready), egui::Button::new(tl!("Preview coverage"))).clicked() {
+            } else if ui
+                .add_enabled(
+                    self.pad.as_ref().is_none_or(Pad::ready),
+                    egui::Button::new(if retouch { tl!("Preview retouch") } else { tl!("Preview coverage") }),
+                )
+                .clicked()
+            {
                 self.invalidate();
                 *action = Some(Action::MattePreview);
             }
             if let Some(image) = &mut self.preview {
-                let caption = ui.label(tl!("Raw coverage · black is empty, white is full. Mask density and feather are unchanged."));
+                let caption = ui.label(if retouch {
+                    tl!("Corrected selection · source alpha preserved")
+                } else {
+                    tl!("Raw coverage · black is empty, white is full. Mask density and feather are unchanged.")
+                });
                 let texture = image.texture(ui.ctx(), "Coverage preview", egui::TextureOptions::LINEAR);
                 ui.add(egui::Image::new(&texture).max_width(ui.available_width()).max_height(360.0).maintain_aspect_ratio(true)).labelled_by(caption.id);
             }
@@ -117,6 +132,7 @@ impl Form {
 }
 
 struct Pad {
+    origin: egui::Vec2,
     image: Thumbnail,
     extent: egui::Vec2,
     pressure: bool,
@@ -129,6 +145,7 @@ struct Pad {
 impl Pad {
     fn new(guide: StrokeGuide) -> Self {
         Self {
+            origin: egui::vec2(guide.origin[0], guide.origin[1]),
             image: Thumbnail::Pixels(guide.size, guide.rgba),
             extent: egui::vec2(guide.extent[0], guide.extent[1]),
             pressure: guide.pressure,
@@ -173,8 +190,12 @@ impl Pad {
         Ok(true)
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, tablet: bool) -> bool {
-        ui.label(tl!("Paint on the sampled selection. White allows full coverage. Lines show paths. Preview shows the resulting mask."));
+    fn show(&mut self, ui: &mut egui::Ui, tablet: bool, retouch: bool) -> bool {
+        if retouch {
+            ui.label(tl!("Original selection · draw where you want the correction. Lines show stroke paths."));
+        } else {
+            ui.label(tl!("Paint on the sampled selection. White allows full coverage. Lines show paths. Preview shows the resulting mask."));
+        }
         if self.pressure {
             ui.label(tl!("Pen pressure required."));
         }
@@ -200,7 +221,7 @@ impl Pad {
             && let Some(pos) = response.interact_pointer_pos().filter(|p| rect.contains(*p))
         {
             let pen = frame.sample.filter(|_| tablet);
-            let point = (pos - rect.min) / scale;
+            let point = self.origin + (pos - rect.min) / scale;
             let sample = PenSample {
                 x: point.x,
                 y: point.y,
@@ -227,7 +248,7 @@ impl Pad {
         }
         let painter = ui.painter_at(rect);
         for stroke in &self.strokes {
-            let path: Vec<_> = stroke.iter().map(|p| rect.min + egui::vec2(p.x, p.y) * scale).collect();
+            let path: Vec<_> = stroke.iter().map(|p| rect.min + (egui::vec2(p.x, p.y) - self.origin) * scale).collect();
             for (width, color) in [(4., ui.visuals().extreme_bg_color), (2., ui.visuals().strong_text_color())] {
                 if let [p] = path.as_slice() {
                     painter.circle_filled(*p, width, color);
@@ -270,7 +291,7 @@ mod tests {
 
     #[test]
     fn pad_keeps_device_values_and_never_truncates_a_long_stroke_silently() {
-        let mut pad = Pad::new(StrokeGuide { size: [1, 1], rgba: vec![255; 4], extent: [512., 512.], pressure: true, tilt: true });
+        let mut pad = Pad::new(StrokeGuide { origin: [0., 0.], size: [1, 1], rgba: vec![255; 4], extent: [512., 512.], pressure: true, tilt: true });
         let p = PenSample { x: 0., y: 0., pressure: Some(0.33), tilt: Some([0., 0.]) };
         assert!(pad.record(p).unwrap());
         assert!(!pad.record(p).unwrap());
