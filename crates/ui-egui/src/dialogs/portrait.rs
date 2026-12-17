@@ -9,6 +9,8 @@ mod matte;
 mod mix;
 #[cfg(not(target_arch = "wasm32"))]
 mod place;
+#[cfg(not(target_arch = "wasm32"))]
+mod removal;
 use craft::ui::contract::{Bind, Politeness, announce};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
@@ -37,6 +39,8 @@ enum Accepted {
 enum Action {
     #[cfg(not(target_arch = "wasm32"))]
     InspectDocument,
+    #[cfg(not(target_arch = "wasm32"))]
+    Removal(removal::Request),
     #[cfg(not(target_arch = "wasm32"))]
     Art(art::Request),
     #[cfg(not(target_arch = "wasm32"))]
@@ -273,6 +277,8 @@ struct Portrait {
     guides: Option<guides::Form>,
     #[cfg(not(target_arch = "wasm32"))]
     inspection: Option<inspection::Form>,
+    #[cfg(not(target_arch = "wasm32"))]
+    removal: Option<removal::Form>,
     matte: Option<matte::Form>,
     range: RangeView,
     high_depth: bool,
@@ -374,6 +380,8 @@ impl Portrait {
                 self.card = Some(card::Form::new(review));
             } else if let Some(review) = session.review_inspection()? {
                 self.inspection = Some(inspection::Form::new(review));
+            } else if let Some(review) = session.review_empty_layer()? {
+                self.removal = Some(removal::Form::new(review));
             } else if let Some(review) = session.review_place()? {
                 self.place = Some(place::Form::new(review));
             } else if let Some(review) = session.review_art()? {
@@ -433,6 +441,14 @@ impl Portrait {
     }
 
     fn body(&mut self, ui: &mut egui::Ui) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(form) = &self.removal {
+            form.show(ui, &mut self.action);
+            if let Some(error) = &self.error {
+                ui.label(error);
+            }
+            return;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(form) = &mut self.inspection {
             form.show(ui, &mut self.action);
@@ -1279,6 +1295,11 @@ impl Portrait {
         self.error = None;
         match action {
             #[cfg(not(target_arch = "wasm32"))]
+            Action::Removal(request) => {
+                let message = self.removal.as_mut().ok_or("Review an empty layer package first.")?.update(session, request)?;
+                announce(ctx, message, Politeness::Polite);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             Action::InspectDocument => {
                 self.inspection.as_mut().ok_or("Review an inspection package first.")?.start(session, ctx)?;
             }
@@ -1489,7 +1510,11 @@ impl StackDialog for Portrait {
         let mut ready = self.ready();
         let form = FormDialog::new(tl!("Plugin Package").to_string(), Bind::bound(&mut ready));
         #[cfg(not(target_arch = "wasm32"))]
-        let form = if self.inspection.is_some() { form.buttons(craft::ui::patterns::form_dialogs::FormButtons::Close).history(false) } else { form };
+        let form = if self.inspection.is_some() || self.removal.is_some() {
+            form.buttons(craft::ui::patterns::form_dialogs::FormButtons::Close).history(false)
+        } else {
+            form
+        };
         let shown = form
             .alt_resets(false)
             .enter_confirms(false)
@@ -1584,8 +1609,11 @@ pub(super) fn dismiss_stale(app: &mut PhotocraftApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>()
         && !automated
-        && let Some(form) = &dialog.inspection
-        && let Err(error) = form.review.check(&app.session)
+        && let Some(Err(error)) = dialog
+            .inspection
+            .as_ref()
+            .map(|form| form.review.check(&app.session))
+            .or_else(|| dialog.removal.as_ref().map(|form| form.review.check(&app.session)))
     {
         app.session.clear_plugin_review();
         announce(ctx, error.clone(), Politeness::Polite);
@@ -1658,7 +1686,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>() else { return };
     #[cfg(not(target_arch = "wasm32"))]
-    if automated && dialog.inspection.is_some() {
+    if automated && (dialog.inspection.is_some() || dialog.removal.is_some()) {
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -1902,9 +1930,11 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         }
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let removing = matches!(action, Action::Removal(removal::Request::Confirm));
     if let Err(e) = dialog.update(&mut app.session, ctx, action) {
         #[cfg(not(target_arch = "wasm32"))]
-        if dialog.inspection.is_some() {
+        if dialog.inspection.is_some() || dialog.removal.is_some() {
             announce(ctx, e.clone(), Politeness::Polite);
             dialog.error = Some(e);
             return;
@@ -1918,6 +1948,13 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
             announce(ctx, e.clone(), Politeness::Polite);
             dialog.imported(Err(e));
             dialog.reveal = true;
+        }
+    } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        if removing {
+            app.session.clear_plugin_review();
+            app.framework.dialogs.cancel::<Portrait>(ctx);
+            let _ = app.framework.dialogs.take::<Portrait>();
         }
     }
 }
@@ -2011,6 +2048,9 @@ mod tests {
             app.framework.dialogs.get_mut::<Portrait>().unwrap().action = Some(Action::InspectDocument);
             h.run_steps(2);
             assert!(h.query_by_label("Private layer label").is_none());
+            assert!(h.state_mut().framework.dialogs.get_mut::<Portrait>().unwrap().action.is_none());
+            h.state_mut().framework.dialogs.get_mut::<Portrait>().unwrap().action = Some(Action::Removal(super::removal::Request::Confirm));
+            h.run_steps(2);
             assert!(h.state_mut().framework.dialogs.get_mut::<Portrait>().unwrap().action.is_none());
         }
         h.state_mut().session.authorize = None;

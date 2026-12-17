@@ -1,3 +1,4 @@
+pub mod removal;
 use crate::Session;
 use craft_plugin_review::{
     inspection::{Item, MAX_ITEMS, MAX_LABEL_BYTES, Report, Rules},

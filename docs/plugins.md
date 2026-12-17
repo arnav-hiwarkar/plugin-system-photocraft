@@ -20,6 +20,18 @@ The check includes up to 4,096 layers and groups with up to 4 MiB of names in to
 
 Inspection reads no image pixels, file paths or thumbnails. It writes no report and adds no undo step. Automated input hides the package review, including private names and findings. Changing the document, selection or package ends the review. PhotoCraft does not keep checking in the background.
 
+## Remove one empty layer on desktop
+
+Inspection stays read-only. For a separate removal example, make an empty raster layer called `Draft · rough` above the bottom layer. Select a different layer to keep active.
+
+1. Choose **Filter → Plugins → Plugin Package…** and open a tool with the command `{"RemoveEmptyLayer":{"prefix":"Draft ·"}}`. The prefix is literal and case-sensitive, with 1–32 characters and at least one non-space character.
+2. Check the document, package and prefix. Choose **Allow private layer review**. Pick one **Preview row** by name, row and layer ID. The first row is the top layer. The picker leaves the Layers panel selection alone.
+3. Check the proposed layer count and target. Close to cancel or choose **Confirm removal of this empty layer**. One Undo restores the layer. Other layers and the pixel selection stay editable.
+
+This example requires a writable document with 2–256 flat raster layers, names up to 256 UTF-8 bytes each, one selected layer and ordinary composite editing. It refuses groups, links, clipping, masks, effects, imported metadata, layer comps, variables, slices and timelines. It keeps the bottom layer and skips selected, hidden, locked or customized layers. Only a new, zero-default raster with no stored tiles qualifies. Even fully transparent paint or erased tiles can disqualify a layer.
+
+The picker and preview are private to the dialog. Automated input hides them and cannot confirm. Changing the selection, document or package invalidates the review. Confirmation checks the original package source again.
+
 ## Browse a local folder on desktop
 
 Open **Filter → Plugins → Plugin Package…** with a document open. Each package checks its own requirements. Choose a folder in the local library, or use **Choose .craftplugin…** to open one file directly. The library scans only the folder you choose. Canceling the folder picker keeps the previous list. Closing the dialog ends the scan.
