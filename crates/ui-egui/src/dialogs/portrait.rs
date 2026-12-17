@@ -1263,7 +1263,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
     dialog.pressure = app.stylus.pressure();
     if let Some(rx) = &dialog.running {
         let Some(outcome) = rx.poll() else { return };
-        dialog.running = None;
+        let task = dialog.running.take();
         if std::mem::take(&mut dialog.obsolete) {
             ctx.request_repaint();
             return;
@@ -1271,6 +1271,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         if let Err(e) = outcome.and_then(|preview| dialog.completed(&app.session, ctx, preview)) {
             dialog.preview_error(ctx, e);
         }
+        drop(task);
         ctx.request_repaint();
         return;
     }

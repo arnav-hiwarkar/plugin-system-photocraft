@@ -28,6 +28,8 @@ For previews with an original image, turn on **Split comparison** in Paint mask 
 
 Select **Pan** and drag the magnified image to move it without painting. Double-click in Pan to fit. **Preview zoom** magnifies the sampled thumbnail up to 8×. Use the two pan sliders to reach the edges, **Center view** to recenter or **Fit** to see the whole selection. The original and result share the same view. Zooming and panning leave the render, mask and point values untouched. Use the close-up comparison to inspect full-resolution samples.
 
+For native hosts, keep the interruptible preview task alive through `Enabled::accept`. Dropping the task signals cancellation, including after its worker returns. Once accepted, the preview belongs to the grant.
+
 On desktop, **Stop preview** discards the pending result and keeps the controls and strokes. After stopping or a render error, adjust the settings and choose **Preview** again. A previous thumbnail can still guide edits. Apply stays disabled until a new preview succeeds. **Cancel** closes the dialog and ends consent.
 
 ## Portrait Retouch

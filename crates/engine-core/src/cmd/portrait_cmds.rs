@@ -699,6 +699,7 @@ impl Job {
                 area,
                 params,
                 request,
+                cancellation,
                 touched: native.touched,
                 changed: native.changed,
                 replacement: native.replacement,
@@ -909,6 +910,7 @@ impl Job {
             area,
             params,
             request,
+            cancellation,
             touched,
             changed,
             replacement,
@@ -980,6 +982,7 @@ pub struct NativeChange {
 }
 
 pub struct Preview {
+    cancellation: Cancellation,
     pub highlights: Option<HighlightReview>,
     pub range_proof: Option<RangeProof>,
     pub native_change: Option<NativeChange>,
@@ -1202,6 +1205,9 @@ impl Enabled {
             return Err(refuse("preview request changed. Preview again"));
         }
         self.pending = None;
+        if rendered.cancellation.is_cancelled() {
+            return Err(refuse("Preview cancelled."));
+        }
         self.controls(s)?;
         self.check_display(s)?;
         Ok(self.preview.insert(rendered))
@@ -1581,6 +1587,10 @@ mod tests {
         let late = enabled.start(&s, &json!({})).unwrap().render().unwrap();
         enabled.cancel_pending();
         assert!(enabled.accept(&s, late).is_err());
+        let stop = Arc::new(AtomicBool::new(false));
+        let delivered = enabled.start(&s, &json!({})).unwrap().render_interruptible(stop.clone()).unwrap();
+        stop.store(true, Ordering::Release);
+        assert!(enabled.accept(&s, delivered).is_err());
         assert!(enabled.apply(&mut s).is_err());
     }
 
