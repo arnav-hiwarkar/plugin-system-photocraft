@@ -73,7 +73,13 @@ impl Form {
         ui.label(self.review.settings());
         let retouch = self.review.is_retouch();
         let pattern = self.review.pattern_period();
-        if let Some(mut period) = pattern {
+        if self.review.is_curves() {
+            ui.label(tl!(
+                "Read only selection coverage. The editable adjustment affects the composite below it through a copy of the selection. One undo removes it."
+            ));
+        } else if self.review.is_filter() {
+            ui.label(tl!("Read selection coverage and fully selected pixels only. Partial selection and gaps stay transparent. One undo removes the new layer. Hide the source to inspect transparency."));
+        } else if let Some(mut period) = pattern {
             ui.label(tl!(
                 "Generate across the whole canvas, ignoring selections. No source pixels are read. One undo removes the RGBA layer and four saved channels."
             ));
@@ -132,7 +138,11 @@ impl Form {
             } else if ui
                 .add_enabled(
                     self.pad.as_ref().is_none_or(Pad::ready),
-                    egui::Button::new(if pattern.is_some() {
+                    egui::Button::new(if self.review.is_filter() {
+                        tl!("Preview filtered layer")
+                    } else if self.review.is_curves() {
+                        tl!("Preview adjustment mask")
+                    } else if pattern.is_some() {
                         tl!("Preview pattern")
                     } else if retouch {
                         tl!("Preview retouch")
@@ -146,7 +156,11 @@ impl Form {
                 *action = Some(Action::MattePreview);
             }
             if let Some(image) = &mut self.preview {
-                let caption = ui.label(if let Some(channel) = self.review.channel() {
+                let caption = ui.label(if self.review.is_filter() {
+                    tl!("Fully selected bounds · isolated output above, alpha below. White is opaque.")
+                } else if self.review.is_curves() {
+                    tl!("Full canvas adjustment mask only · white applies the curves, black protects the image.")
+                } else if let Some(channel) = self.review.channel() {
                     if channel.indicates == photocraft_doc::ColorIndicates::SelectedAreas {
                         tl!("Saved channel · black is fully selected, white is empty.")
                     } else {

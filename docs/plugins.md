@@ -258,3 +258,12 @@ Open **Filter → Plugins → Plugin Package…** with a selection on an unlocke
 The package can sample original selected color up to 64 source pixels in each direction. Transparent and unselected neighbors contribute no color. The brush limits where the result lands. The source selection controls where the effect can read. The native layer keeps its original opacity.
 
 Use **Compare the strongest change up close** for a magnified pair of crops around the largest opacity-weighted RGB channel difference. The left half is the original. The right half uses the same full-resolution pixels staged for Apply. The changed count excludes pixels that round back to their original color. A preview with no color changes cannot overwrite the source. An explicitly requested copy is still available. Undo restores the previous layer and visibility in one edit.
+
+## Curves, chroma key and pixel sort
+
+Choose a visible, unlocked, unlinked 8-bit sRGB pixel layer at the document root. Use Normal at full opacity without masks, clipping or effects. Make a selection in a still image up to 8192 pixels per side and 16,777,216 pixels total. Open a package from the picker or library, check its settings and destination, tick the target and choose **Enable for this target**.
+
+- **Curves** shows the RGB and per-channel input/output points. Preview shows the full-canvas mask only. No image pixels are sampled. Apply inserts an editable adjustment immediately above the target, affecting the composite below it through a copy of the selection including soft edges. Select the new adjustment to edit the curves or its mask.
+- **Chroma Key** and **Pixel Sort** require proof colors and gamut warnings off. Only fully selected source pixels enter the linear sRGB filter. Their bounding rectangle can contain up to 8,847,360 pixels. Gaps and partially selected pixels stay transparent and break sorting runs. Chroma key adjusts transparency and spill. Pixel sort moves whole RGBA pixels within eligible runs. Output is clipped to the 8-bit sRGB range. A fully transparent result is refused.
+
+The filter preview shows the isolated layer within those bounds above its alpha plane. Apply leaves the original visible underneath, so hide it to inspect transparency. Stop or discard a preview to leave the document alone. After changing the selection or source, review again. Apply adds one layer in one undo step. Save in PhotoCraft’s native format to keep the layer without the package.

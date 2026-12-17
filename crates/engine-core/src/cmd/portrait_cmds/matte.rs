@@ -1,9 +1,10 @@
-//! Private coverage and clipped retouch proposals consumed by the package command.
+//! Private coverage and layer proposals consumed by the package command.
 mod channel;
 pub use channel::NewChannel;
+mod native;
 mod pattern;
 mod retouch;
-use craft_plugin_review::field::pattern::Pattern;
+use craft_plugin_review::field::{adjust::Curves, filters::Filter, pattern::Pattern};
 
 use super::{Primaries, Target};
 use crate::{Session, color_cmds::ColorExt};
@@ -27,6 +28,8 @@ use std::sync::{
 
 #[derive(Clone, PartialEq)]
 enum Recipe {
+    Curves(Curves),
+    Filter(Filter),
     Pattern(Pattern, [u32; 2]),
     Retouch(Retouch, Rect),
     Matte(Matte, Option<NewChannel>),
@@ -105,9 +108,22 @@ impl Scope {
         } else if let Recipe::Pattern(_, period) = recipe {
             pattern::check(s, &target, *period)?;
         } else if target.selection.is_none() {
-            return Err("Make a selection to limit the brush.".into());
+            return Err("Make a selection to limit this tool.".into());
         }
-        let display = if matches!(recipe, Recipe::Pattern(..)) {
+        let display = if matches!(recipe, Recipe::Curves(_) | Recipe::Filter(_)) {
+            super::copy_target(s, target.layer).map_err(|e| e.to_string())?;
+            if target.format.sample != SampleType::U8 || profile != Profile::Srgb || layer.locks != Default::default() {
+                return Err("Choose an unlocked 8-bit sRGB layer.".into());
+            }
+            if let Recipe::Filter(_) = recipe {
+                if s.color().proof_ref(d.doc.id).is_some_and(|p| p.enabled || p.gamut_warning) {
+                    return Err("Turn off proof colors and gamut warnings before previewing filters.".into());
+                }
+                Some(s.color().display_signature(&d.doc))
+            } else {
+                None
+            }
+        } else if matches!(recipe, Recipe::Pattern(..)) {
             Some(s.color().display_signature(&d.doc))
         } else if let Recipe::Retouch(settings, area) = recipe {
             super::copy_target(s, target.layer).map_err(|e| e.to_string())?;
@@ -147,6 +163,8 @@ impl Session {
         let offer = self.plugin_review.tool_offer(Host::PhotoCraft)?;
         offer.tool.command.validate()?;
         let recipe = match &offer.tool.command {
+            Command::Curves(c) => Recipe::Curves(c.clone()),
+            Command::Filter(f) => Recipe::Filter(*f),
             Command::Pattern(p) => {
                 let size = self.active().ok_or("Document closed.")?.doc.size;
                 Recipe::Pattern(p.clone(), [size.width, size.height])
@@ -202,6 +220,12 @@ impl MatteReview {
         if let Recipe::Matte(_, channel) = &mut self.scope.recipe { channel.as_mut() } else { None }
     }
 
+    pub fn is_curves(&self) -> bool {
+        matches!(self.scope.recipe, Recipe::Curves(_))
+    }
+    pub fn is_filter(&self) -> bool {
+        matches!(self.scope.recipe, Recipe::Filter(_))
+    }
     pub fn is_retouch(&self) -> bool {
         matches!(self.scope.recipe, Recipe::Retouch(..))
     }
@@ -227,6 +251,8 @@ impl MatteReview {
                     t.format.sample
                 );
             }
+            Recipe::Curves(_) => "Insert editable Curves above this layer using the selection as a mask",
+            Recipe::Filter(_) => "Read fully selected pixels and add a separate filtered layer above the source",
             Recipe::Retouch(..) => "Add a clipped correction with an editable mask",
             Recipe::Matte(_, Some(channel)) => {
                 channel_label = channel.destination();
@@ -255,6 +281,8 @@ impl MatteReview {
     }
     pub fn settings(&self) -> String {
         let r = match &self.scope.recipe {
+            Recipe::Curves(c) => return format!("Input → output (0–255) · RGB {:?} · red {:?} · green {:?} · blue {:?}", c.master, c.red, c.green, c.blue),
+            Recipe::Filter(f) => return native::settings(*f),
             Recipe::Pattern(p, _) => {
                 return format!(
                     "Straight linear sRGB + alpha · low {:?} · high {:?} · seed {} · cells {} × {} · detail {} · threshold {} · feather {} · relief {}",
@@ -387,7 +415,9 @@ impl EnabledMatte {
             Recipe::Stroke(..) | Recipe::Retouch(..) if !(1..=64).contains(&strokes.len()) || strokes.iter().any(|v| !(1..=256).contains(&v.len())) => {
                 return Err("Draw 1–64 strokes of 1–256 samples each.".into());
             }
-            Recipe::Matte(..) | Recipe::Pattern(..) if !strokes.is_empty() => return Err("This tool does not take strokes.".into()),
+            Recipe::Curves(_) | Recipe::Filter(_) | Recipe::Matte(..) | Recipe::Pattern(..) if !strokes.is_empty() => {
+                return Err("This tool does not take strokes.".into());
+            }
             _ => {}
         }
         let scope = Scope::read(s, &self.recipe)?;
@@ -396,6 +426,14 @@ impl EnabledMatte {
         let layer = doc.layer(scope.target.layer).ok_or("Layer removed.")?;
         let (pixels, display, mask, selection) = if matches!(self.recipe, Recipe::Pattern(..)) {
             (None, s.color().canvas_display(doc).map_err(|e| e.to_string())?.transform.clone(), None, None)
+        } else if matches!(self.recipe, Recipe::Curves(_) | Recipe::Filter(_)) {
+            let bounds = scope.target.bounds;
+            let selection = doc.selection.as_ref().ok_or("Missing selection.")?.snapshot_tiles(bounds);
+            if matches!(self.recipe, Recipe::Filter(_)) {
+                (Some(layer.surface().ok_or("Missing pixels.")?.snapshot_tiles(bounds)), retouch::display(s)?, None, Some(selection))
+            } else {
+                (None, None, None, Some(selection))
+            }
         } else if let Recipe::Matte(m, Some(_)) = &self.recipe {
             // A new plane has no previous coverage. Snapshot only the recipe inputs.
             let pixels = layer.surface().filter(|_| matches!(m.source, Source::Alpha | Source::Luminance)).cloned();
@@ -437,6 +475,25 @@ impl EnabledMatte {
         let id = scope.target.layer;
         let load = self.recipe.load();
         match result.output {
+            Output::Layer(layer) => {
+                let bounds = scope.target.bounds;
+                let doc = &s.active().ok_or(crate::EngineError::NoDocument)?.doc;
+                doc.selection.as_ref().ok_or_else(|| super::refuse("Missing selection."))?.region_health(bounds).map_err(super::refuse)?;
+                if let Some(pixels) = layer.surface() {
+                    super::plain_rgb(doc.layer(id).ok_or(crate::EngineError::NoLayer(id))?)?.region_health(bounds).map_err(super::refuse)?;
+                    pixels.region_health(bounds).map_err(super::refuse)?;
+                }
+                if let Some(mask) = &layer.mask {
+                    mask.surface.region_health(bounds).map_err(super::refuse)?;
+                }
+                self.grant.finish(&s.plugin_review, &scope, &result.ticket).map_err(super::refuse)?;
+                let name = layer.name.clone();
+                s.edit(&name, move |doc, active| {
+                    let output = doc.insert_above(Some(id), *layer);
+                    *active = Some(output);
+                    Ok(json!({"layer":output.0,"source":id.0}))
+                })
+            }
             Output::Pattern(material) => {
                 material.check(scope.target.bounds).map_err(super::refuse)?;
                 self.grant.finish(&s.plugin_review, &scope, &result.ticket).map_err(super::refuse)?;
@@ -506,6 +563,7 @@ pub struct MatteJob {
 }
 
 enum Output {
+    Layer(Box<photocraft_doc::Layer>),
     Pattern(Box<pattern::Material>),
     Correction { correction: Surface, surface: Surface, area: Rect },
     Channel(photocraft_doc::AlphaChannel),
@@ -526,6 +584,10 @@ impl MatteJob {
         let bounds = self.scope.target.bounds;
         let (w, h) = (bounds.width() as usize, bounds.height() as usize);
         let coverage = match &self.scope.recipe {
+            Recipe::Curves(_) | Recipe::Filter(_) => {
+                let (layer, size, rgba) = native::render(&self, cancelled)?;
+                return Ok(MatteResult { output: Output::Layer(Box::new(layer)), size, rgba, stop: self.stop, ticket: self.ticket });
+            }
             Recipe::Pattern(p, period) => {
                 let (material, size, rgba) = pattern::render(p, *period, &self.scope, self.display.as_deref(), cancelled)?;
                 return Ok(MatteResult { output: Output::Pattern(Box::new(material)), size, rgba, stop: self.stop, ticket: self.ticket });
@@ -571,7 +633,7 @@ impl MatteJob {
         let scratch = spill::read_error_generation();
         let rows = Matte::MAX_SPAN / w;
         let (read_pixels, read_selection, read_mask) = match &self.scope.recipe {
-            Recipe::Pattern(..) => return Err("Unexpected pattern in coverage pass.".into()),
+            Recipe::Curves(_) | Recipe::Filter(_) | Recipe::Pattern(..) => return Err("Unexpected layer in coverage pass.".into()),
             Recipe::Stroke(..) | Recipe::Retouch(..) => (false, true, true),
             Recipe::Matte(m, _) => (
                 matches!(m.source, Source::Alpha | Source::Luminance),
