@@ -980,6 +980,7 @@ impl Portrait {
         let backend = match result.backend {
             PreviewBackend::Provisional => tl!("Provisional GPU preview · Verify on CPU before Apply"),
             PreviewBackend::Cpu => tl!("Exact preview · CPU"),
+            PreviewBackend::CpuRemix => tl!("Exact CPU preview · Reused optical passes"),
             PreviewBackend::Gpu => tl!("Exact CPU preview · GPU verified"),
             PreviewBackend::CpuFallback => tl!("Exact CPU preview · GPU fallback"),
         };

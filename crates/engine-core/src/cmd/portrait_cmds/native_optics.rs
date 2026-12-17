@@ -23,6 +23,13 @@ pub(super) struct Crop<'a> {
 pub(super) struct Samples {
     source: Vec<[f32; 4]>,
     weights: Option<Vec<f32>>,
+    full: Option<Box<FullStrength>>,
+}
+
+struct FullStrength {
+    stack: Stack,
+    last_strength: f32,
+    pixels: Vec<[f32; 4]>,
 }
 
 struct Frame {
@@ -273,7 +280,7 @@ impl Crop<'_> {
                 *pixel = [0.0; 4];
             }
         }
-        Ok(Samples { source, weights })
+        Ok(Samples { source, weights, full: None })
     }
 
     pub(super) fn render(
@@ -288,7 +295,7 @@ impl Crop<'_> {
         let (w, h) = (area.width() as usize, area.height() as usize);
         let check = || if stop() { Err("Preview cancelled.") } else { Ok(()) };
         check()?;
-        let Samples { source, weights } = match cached {
+        let Samples { source, weights, full } = match cached {
             Some(samples) => samples,
             None => self.read(check)?,
         };
@@ -302,7 +309,38 @@ impl Crop<'_> {
             [decode(r) * a, decode(g) * a, decode(b) * a, a]
         };
         let cpu = || self.stack.render_indexed_checked([w, h], 1.0, self.space, associated, &stop, None);
-        let (mut frame, accelerated) = if mode == RenderMode::Cpu {
+        let stack = self.stack.clone().with_strength(1.0)?;
+        let mut full = full.filter(|prior| {
+            draft.is_none() && prior.stack == stack && (mode == RenderMode::Cpu || (mode == RenderMode::Tune && prior.last_strength != self.stack.strength()))
+        });
+        let reused = full.is_some();
+        let (mut frame, accelerated) = if reused || (mode == RenderMode::Cpu && source.len() <= 1_048_576) {
+            let mut plane = match full {
+                Some(plane) => plane,
+                None => Box::new(FullStrength {
+                    pixels: stack.render_indexed_checked([w, h], 1.0, self.space, associated, &stop, None)?,
+                    stack,
+                    last_strength: self.stack.strength(),
+                }),
+            };
+            let mut mixed = Vec::new();
+            mixed.try_reserve_exact(source.len()).map_err(|_| "Insufficient memory for high-depth optics.")?;
+            plane.last_strength = self.stack.strength();
+            for (block, pixels) in plane.pixels.chunks(65536).enumerate() {
+                check()?;
+                if self.stack.strength() == 1.0 {
+                    mixed.extend_from_slice(pixels);
+                } else {
+                    let start = block * 65536;
+                    mixed.extend((start..start + pixels.len()).map(associated));
+                }
+            }
+            if self.stack.strength() != 1.0 {
+                self.stack.mix_rendered(&mut mixed, &plane.pixels, &stop)?;
+            }
+            full = Some(plane);
+            (mixed, false)
+        } else if mode == RenderMode::Cpu {
             (cpu()?, false)
         } else {
             #[cfg(all(feature = "plugin-gpu", not(target_arch = "wasm32")))]
@@ -318,7 +356,9 @@ impl Crop<'_> {
         check()?;
         let verifying = draft.is_some();
         let mut parity = None;
-        let backend = if accelerated && mode == RenderMode::Tune {
+        let backend = if reused {
+            PreviewBackend::CpuRemix
+        } else if accelerated && mode == RenderMode::Tune {
             PreviewBackend::Provisional
         } else if accelerated || verifying {
             let candidate = match draft {
@@ -334,13 +374,13 @@ impl Crop<'_> {
             PreviewBackend::CpuFallback
         };
         let frame = Frame { pixels: frame, backend, parity, correction: verifying && backend == PreviewBackend::CpuFallback };
-        self.review(Samples { source, weights }, frame, values, stop)
+        self.review(Samples { source, weights, full }, frame, values, stop)
     }
 
     fn review(self, samples: Samples, result: Frame, values: Vec<f32>, stop: impl Fn() -> bool) -> Result<Output, String> {
         let Frame { pixels: mut frame, backend, parity, correction } = result;
         let provisional = backend == PreviewBackend::Provisional;
-        let Samples { source, weights } = samples;
+        let Samples { source, weights, full } = samples;
         let area = self.area;
         let (w, h) = (area.width() as usize, area.height() as usize);
         let check = || if stop() { Err("Preview cancelled.") } else { Ok(()) };
@@ -467,7 +507,7 @@ impl Crop<'_> {
         Ok(Output {
             highlights,
             range_proof,
-            samples: Samples { source, weights },
+            samples: Samples { source, weights, full },
             replacement,
             backend,
             parity,
@@ -523,6 +563,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_optics_reuses_only_matching_cpu_passes_and_matches_direct_strength() {
+        use craft_plugin_review::recipe::optics::{Optics, Pass};
+        use photocraft_doc::PixelFormat;
+        let bind = |gain, strength| {
+            Optics { version: 1, passes: vec![Pass::Bloom { radius: 2, threshold: 0., knee: 0., gain, tint: [1.; 3] }] }.bind(None, 1.1, 0.9, strength).unwrap()
+        };
+        for format in [PixelFormat::RGBA16, PixelFormat::RGBA32F] {
+            let area = Rect::new(252, 7, 268, 11);
+            let mut surface = Surface::new(format);
+            surface.fill_rect(area, &[0.25, 0.5, 0.75, 0.5]);
+            if format.sample == SampleType::F32 {
+                surface.write_pixel(258, 8, &[3.2, -0.125, 0.5, 0.8]);
+            }
+            let mut selection = Surface::new(PixelFormat::GRAY8);
+            selection.fill_rect(area, &[0.6]);
+            selection.write_pixel(253, 8, &[0.0]);
+            let mut cached = None;
+            for (gain, strength, mode, expected) in [
+                (0.25, 0.37, RenderMode::Cpu, PreviewBackend::Cpu),
+                (0.25, 0.81, RenderMode::Tune, PreviewBackend::CpuRemix),
+                (0.25, 1., RenderMode::Cpu, PreviewBackend::CpuRemix),
+                (0.75, 0.81, RenderMode::Cpu, PreviewBackend::Cpu),
+            ] {
+                let stack = bind(gain, strength);
+                let crop = || Crop {
+                    surface: &surface,
+                    display: None,
+                    hdr: None,
+                    area,
+                    selection: Some(&selection),
+                    paint: None,
+                    space: Primaries::Rec709,
+                    stack: &stack,
+                };
+                let result = crop().render(cached, mode, None, vec![], || false).unwrap();
+                assert_eq!(result.backend, expected);
+                let samples = crop().read(|| Ok(())).unwrap();
+                let decode = decoder(format.sample == SampleType::F32, samples.source.len());
+                let pixels = stack
+                    .render_indexed_checked(
+                        [16, 4],
+                        1.,
+                        Primaries::Rec709,
+                        |i| {
+                            let [r, g, b, a] = samples.source[i];
+                            [decode(r) * a, decode(g) * a, decode(b) * a, a]
+                        },
+                        || false,
+                        None,
+                    )
+                    .unwrap();
+                let direct = crop().review(samples, Frame { pixels, backend: PreviewBackend::Cpu, parity: None, correction: false }, vec![], || false).unwrap();
+                assert_eq!(result.after, direct.after);
+                assert_eq!(result.range_proof, direct.range_proof);
+                let (Replacement::Pixels(actual), Replacement::Pixels(reference)) = (result.replacement, direct.replacement) else { panic!() };
+                assert_eq!(actual.read_region(area), reference.read_region(area));
+                cached = Some(result.samples);
+            }
+        }
+    }
+
+    #[test]
     fn native_optics_draft_reuses_linear_frame_and_matches_staged_proofs() {
         use craft_plugin_review::recipe::optics::{Optics, Pass};
         use photocraft_doc::PixelFormat;
@@ -534,7 +636,7 @@ mod tests {
             let area = Rect::new(252, 7, 356, 9);
             surface.fill_rect(area, &[0.25, 0.5, 0.75, 0.5]);
             let crop = || Crop { surface: &surface, display: None, hdr: None, area, selection: None, paint: None, space: Primaries::Rec709, stack: &stack };
-            let samples = || Samples { source: vec![[0.25, 0.5, 0.75, 0.5]; 208], weights: Some(vec![0.25; 208]) };
+            let samples = || Samples { source: vec![[0.25, 0.5, 0.75, 0.5]; 208], weights: Some(vec![0.25; 208]), full: None };
             let mut pixels = vec![[0.25, 0.125, 0.375, 0.5]; 208];
             pixels[207] = [4.0, -0.5, 0.25, 0.5];
             let original = pixels.clone();

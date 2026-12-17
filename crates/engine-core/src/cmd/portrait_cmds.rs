@@ -968,6 +968,7 @@ fn comparison(area: Rect, pixels: &[[u8; 4]], mask: &[u8], samples: &[Sample], f
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewBackend {
+    CpuRemix,
     Provisional,
     Cpu,
     Gpu,
@@ -2094,6 +2095,7 @@ mod tests {
         assert_eq!(alpha(painted, 8, 15), 0);
         assert!(alpha(painted, 8, 5) > 0);
         let moved = enabled.preview(&s, &lower).unwrap();
+        assert_eq!(moved.backend, PreviewBackend::Cpu);
         assert_eq!(alpha(moved, 8, 5), 0);
         assert_eq!(alpha(moved, 20, 23), 0);
         assert!(alpha(moved, 8, 23) > 0);
@@ -2101,6 +2103,7 @@ mod tests {
         let job = enabled.start(&s, &adjusted).unwrap();
         assert!(matches!(&job.frozen, Some(Frozen { input: Input::Native(_), .. })));
         let warm = job.render().unwrap();
+        assert_eq!(warm.backend, PreviewBackend::CpuRemix);
         let Replacement::Pixels(staged) = &warm.replacement else { panic!() };
         let expected = staged.read_region(Rect::new(0, 0, W, H));
         assert_ne!(expected, original);
