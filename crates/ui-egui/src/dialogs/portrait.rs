@@ -66,6 +66,8 @@ enum Action {
     #[cfg(not(target_arch = "wasm32"))]
     LocatePattern,
     #[cfg(not(target_arch = "wasm32"))]
+    RecoverPattern(Box<library::Entry>),
+    #[cfg(not(target_arch = "wasm32"))]
     UpdatePattern,
     #[cfg(not(target_arch = "wasm32"))]
     ChooseFolder,
@@ -436,7 +438,31 @@ impl Portrait {
                 ui.label(format!("{id} · {major}.{minor}.{patch}"));
                 ui.monospace(format!("SHA-256 {digest}"));
                 ui.label(format!("{} {width} × {height} px · {} {seed} · {} {relief}", tl!("Tile"), tl!("Seed"), tl!("Relief")));
-                ui.label(tl!("No original selected. Choose the exact file to review saved settings. Preview checks for edits before replacement."));
+                ui.label(tl!("Review the exact original to restore saved settings. Preview checks for edits before replacement."));
+                if let Some(catalog) = self.library.report() {
+                    match saved.library_entry(catalog) {
+                        Ok(entry) => {
+                            ui.label(format!("{} · {}", tl!("Exact library match"), entry.descriptor.title));
+                            if let Some(suite) = &entry.suite {
+                                let [a, b, c] = suite.version;
+                                ui.label(format!("{} · {} {a}.{b}.{c}", tl!("Suite"), suite.id));
+                            }
+                            let path = entry.path.display().to_string();
+                            ui.add(egui::Label::new(path.as_str()).truncate()).on_hover_text(path);
+                            if ui.button(tl!("Review original from library")).clicked() {
+                                self.action = Some(Action::RecoverPattern(Box::new(entry.clone())));
+                            }
+                        }
+                        Err(reason) => {
+                            ui.label(reason);
+                        }
+                    }
+                } else if self.library.busy() {
+                    // The library panel polls later in this frame. Refresh the summary on completion.
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+                } else {
+                    ui.label(tl!("Use Choose folder below to look for the original in a local library."));
+                }
                 if ui.button(tl!("Locate original .craftplugin…")).clicked() {
                     self.action = Some(Action::LocatePattern);
                 }
@@ -1390,6 +1416,15 @@ impl Portrait {
             | Action::ChooseFolder
             | Action::Place(_)
             | Action::Art(_) => return Ok(()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::RecoverPattern(entry) => {
+                self.reset();
+                let saved = self.pattern.as_ref().and_then(|hint| hint.as_ref().ok()).ok_or("Select the original pattern layer.")?;
+                let catalog = self.library.report().ok_or("Wait for the library scan to finish.")?;
+                let review = saved.recover_from_library(session, catalog, &entry)?;
+                self.matte = Some(matte::Form::new(review));
+                announce(ctx, tl!("Original pattern found. Review saved settings before enabling.").to_string(), Politeness::Polite);
+            }
             #[cfg(not(target_arch = "wasm32"))]
             Action::ReviewEntry(entry) => {
                 self.open_package(session, |s| s.import_package_entry(&entry))?;

@@ -2,6 +2,11 @@
 use super::super::{MatteReview, Recipe};
 use super::{Pattern, Scope, Surface};
 use craft_plugin_review::Status;
+#[cfg(not(target_arch = "wasm32"))]
+use craft_plugin_review::{
+    library::{Catalog, Entry, Host, Route},
+    recovery::{self, Recovery},
+};
 use photocraft_doc::{Document, LayerId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -9,6 +14,7 @@ use std::sync::Arc;
 const OPEN: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:pc="urn:photocraft:pattern"><pc:recipe>"#;
 const CLOSE: &str = "</pc:recipe></rdf:Description></rdf:RDF></x:xmpmeta>";
 const MAX_PACKET: usize = 4096;
+const SCHEMA: u8 = 1;
 const STALE: &str = "Pattern pixels or channels changed. Create a new pattern instead.";
 const INVALID: &str = "Missing or unsupported pattern settings.";
 pub(super) const LABELS: [&str; 4] = ["Height", "Normal X right", "Normal Y down", "Normal Z out"];
@@ -65,7 +71,7 @@ impl Saved {
         let Recipe::Pattern(pattern, period, _) = &scope.recipe else { return Err(INVALID.into()) };
         let bounds = scope.target.bounds;
         let record = Self {
-            schema: 1,
+            schema: SCHEMA,
             id: status.id,
             version: status.version,
             digest: status.digest,
@@ -114,7 +120,7 @@ impl Saved {
         let json = packet.strip_prefix(OPEN).and_then(|s| s.strip_suffix(CLOSE)).ok_or(INVALID)?;
         let saved: Self = serde_json::from_str(json).map_err(|_| INVALID)?;
         // This text can be shown before a package has authenticated its identity.
-        if saved.schema != 1
+        if saved.schema != SCHEMA
             || saved.encode()?.as_ref() != packet
             || !(1..=64).contains(&saved.id.len())
             || !saved.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-_".contains(&b))
@@ -303,6 +309,51 @@ impl PatternRecovery {
 
     pub fn settings(&self) -> ([u32; 2], u32, f32) {
         (self.0.period, self.0.pattern.seed, self.0.pattern.relief)
+    }
+
+    /// Match the entire completed scan, independent of visible rows. No files are opened.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn library_entry<'a>(&self, catalog: &'a Catalog) -> Result<&'a Entry, String> {
+        let (id, version, digest) = self.package();
+        let saved = recovery::Saved { id, version: Some(version), digest, schema: self.0.schema };
+        let entry = match recovery::resolve(Some(saved), SCHEMA, Host::PhotoCraft, catalog) {
+            Recovery::Current(entry) => entry,
+            Recovery::Missing => return Err("The saved package is missing from this library. Choose another folder or locate the original.".into()),
+            Recovery::Changed => {
+                return Err("The package ID exists, but the version or contents differ. Locate the original or review a newer version separately.".into());
+            }
+            Recovery::Conflict => return Err("Conflicting or duplicate packages. Keep one exact source in the folder and refresh.".into()),
+            Recovery::NewerState => return Err("This saved pattern needs a newer PhotoCraft editor.".into()),
+            Recovery::Unsupported | Recovery::NativeOnly => return Err(INVALID.into()),
+        };
+        entry.panel_eligibility(Host::PhotoCraft, &[Route::Tool])?;
+        let contract = &entry.descriptor.contract;
+        if contract.saved_schema != Some((Host::PhotoCraft, SCHEMA)) || !contract.required().contains_key("tool.pattern") {
+            return Err("This library entry cannot edit the saved Pattern format.".into());
+        }
+        Ok(entry)
+    }
+
+    /// Recheck the displayed source on explicit review. Entry::open retains the whole
+    /// suite digest so the existing grant verifies it again at Enable and Apply.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn recover_from_library(&self, session: &mut super::Session, catalog: &Catalog, shown: &Entry) -> Result<MatteReview, String> {
+        if session.authorize.is_some() {
+            return Err("Choose the package directly in the editor.".into());
+        }
+        let entry = self.library_entry(catalog)?;
+        if entry.path != shown.path
+            || entry.descriptor.status.digest != shown.descriptor.status.digest
+            || entry.suite.as_ref().map(|s| &s.digest) != shown.suite.as_ref().map(|s| &s.digest)
+        {
+            return Err("The library match changed. Review the current source again.".into());
+        }
+        session.clear_plugin_review();
+        let result = entry.open(&mut session.plugin_review).and_then(|_| self.review(session));
+        if result.is_err() {
+            session.clear_plugin_review();
+        }
+        result
     }
 
     #[cfg(not(target_arch = "wasm32"))]

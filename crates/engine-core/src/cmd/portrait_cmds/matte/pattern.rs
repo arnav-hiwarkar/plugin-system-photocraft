@@ -184,6 +184,8 @@ pub(super) fn encode(colors: &mut [f32]) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    mod recovery;
     use super::*;
     use craft_plugin_review::tool::{Command, Tool};
     use std::sync::atomic::AtomicBool;
