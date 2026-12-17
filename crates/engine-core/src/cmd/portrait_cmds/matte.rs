@@ -1,5 +1,6 @@
 //! Private coverage and layer proposals consumed by the package command.
 mod channel;
+mod develop;
 pub use channel::NewChannel;
 mod native;
 mod pattern;
@@ -28,7 +29,7 @@ use std::sync::{
 
 #[derive(Clone, PartialEq)]
 enum Recipe {
-    Curves(Vec<(String, Curves)>),
+    Curves(Vec<(String, Curves)>, Option<Box<develop::Plan>>),
     Filter(Filter),
     Pattern(Pattern, [u32; 2]),
     Retouch(Retouch, Rect),
@@ -119,11 +120,13 @@ impl Scope {
             }
         } else if let Recipe::Pattern(_, period) = recipe {
             pattern::check(s, &target, *period)?;
+        } else if let Recipe::Curves(_, Some(plan)) = recipe {
+            plan.check(&d.doc)?;
         } else if target.selection.is_none() {
             return Err("Make a selection to limit this tool.".into());
         }
-        let display = if matches!(recipe, Recipe::Curves(_) | Recipe::Filter(_)) {
-            super::copy_target(s, target.layer).map_err(|e| e.to_string())?;
+        let display = if matches!(recipe, Recipe::Curves(..) | Recipe::Filter(_)) {
+            super::unlinked_target(s, target.layer).map_err(|e| e.to_string())?;
             if target.format.sample != SampleType::U8 || profile != Profile::Srgb || layer.locks != Default::default() {
                 return Err("Choose an unlocked 8-bit sRGB layer.".into());
             }
@@ -144,7 +147,7 @@ impl Scope {
             None
         };
         Ok(Self {
-            composite: matches!(recipe, Recipe::Curves(_)).then(|| Composite(Arc::downgrade(&d.doc))),
+            composite: matches!(recipe, Recipe::Curves(..)).then(|| Composite(Arc::downgrade(&d.doc))),
             display,
             active: s.active_generation(),
             selected: d.selected_layers().to_vec(),
@@ -172,8 +175,12 @@ impl Session {
         let offer = self.plugin_review.tool_offer(Host::PhotoCraft)?;
         offer.tool.command.validate()?;
         let recipe = match &offer.tool.command {
-            Command::Curves(c) => native::curves(self, std::slice::from_ref(c))?,
-            Command::CurveStack(rows) => native::curves(self, rows)?,
+            Command::Curves(c) => native::curves(self, std::slice::from_ref(c), None)?,
+            Command::CurveStack(rows) => native::curves(self, rows, None)?,
+            Command::Develop(recipe) => {
+                let plan = develop::Plan::new(&self.active().ok_or("Document closed.")?.doc, recipe)?;
+                native::curves(self, &recipe.adjustments, Some(Box::new(plan)))?
+            }
             Command::Filter(f) => Recipe::Filter(*f),
             Command::Pattern(p) => {
                 let size = self.active().ok_or("Document closed.")?.doc.size;
@@ -231,7 +238,7 @@ impl MatteReview {
     }
 
     pub fn is_curves(&self) -> bool {
-        matches!(self.scope.recipe, Recipe::Curves(_))
+        matches!(self.scope.recipe, Recipe::Curves(..))
     }
     pub fn is_filter(&self) -> bool {
         matches!(self.scope.recipe, Recipe::Filter(_))
@@ -261,7 +268,11 @@ impl MatteReview {
                     t.format.sample
                 );
             }
-            Recipe::Curves(_) => "Insert editable Curves above this layer using the selection as a mask",
+            Recipe::Curves(_, Some(plan)) => {
+                channel_label = plan.destination();
+                &channel_label
+            }
+            Recipe::Curves(_, None) => "Insert editable Curves above this layer using the selection as a mask",
             Recipe::Filter(_) => "Read fully selected pixels and add a separate filtered layer above the source",
             Recipe::Retouch(..) => "Add a clipped correction with an editable mask",
             Recipe::Matte(_, Some(channel)) => {
@@ -291,8 +302,11 @@ impl MatteReview {
     }
     pub fn settings(&self) -> String {
         let r = match &self.scope.recipe {
-            Recipe::Curves(rows) => {
+            Recipe::Curves(rows, plan) => {
                 let mut list = String::from("Apply from bottom to top · input → output (0–255)");
+                if let Some(plan) = plan {
+                    list.push_str(&format!("\nFirst and second alpha · {:?} · invert result {}", plan.recipe.blend, plan.recipe.invert));
+                }
                 for (i, (name, c)) in rows.iter().enumerate() {
                     list.push_str(&format!("\n{}. {name} · RGB {:?} · red {:?} · green {:?} · blue {:?}", i + 1, c.master, c.red, c.green, c.blue));
                 }
@@ -365,6 +379,9 @@ impl MatteReview {
         settings
     }
     pub fn enable(&self, s: &Session) -> Result<EnabledMatte, String> {
+        if let Recipe::Curves(_, Some(plan)) = &self.scope.recipe {
+            plan.pair()?;
+        }
         if Scope::read(s, &self.scope.recipe)? != self.scope {
             return Err("Target changed. Import again.".into());
         }
@@ -431,7 +448,7 @@ impl EnabledMatte {
             Recipe::Stroke(..) | Recipe::Retouch(..) if !(1..=64).contains(&strokes.len()) || strokes.iter().any(|v| !(1..=256).contains(&v.len())) => {
                 return Err("Draw 1–64 strokes of 1–256 samples each.".into());
             }
-            Recipe::Curves(_) | Recipe::Filter(_) | Recipe::Matte(..) | Recipe::Pattern(..) if !strokes.is_empty() => {
+            Recipe::Curves(..) | Recipe::Filter(_) | Recipe::Matte(..) | Recipe::Pattern(..) if !strokes.is_empty() => {
                 return Err("This tool does not take strokes.".into());
             }
             _ => {}
@@ -442,7 +459,9 @@ impl EnabledMatte {
         let layer = doc.layer(scope.target.layer).ok_or("Layer removed.")?;
         let (pixels, display, mask, selection) = if matches!(self.recipe, Recipe::Pattern(..)) {
             (None, s.color().canvas_display(doc).map_err(|e| e.to_string())?.transform.clone(), None, None)
-        } else if matches!(self.recipe, Recipe::Curves(_) | Recipe::Filter(_)) {
+        } else if matches!(self.recipe, Recipe::Curves(_, Some(_))) {
+            (None, retouch::display(s)?, None, None)
+        } else if matches!(self.recipe, Recipe::Curves(..) | Recipe::Filter(_)) {
             let bounds = scope.target.bounds;
             let selection = doc.selection.as_ref().ok_or("Missing selection.")?.snapshot_tiles(bounds);
             if matches!(self.recipe, Recipe::Filter(_)) {
@@ -494,7 +513,13 @@ impl EnabledMatte {
             Output::Layers(layers) => {
                 let bounds = scope.target.bounds;
                 let doc = &s.active().ok_or(crate::EngineError::NoDocument)?.doc;
-                doc.selection.as_ref().ok_or_else(|| super::refuse("Missing selection."))?.region_health(bounds).map_err(super::refuse)?;
+                let saved = if let Recipe::Curves(_, Some(plan)) = &self.recipe {
+                    let mask = layers.first().and_then(|layer| layer.mask.as_ref()).ok_or_else(|| super::refuse("Missing channel coverage."))?;
+                    Some(plan.saved(&mask.surface))
+                } else {
+                    doc.selection.as_ref().ok_or_else(|| super::refuse("Missing selection."))?.region_health(bounds).map_err(super::refuse)?;
+                    None
+                };
                 if scope.composite.is_some() {
                     doc.scratch_health().map_err(super::refuse)?;
                 }
@@ -514,6 +539,11 @@ impl EnabledMatte {
                     let output = native::insert(doc, id, layers);
                     *active = Some(output);
                     let mut response = json!({"layer":output.0,"source":id.0});
+                    if let Some(channel) = saved {
+                        response["channel"] = json!(doc.channels.len());
+                        response["name"] = json!(&channel.name);
+                        doc.channels.push(channel);
+                    }
                     if ordered.len() > 1 {
                         response["layers"] = json!(ordered);
                     }
@@ -610,7 +640,7 @@ impl MatteJob {
         let bounds = self.scope.target.bounds;
         let (w, h) = (bounds.width() as usize, bounds.height() as usize);
         let coverage = match &self.scope.recipe {
-            Recipe::Curves(_) | Recipe::Filter(_) => {
+            Recipe::Curves(..) | Recipe::Filter(_) => {
                 let (layers, size, rgba) = native::render(&self, cancelled)?;
                 return Ok(MatteResult { output: Output::Layers(layers), size, rgba, stop: self.stop, ticket: self.ticket });
             }
@@ -659,7 +689,7 @@ impl MatteJob {
         let scratch = spill::read_error_generation();
         let rows = Matte::MAX_SPAN / w;
         let (read_pixels, read_selection, read_mask) = match &self.scope.recipe {
-            Recipe::Curves(_) | Recipe::Filter(_) | Recipe::Pattern(..) => return Err("Unexpected layer in coverage pass.".into()),
+            Recipe::Curves(..) | Recipe::Filter(_) | Recipe::Pattern(..) => return Err("Unexpected layer in coverage pass.".into()),
             Recipe::Stroke(..) | Recipe::Retouch(..) => (false, true, true),
             Recipe::Matte(m, _) => (
                 matches!(m.source, Source::Alpha | Source::Luminance),

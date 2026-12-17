@@ -12,6 +12,16 @@ fn fixture(command: Command) -> (Session, super::super::EnabledMatte) {
 }
 
 fn fixture_with_overlay(command: Command, overlay: bool) -> (Session, super::super::EnabledMatte) {
+    let mut s = source_image(overlay);
+    let bytes = Tool { schema: "craft.tool.1".into(), id: "studio.example.layer".into(), title: "Layer".into(), version: [1, 0, 0], command }.pack().unwrap();
+    s.import_plugin_for_review(&bytes).unwrap();
+    let review = s.review_matte().unwrap().unwrap();
+    assert!(!s.plugin_review_status().unwrap().enabled);
+    let tool = review.enable(&s).unwrap();
+    (s, tool)
+}
+
+fn source_image(overlay: bool) -> Session {
     let mut s = crate::session();
     s.execute("file.new", json!({"width":6,"height":1,"mode":"rgb","depth":8})).unwrap();
     s.edit("Source", |doc, active| {
@@ -34,12 +44,7 @@ fn fixture_with_overlay(command: Command, overlay: bool) -> (Session, super::sup
         Ok(())
     })
     .unwrap();
-    let bytes = Tool { schema: "craft.tool.1".into(), id: "studio.example.layer".into(), title: "Layer".into(), version: [1, 0, 0], command }.pack().unwrap();
-    s.import_plugin_for_review(&bytes).unwrap();
-    let review = s.review_matte().unwrap().unwrap();
-    assert!(!s.plugin_review_status().unwrap().enabled);
-    let tool = review.enable(&s).unwrap();
-    (s, tool)
+    s
 }
 
 fn sort() -> Command {
@@ -209,4 +214,122 @@ fn stack_leaves_an_existing_overlying_layer_visible_and_avoids_its_name() {
     let layers = &s.active().unwrap().doc.layers;
     assert!(layers[3].surface().is_some());
     assert!(layers[1..3].iter().all(|l| l.name != layers[3].name));
+}
+
+fn develop() -> (Session, super::super::MatteReview) {
+    use craft_plugin_review::develop::{Combine, Develop};
+    use photocraft_doc::{AlphaChannel, ColorIndicates};
+    let mut s = source_image(false);
+    s.edit("Save alpha channels", |doc, _| {
+        doc.selection = None;
+        let mut first = AlphaChannel::new("Subject", Surface::new(PixelFormat::GRAY8));
+        first.surface.write_region(doc.bounds(), &[1., 1., 1., 0., 0., 0.]);
+        let mut second = AlphaChannel::new("Shadows", Surface::new(PixelFormat::GRAY8));
+        second.indicates = ColorIndicates::SelectedAreas;
+        second.surface.write_region(doc.bounds(), &[0., 1., 0.5, 0., 1., 1.]);
+        doc.channels.extend([first, second]);
+        Ok(())
+    })
+    .unwrap();
+    let Command::CurveStack(adjustments) = stack(2) else { unreachable!() };
+    let command = Command::Develop(Develop { blend: Combine::Subtract, invert: false, adjustments });
+    let bytes =
+        Tool { schema: "craft.tool.1".into(), id: "studio.example.develop".into(), title: "Develop".into(), version: [1, 0, 0], command }.pack().unwrap();
+    s.import_plugin_for_review(&bytes).unwrap();
+    let review = s.review_matte().unwrap().unwrap();
+    (s, review)
+}
+
+#[test]
+fn develop_combines_polarities_and_reopens_independent_masks_in_one_edit() {
+    let (mut s, mut review) = develop();
+    let (pair, name) = review.alpha_inputs().unwrap();
+    *pair = [Some(0), Some(1)];
+    *name = "Highlights".into();
+    let before = s.active().unwrap().history.past_len();
+    let sources = s.active().unwrap().doc.channels.clone();
+    let mut tool = review.enable(&s).unwrap();
+    let job = tool.start(&s).unwrap();
+    let display = job.display.clone();
+    let (size, preview) = tool.accept(&s, job.render(&AtomicBool::new(false)).unwrap()).unwrap();
+    assert_eq!(size, [6, 2]);
+    assert_eq!([preview[24], preview[28], preview[32], preview[36]], [0, 255, 128, 0]);
+    assert_eq!(s.active().unwrap().doc.channels, sources);
+    tool.apply(&mut s).unwrap();
+    let d = s.active().unwrap();
+    assert_eq!(d.history.past_len(), before + 1);
+    assert!(d.doc.selection.is_none());
+    assert_eq!(&d.doc.channels[..2], sources.as_slice());
+    let native = photocraft_compose::render(&d.doc, d.doc.bounds()).into_px();
+    assert!(native[1][0] > 0.4 && native[1][0] < 0.6);
+    let expected = super::super::super::native_optics::display_bytes(native.into_flattened(), display.as_deref(), &|| false).unwrap();
+    assert_eq!(&preview[..24], expected.as_slice());
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.active().unwrap().doc.layers.len(), 1);
+    assert_eq!(s.active().unwrap().doc.channels, sources);
+    s.execute("edit.redo", json!({})).unwrap();
+    s.clear_plugin_review();
+    let bytes = photocraft_format::save_to_bytes(&s.active().unwrap().doc, &Default::default()).unwrap();
+    let mut doc = photocraft_format::load_from_bytes(&bytes).unwrap();
+    assert_eq!(doc.channels[2].name, "Highlights");
+    assert_eq!(doc.layers.len(), 3);
+    for layer in &doc.layers[1..] {
+        assert!(matches!(layer.content, LayerContent::Adjustment(Adjustment::Curves { .. })));
+        assert_eq!(layer.mask.as_ref().unwrap().surface, doc.channels[2].surface);
+    }
+    doc.layers[1].mask.as_mut().unwrap().surface.write_pixel(1, 0, &[0.]);
+    assert_eq!(doc.layers[2].mask.as_ref().unwrap().surface.sample_channel(1, 0, 0), 1.);
+    assert_eq!(doc.channels[2].surface.sample_channel(1, 0, 0), 1.);
+}
+
+#[test]
+fn develop_requires_distinct_inputs_fresh_outputs_and_current_consent() {
+    let (mut s, mut review) = develop();
+    assert!(review.enable(&s).is_err());
+    for (pair, name) in [([0, 0], "Result"), ([0, 99], "Result"), ([1, 0], "SUBJECT"), ([0, 1], "RGB")] {
+        let (choices, out) = review.alpha_inputs().unwrap();
+        *choices = pair.map(Some);
+        *out = name.into();
+        assert!(review.enable(&s).is_err());
+    }
+    *review.alpha_inputs().unwrap().1 = "Result".into();
+    let mut tool = review.enable(&s).unwrap();
+    assert!(tool.start(&s).unwrap().render(&AtomicBool::new(true)).is_err());
+    let old = tool.start(&s).unwrap().render(&AtomicBool::new(false)).unwrap();
+    let current = tool.start(&s).unwrap();
+    assert!(tool.accept(&s, old).is_err());
+    tool.accept(&s, current.render(&AtomicBool::new(false)).unwrap()).unwrap();
+    s.edit("Reorder channels", |doc, _| {
+        doc.channels.swap(0, 1);
+        Ok(())
+    })
+    .unwrap();
+    let before = s.active().unwrap().history.past_len();
+    assert!(tool.apply(&mut s).is_err());
+    assert_eq!(s.active().unwrap().history.past_len(), before);
+    assert_eq!(s.active().unwrap().doc.channels.len(), 2);
+    assert_eq!(s.active().unwrap().doc.layers.len(), 1);
+}
+
+#[test]
+fn develop_respects_reversed_source_order_and_ignores_an_existing_selection() {
+    let (mut s, _) = develop();
+    s.edit("Select elsewhere", |doc, _| {
+        let mut selection = Surface::new(PixelFormat::GRAY8);
+        selection.write_pixel(1, 0, &[1.]);
+        doc.selection = Some(selection);
+        Ok(())
+    })
+    .unwrap();
+    let selection = s.active().unwrap().doc.selection.clone();
+    let mut review = s.review_matte().unwrap().unwrap();
+    *review.alpha_inputs().unwrap().0 = [Some(1), Some(0)];
+    let mut tool = review.enable(&s).unwrap();
+    let result = tool.start(&s).unwrap().render(&AtomicBool::new(false)).unwrap();
+    let (_, preview) = tool.accept(&s, result).unwrap();
+    assert_eq!([preview[28], preview[36]], [0, 255]);
+    tool.apply(&mut s).unwrap();
+    let doc = &s.active().unwrap().doc;
+    assert_eq!(doc.selection, selection);
+    assert_eq!(doc.channels[2].surface.sample_channel(3, 0, 0), 1.);
 }

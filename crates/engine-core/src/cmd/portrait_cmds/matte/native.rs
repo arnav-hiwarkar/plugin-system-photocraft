@@ -116,7 +116,7 @@ fn filtered(job: &MatteJob, filter: Filter, selection: &Surface, area: Rect, sto
     Ok(surface)
 }
 
-pub(super) fn curves(s: &crate::Session, rows: &[Curves]) -> Result<Recipe, String> {
+pub(super) fn curves(s: &crate::Session, rows: &[Curves], plan: Option<Box<super::develop::Plan>>) -> Result<Recipe, String> {
     let doc = &s.active().ok_or("Document closed.")?.doc;
     super::check_canvas(doc.size)?;
     let count = doc.layer_count().saturating_add(rows.len());
@@ -131,7 +131,7 @@ pub(super) fn curves(s: &crate::Session, rows: &[Curves]) -> Result<Recipe, Stri
         taken.insert(name.clone());
         effects.push((name, row.clone()));
     }
-    Ok(Recipe::Curves(effects))
+    Ok(Recipe::Curves(effects, plan))
 }
 
 // Both paths insert each next adjustment above the previous one.
@@ -143,16 +143,21 @@ type Preview = (Vec<Layer>, [usize; 2], Vec<u8>);
 
 pub(super) fn render(job: &MatteJob, stop: impl Fn() -> bool) -> Result<Preview, String> {
     check(&stop)?;
-    let selection = job.selection.as_ref().ok_or("Missing selection.")?;
     let bounds = job.scope.target.bounds;
     let scratch = spill::read_error_generation();
-    let (area, mask) = scan(selection, bounds, matches!(job.scope.recipe, Recipe::Filter(_)), &stop)?;
-    selection.region_health(bounds)?;
-    spill::check_since(scratch)?;
     let (layers, preview) = match &job.scope.recipe {
-        Recipe::Curves(rows) => {
+        Recipe::Curves(rows, plan) => {
             let source = job.scope.composite.as_ref().and_then(|c| c.0.upgrade()).ok_or("Document changed.")?;
             source.scratch_health()?;
+            let mask = if let Some(plan) = plan {
+                plan.coverage(&source, bounds, &stop)?
+            } else {
+                let selection = job.selection.as_ref().ok_or("Missing selection.")?;
+                let (_, mask) = scan(selection, bounds, false, &stop)?;
+                selection.region_health(bounds)?;
+                mask
+            };
+            spill::check_since(scratch)?;
             let mut doc = (*source).clone();
             let mut layers = Vec::with_capacity(rows.len());
             for (name, c) in rows {
@@ -188,6 +193,10 @@ pub(super) fn render(job: &MatteJob, stop: impl Fn() -> bool) -> Result<Preview,
                 Filter::ChromaKey { .. } => "Chroma Key",
                 Filter::PixelSort { .. } => "Pixel Sort",
             };
+            let selection = job.selection.as_ref().ok_or("Missing selection.")?;
+            let (area, _) = scan(selection, bounds, true, &stop)?;
+            selection.region_health(bounds)?;
+            spill::check_since(scratch)?;
             let pixels = filtered(job, *f, selection, area, &stop)?;
             pixels.region_health(area)?;
             let mut preview = Thumbnail::new(area);

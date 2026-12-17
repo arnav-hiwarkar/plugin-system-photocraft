@@ -270,6 +270,16 @@ The package can sample original selected color up to 64 source pixels in each di
 
 Use **Compare the strongest change up close** for a magnified pair of crops around the largest opacity-weighted RGB channel difference. The left half is the original. The right half uses the same full-resolution pixels staged for Apply. The changed count excludes pixels that round back to their original color. A preview with no color changes cannot overwrite the source. An explicitly requested copy is still available. Undo restores the previous layer and visibility in one edit.
 
+## Combine saved channels for Curves
+
+Open a Develop package on the same layer and canvas described for Curves below. A selection is optional and stays unchanged. Use a document with at most 64 saved channels. Choose **First alpha** and **Second alpha** by number and name. Each must be a different named 8-bit grayscale alpha with a valid channel name. Spot channels are excluded.
+
+PhotoCraft resolves each channel’s white or black selection polarity first. Add takes the larger coverage, Intersect the smaller, Subtract removes the second from the first down to zero, and Exclude takes the absolute difference. Inversion, if listed, happens last.
+
+Enter an unused **New channel name** and review the source order, destination and one to four adjustments. Tick the target and choose **Enable for this target**. **Preview color and mask** shows the proposed composite above the combined coverage. White applies each adjustment fully. **Stop preview** cancels rendering. **Disable and discard preview** drops the proposal.
+
+**Apply** saves that coverage as a white-selects alpha and inserts the listed Curves above the target with separate editable masks. One undo removes all additions. Save as `.pcraft` to reopen and edit them independently without the package. If the document or channels change, review again.
+
 ## Curves, chroma key and pixel sort
 
 Choose a visible, unlocked, unlinked 8-bit sRGB pixel layer at the document root. Use Normal at full opacity without masks, clipping or effects. Make a selection in a still image up to 8192 pixels per side and 16,777,216 pixels total. Open a package from the picker or library, check its settings and destination, tick the target and choose **Enable for this target**.

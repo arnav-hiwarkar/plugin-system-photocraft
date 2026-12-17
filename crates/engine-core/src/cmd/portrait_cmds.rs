@@ -304,12 +304,24 @@ enum Replacement {
 }
 
 fn flat_target(s: &Session, id: LayerId) -> Result<()> {
+    require_selection(s)?;
+    visible_target(s, id)
+}
+
+fn require_selection(s: &Session) -> Result<()> {
+    if s.active().ok_or(EngineError::NoDocument)?.doc.selection.is_none() {
+        return Err(refuse("Make a selection first."));
+    }
+    Ok(())
+}
+
+fn visible_target(s: &Session, id: LayerId) -> Result<()> {
     let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
     let Some(index) = doc.layers.iter().position(|layer| layer.id == id) else {
         return Err(refuse("Choose a layer outside groups and frames"));
     };
-    if doc.selection.is_none() || !plain_visible(&doc.layers[index], doc.layers.get(index + 1)) {
-        return Err(refuse("Choose a selection on a visible, unmasked Normal pixel layer at full opacity, without clipping or layer styles"));
+    if !plain_visible(&doc.layers[index], doc.layers.get(index + 1)) {
+        return Err(refuse("Choose a visible, unmasked Normal pixel layer at full opacity, without clipping or layer styles"));
     }
     Ok(())
 }
@@ -332,7 +344,12 @@ fn plain_visible(layer: &Layer, above: Option<&Layer>) -> bool {
 }
 
 fn copy_target(s: &Session, id: LayerId) -> Result<()> {
-    flat_target(s, id)?;
+    require_selection(s)?;
+    unlinked_target(s, id)
+}
+
+fn unlinked_target(s: &Session, id: LayerId) -> Result<()> {
+    visible_target(s, id)?;
     let layer = crate::active_layer_of(s).map_err(refuse)?;
     if layer.id != id || layer.link_group.is_some() {
         return Err(refuse("Choose an unlinked pixel layer to make a separate copy."));

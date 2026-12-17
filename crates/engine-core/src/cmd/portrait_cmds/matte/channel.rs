@@ -18,11 +18,7 @@ impl NewChannel {
 
     pub(super) fn check(&self, doc: &Document) -> Result<(), String> {
         let name = &self.name;
-        if name.is_empty()
-            || name.trim() != name
-            || name.chars().count() > 64
-            || name.chars().any(|c| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
-        {
+        if !valid_name(name) {
             return Err("Use 1–64 characters without surrounding spaces, line breaks or control characters.".into());
         }
         let key = name.to_lowercase();
@@ -48,4 +44,11 @@ impl NewChannel {
         channel.indicates = self.indicates;
         channel
     }
+}
+
+pub(super) fn valid_name(name: &str) -> bool {
+    !(name.is_empty()
+        || name.trim() != name
+        || name.chars().count() > 64
+        || name.chars().any(|c| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')))
 }

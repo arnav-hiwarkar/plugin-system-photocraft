@@ -69,13 +69,32 @@ impl Form {
         ui.heading(&offer.tool.title);
         ui.label(format!("{} · {a}.{b}.{c}", offer.status.id));
         ui.monospace(&offer.status.digest);
-        if !self.review.is_curves() {
+        let sources = self.review.alpha_choices();
+        let develop = sources.is_some();
+        if !self.review.is_curves() || develop {
             ui.label(offer.tool.command.permission());
         }
         ui.label(self.review.settings());
         let retouch = self.review.is_retouch();
         let pattern = self.review.pattern_period();
-        if self.review.is_curves() {
+        if let Some(sources) = sources {
+            ui.label(tl!("Choose two different saved channels in order. The selection stays unchanged. One undo removes the new alpha and all adjustments with their separate masks."));
+            if self.enabled.is_none()
+                && let Some((choices, name)) = self.review.alpha_inputs()
+            {
+                for (slot, label) in choices.iter_mut().zip([tl!("First alpha"), tl!("Second alpha")]) {
+                    for (index, source) in &sources {
+                        if ui.radio_value(slot, Some(*index), format!("{label} · {source}")).changed() {
+                            self.chosen = false;
+                        }
+                    }
+                }
+                let label = ui.label(tl!("New channel name"));
+                if ui.add(egui::TextEdit::singleline(name).char_limit(64)).labelled_by(label.id).changed() {
+                    self.chosen = false;
+                }
+            }
+        } else if self.review.is_curves() {
             ui.label(tl!(
                 "The package uses selection coverage only. PhotoCraft renders the document privately for preview. Each adjustment has its own editable copy of the same mask. One undo removes all listed adjustments."
             ));
@@ -160,6 +179,8 @@ impl Form {
             if let Some(image) = &mut self.preview {
                 let caption = ui.label(if self.review.is_filter() {
                     tl!("Fully selected bounds · isolated output above, alpha below. White is opaque.")
+                } else if develop {
+                    tl!("Full canvas · combined color without proofing or gamut warnings above, saved alpha and adjustment masks below. White applies each adjustment.")
                 } else if self.review.is_curves() {
                     tl!("Full canvas · combined color without proofing or gamut warnings above, selection mask below. White applies each adjustment, black protects the image.")
                 } else if let Some(channel) = self.review.channel() {
