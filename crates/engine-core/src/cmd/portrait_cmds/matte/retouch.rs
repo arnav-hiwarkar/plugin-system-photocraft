@@ -49,6 +49,7 @@ pub(super) fn guide(s: &Session, area: Rect) -> Result<StrokeGuide, String> {
 }
 
 pub(super) struct Staged {
+    pub comparison: super::PaintComparison,
     pub pixels: Surface,
     pub mask: Surface,
     pub size: [usize; 2],
@@ -74,7 +75,9 @@ pub(super) fn render(job: &MatteJob, settings: &Retouch, area: Rect, cancelled: 
     let (width, height) = (area.width() as usize, area.height() as usize);
     let n = settings.cost(width, height)?.pixels;
     let brush_error = |e| format!("Cannot paint the correction mask: {e:?}");
-    let file = PackFile::new("Retouch", vec![BrushSpec::round("Round", RADIUS)]).map_err(brush_error)?;
+    let mut brush = BrushSpec::round("Round", RADIUS);
+    job.configure_brush(&mut brush)?;
+    let file = PackFile::new("Retouch", vec![brush]).map_err(brush_error)?;
     let pack = file.bind(&["mask.paint"]).map_err(brush_error)?;
     let paint = StrokeStyle::default()
         .coverage_until(pack.brush("Round").map_err(brush_error)?, width, height, &job.strokes, [area.x0 as f32, area.y0 as f32], &cancelled)
@@ -106,6 +109,8 @@ pub(super) fn render(job: &MatteJob, settings: &Retouch, area: Rect, cancelled: 
     let step = width.max(height).div_ceil(384);
     let size = [width.div_ceil(step), height.div_ceil(step)];
     let mut thumbnail = vec![[0_f32; 4]; size[0] * size[1]];
+    let mut before = thumbnail.clone();
+    let mut weights = vec![0_f32; thumbnail.len()];
     let mut painted = false;
     settings.render(input, &cancelled, |y, corrected, coverage| {
         colors.clear();
@@ -120,8 +125,12 @@ pub(super) fn render(job: &MatteJob, settings: &Retouch, area: Rect, cancelled: 
             values.push(normalized);
             let mix = scale(ceiling) * normalized;
             let alpha = scale(p[3]);
-            let block = &mut thumbnail[y / step * size[0] + x / step];
+            let index = y / step * size[0] + x / step;
+            weights[index] += mix;
+            let block = &mut thumbnail[index];
+            before[index][3] += alpha;
             for c in 0..3 {
+                before[index][c] += alpha * scale(source[i][c]);
                 block[c] += alpha * (scale(source[i][c]) * (1. - mix) + scale(p[c]) * mix);
             }
             block[3] += alpha;
@@ -136,18 +145,26 @@ pub(super) fn render(job: &MatteJob, settings: &Retouch, area: Rect, cancelled: 
     spill::check_since(scratch)?;
     pixels.region_health(area)?;
     mask.region_health(area)?;
+    let mut coverage = Vec::with_capacity(weights.len() * 4);
     for (i, block) in thumbnail.iter_mut().enumerate() {
+        let count = (width - i % size[0] * step).min(step) * (height - i / size[0] * step).min(step);
+        let byte = (weights[i] * 255. / count as f32).round() as u8;
+        coverage.extend_from_slice(&[byte, byte, byte, 255]);
         let a = block[3];
         if a > 0. {
             for v in &mut block[..3] {
                 *v /= a;
             }
-            let count = (width - i % size[0] * step).min(step) * (height - i / size[0] * step).min(step);
+            for v in &mut before[i][..3] {
+                *v /= a;
+            }
+            before[i][3] /= count as f32;
             block[3] /= count as f32;
         }
     }
     let rgba = display_bytes(thumbnail.into_flattened(), job.display.as_deref(), &cancelled)?;
-    Ok(Staged { pixels, mask, size, rgba })
+    let before = display_bytes(before.into_flattened(), job.display.as_deref(), &cancelled)?;
+    Ok(Staged { pixels, mask, size, rgba, comparison: super::PaintComparison { before, coverage: Some(coverage) } })
 }
 
 #[cfg(test)]
@@ -268,6 +285,36 @@ mod tests {
         })
         .unwrap();
         assert!(tool.accept(&s, result).is_err());
+        assert!(tool.apply(&mut s).is_err());
+    }
+
+    #[test]
+    fn edits_retire_completed_and_accepted_jobs_and_preserve_selection_gaps() {
+        let mut s = image();
+        s.import_plugin_for_review(&package()).unwrap();
+        let mut tool = s.review_matte().unwrap().unwrap().enable(&s).unwrap();
+        let defaults = tool.paint_controls().unwrap();
+        let render = |tool: &mut super::super::EnabledMatte| tool.start_strokes(&s, &paint()).unwrap().render(&AtomicBool::new(false)).unwrap();
+        let old = render(&mut tool);
+        let mut edit = defaults.clone();
+        edit.flow = 0.5;
+        edit.retouch.as_mut().unwrap().texture_gain = 1.;
+        tool.set_paint_controls(edit).unwrap();
+        assert!(tool.accept(&s, old).is_err());
+        let current = render(&mut tool);
+        let (_, after) = tool.accept(&s, current).unwrap();
+        let views = tool.take_comparison().unwrap();
+        assert_eq!(views.before, after);
+        assert_eq!(&after[4..8], &[0; 4]);
+        let mask = views.coverage.unwrap();
+        assert!(mask[0] > 0 && mask[0] < mask[8]);
+        assert_eq!(mask[4], 0);
+        tool.set_paint_controls(defaults).unwrap();
+        let restored = render(&mut tool);
+        assert_ne!(tool.accept(&s, restored).unwrap().1, after);
+        let mut invalid = tool.paint_controls().unwrap();
+        invalid.retouch.as_mut().unwrap().tone_radius = 1;
+        assert!(tool.set_paint_controls(invalid).is_err());
         assert!(tool.apply(&mut s).is_err());
     }
 

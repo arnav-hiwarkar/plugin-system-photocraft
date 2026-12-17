@@ -443,11 +443,36 @@ impl MatteReview {
             return Err("Target changed. Import again.".into());
         }
         let grant = s.plugin_review.enable_tool(&self.offer, self.scope.clone())?;
-        Ok(EnabledMatte { grant, recipe: self.scope.recipe.clone(), pending: None, proposal: None })
+        Ok(EnabledMatte { controls: self.scope.recipe.paint_controls(), grant, recipe: self.scope.recipe.clone(), pending: None, proposal: None })
+    }
+}
+
+/// Host edits affect replay only. Device requirements, seed and scope stay package-owned.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaintControls {
+    pub radius: f32,
+    pub hardness: f32,
+    pub flow: f32,
+    pub retouch: Option<Retouch>,
+}
+
+impl Recipe {
+    fn paint_controls(&self) -> Option<PaintControls> {
+        let round;
+        let (brush, retouch) = match self {
+            Self::Stroke(b, _) => (b, None),
+            Self::Retouch(r, _) => {
+                round = BrushSpec::round("Round", retouch::RADIUS);
+                (&round, Some(r.clone()))
+            }
+            _ => return None,
+        };
+        Some(PaintControls { radius: brush.radius, hardness: brush.hardness, flow: brush.flow, retouch })
     }
 }
 
 pub struct EnabledMatte {
+    controls: Option<PaintControls>,
     grant: ToolGrant<Scope>,
     recipe: Recipe,
     pending: Option<Arc<AtomicBool>>,
@@ -455,6 +480,31 @@ pub struct EnabledMatte {
 }
 
 impl EnabledMatte {
+    pub fn paint_controls(&self) -> Option<PaintControls> {
+        self.controls.clone()
+    }
+
+    pub fn set_paint_controls(&mut self, controls: PaintControls) -> Result<(), String> {
+        self.invalidate();
+        if !(0.5..=64.).contains(&controls.radius) || !(0.0..=1.).contains(&controls.hardness) || !(0.0..=1.).contains(&controls.flow) {
+            return Err("Invalid brush radius, hardness or flow.".into());
+        }
+        match (&self.recipe, &controls.retouch) {
+            (Recipe::Retouch(_, area), Some(r)) => {
+                r.cost(area.width() as usize, area.height() as usize)?;
+            }
+            (Recipe::Stroke(..), None) => {}
+            _ => return Err("Controls do not match the enabled tool.".into()),
+        }
+        self.controls = Some(controls);
+        Ok(())
+    }
+
+    /// Matched thumbnails from the accepted job, transferred once to the dialog.
+    pub fn take_comparison(&mut self) -> Option<PaintComparison> {
+        self.proposal.as_mut()?.comparison.take()
+    }
+
     pub fn check(&self, s: &Session) -> Result<(), String> {
         self.grant.check(&s.plugin_review, &Scope::read(s, &self.recipe)?)
     }
@@ -540,7 +590,7 @@ impl EnabledMatte {
         };
         let stop = Arc::new(AtomicBool::new(false));
         self.pending = Some(stop.clone());
-        Ok(MatteJob { scope, strokes: strokes.to_vec(), pixels, display, mask, selection, stop, ticket })
+        Ok(MatteJob { controls: self.controls.clone(), scope, strokes: strokes.to_vec(), pixels, display, mask, selection, stop, ticket })
     }
     pub fn accept(&mut self, s: &Session, mut result: MatteResult) -> Result<([usize; 2], Vec<u8>), String> {
         self.check(s)?;
@@ -665,6 +715,7 @@ pub struct StrokeGuide {
 }
 
 pub struct MatteJob {
+    controls: Option<PaintControls>,
     display: Option<Arc<craft_cms::Transform>>,
     scope: Scope,
     strokes: Vec<Vec<PenSample>>,
@@ -682,7 +733,13 @@ enum Output {
     Channel(photocraft_doc::AlphaChannel),
     Coverage { surface: Surface, nonempty: bool },
 }
+pub struct PaintComparison {
+    pub before: Vec<u8>,
+    pub coverage: Option<Vec<u8>>,
+}
+
 pub struct MatteResult {
+    comparison: Option<PaintComparison>,
     output: Output,
     size: [usize; 2],
     rgba: Vec<u8>,
@@ -691,6 +748,14 @@ pub struct MatteResult {
 }
 
 impl MatteJob {
+    fn configure_brush(&self, brush: &mut BrushSpec) -> Result<(), String> {
+        let controls = self.controls.as_ref().ok_or("Missing brush controls.")?;
+        brush.radius = controls.radius;
+        brush.hardness = controls.hardness;
+        brush.flow = controls.flow;
+        Ok(())
+    }
+
     pub fn render(self, interrupt: &AtomicBool) -> Result<MatteResult, String> {
         let cancelled = || interrupt.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) || self.ticket.is_cancelled();
         let load = self.scope.recipe.load();
@@ -699,18 +764,20 @@ impl MatteJob {
         let coverage = match &self.scope.recipe {
             Recipe::Finish(_) | Recipe::Curves(..) | Recipe::Match(..) | Recipe::Filter(_) => {
                 let (layers, size, rgba, proposal) = native::render(&self, cancelled)?;
-                return Ok(MatteResult { output: Output::Layers(layers, proposal), size, rgba, stop: self.stop, ticket: self.ticket });
+                return Ok(MatteResult { comparison: None, output: Output::Layers(layers, proposal), size, rgba, stop: self.stop, ticket: self.ticket });
             }
             Recipe::Pattern(p, period, saved) => {
                 if let Some(saved) = saved {
                     saved.verify(&self.scope, &cancelled)?;
                 }
                 let (material, size, rgba) = pattern::render(p, *period, &self.scope, self.display.as_deref(), cancelled)?;
-                return Ok(MatteResult { output: Output::Pattern(Box::new(material)), size, rgba, stop: self.stop, ticket: self.ticket });
+                return Ok(MatteResult { comparison: None, output: Output::Pattern(Box::new(material)), size, rgba, stop: self.stop, ticket: self.ticket });
             }
             Recipe::Retouch(settings, area) => {
-                let staged = retouch::render(&self, settings, *area, cancelled)?;
+                let controls = self.controls.as_ref().ok_or("Missing brush controls.")?;
+                let staged = retouch::render(&self, controls.retouch.as_ref().unwrap_or(settings), *area, cancelled)?;
                 return Ok(MatteResult {
+                    comparison: Some(staged.comparison),
                     output: Output::Correction { correction: staged.pixels, surface: staged.mask, area: *area },
                     size: staged.size,
                     rgba: staged.rgba,
@@ -721,7 +788,9 @@ impl MatteJob {
             Recipe::Matte(..) => None,
             Recipe::Stroke(b, style) => {
                 let error = |e| format!("Brush replay failed: {e:?}");
-                let file = PackFile::new("Stroke", vec![b.clone()]).map_err(error)?;
+                let mut brush = b.clone();
+                self.configure_brush(&mut brush)?;
+                let file = PackFile::new("Stroke", vec![brush]).map_err(error)?;
                 let mut host = vec!["mask.paint"];
                 if self.strokes.iter().flatten().all(|p| p.pressure.is_some()) {
                     host.push("input.pressure");
@@ -735,6 +804,7 @@ impl MatteJob {
         let step = w.max(h).div_ceil(384);
         let size = [w.div_ceil(step), h.div_ceil(step)];
         let mut sums = vec![0.0_f64; size[0] * size[1]];
+        let mut prior = coverage.as_ref().map(|_| vec![0.0_f64; sums.len()]);
         let channel = self.scope.recipe.channel().map(|dest| dest.blank(self.scope.target.format.sample));
         let mut surface = if let Some(ch) = &channel {
             ch.surface.clone()
@@ -807,6 +877,11 @@ impl MatteJob {
             changed |= old.as_ref().map_or(nonempty, |v| v != &stored);
             for (dy, row) in stored.chunks_exact(w).enumerate() {
                 let offset = (first + dy) / step * size[0];
+                if let (Some(prior), Some(old)) = (&mut prior, &old) {
+                    for (x, block) in old[dy * w..(dy + 1) * w].chunks(step).enumerate() {
+                        prior[offset + x] += block.iter().copied().map(f64::from).sum::<f64>();
+                    }
+                }
                 for (x, block) in row.chunks(step).enumerate() {
                     sums[offset + x] += block.iter().copied().map(f64::from).sum::<f64>();
                 }
@@ -827,12 +902,17 @@ impl MatteJob {
         }
         spill::check_since(scratch)?;
         let mut rgba = Vec::with_capacity(sums.len() * 4);
+        let mut comparison = prior.as_ref().map(|_| PaintComparison { before: Vec::with_capacity(sums.len() * 4), coverage: None });
         for (y, row) in sums.chunks_exact(size[0]).enumerate() {
             if cancelled() {
                 return Err("Mask preview cancelled.".into());
             }
             for (x, sum) in row.iter().enumerate() {
                 let count = (w - x * step).min(step) * (h - y * step).min(step);
+                if let (Some(prior), Some(pair)) = (&prior, &mut comparison) {
+                    let v = (prior[y * size[0] + x] * 255. / count as f64).round() as u8;
+                    pair.before.extend_from_slice(&[v, v, v, 255]);
+                }
                 let byte = (sum * 255. / count as f64).round() as u8;
                 rgba.extend_from_slice(&[byte, byte, byte, 255]);
             }
@@ -843,7 +923,7 @@ impl MatteJob {
         } else {
             Output::Coverage { surface, nonempty }
         };
-        Ok(MatteResult { output, size, rgba, stop: self.stop, ticket: self.ticket })
+        Ok(MatteResult { comparison, output, size, rgba, stop: self.stop, ticket: self.ticket })
     }
 }
 
@@ -1229,6 +1309,17 @@ mod tests {
         assert_eq!([guide.rgba[0], guide.rgba[4]], [102, 0]);
         assert_eq!(pixels, replay(&s, &mut tool, pen()).unwrap());
         assert_eq!([pixels[0], pixels[4]], [26, 0]);
+        let original = tool.take_comparison().unwrap();
+        assert_eq!(&original.before[..4], &[0, 0, 0, 255]);
+        let defaults = tool.paint_controls().unwrap();
+        let mut softer = defaults.clone();
+        softer.flow *= 0.5;
+        tool.set_paint_controls(softer).unwrap();
+        let reduced = replay(&s, &mut tool, pen()).unwrap();
+        assert!(reduced[0] < pixels[0]);
+        assert_eq!(reduced[4], 0);
+        tool.set_paint_controls(defaults).unwrap();
+        assert_eq!(replay(&s, &mut tool, pen()).unwrap(), pixels);
         assert!(crate::active_layer_of(&s).unwrap().mask.is_none());
         tool.apply(&mut s).unwrap();
         assert_eq!(s.active().unwrap().history.past_len(), before + 1);
