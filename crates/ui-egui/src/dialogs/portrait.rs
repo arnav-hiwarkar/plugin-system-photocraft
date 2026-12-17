@@ -272,6 +272,8 @@ struct Portrait {
     automated: bool,
     document: std::sync::Arc<()>,
     #[cfg(not(target_arch = "wasm32"))]
+    package_picker: std::sync::Arc<()>,
+    #[cfg(not(target_arch = "wasm32"))]
     library: library::Library,
     #[cfg(not(target_arch = "wasm32"))]
     pattern: Option<Result<PatternRecovery, String>>,
@@ -1974,10 +1976,11 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         } else {
             None
         };
-        if !folder {
+        if !folder && std::sync::Arc::weak_count(&dialog.package_picker) == 0 {
             dialog.reset();
             app.session.clear_plugin_review();
         }
+        let owner = std::sync::Arc::downgrade(&dialog.package_picker);
         let Some(serial) = app.framework.dialogs.open_serial(dialog_id("photocraft.portrait")) else { return };
         let document = app.session.plugin_document().clone();
         let request = if folder {
@@ -1986,7 +1989,8 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
             PickRequest::new(PickKind::Open, "file").filter("Plugin package", &["craftplugin"])
         };
         let current = move |app: &PhotocraftApp| {
-            std::sync::Arc::ptr_eq(&document, app.session.plugin_document())
+            owner.upgrade().is_some()
+                && std::sync::Arc::ptr_eq(&document, app.session.plugin_document())
                 && app.framework.dialogs.open_serial(dialog_id("photocraft.portrait")) == Some(serial)
         };
         if let Err(e) = app.ask_owned_file(request, current, move |app, picked| {
@@ -2210,6 +2214,45 @@ mod tests {
             files.answer(Picked::Cancelled).unwrap();
             app.poll_file_dialog();
             assert!(!app.file_dialog_open());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pending_package_and_folder_replies_expire_when_another_review_opens_in_the_same_dialog() {
+        use super::{Action, PhotocraftApp, Portrait, open, take};
+        use craft::host::{Picked, ScriptedFiles};
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("CrossGrain.craftplugin");
+        std::fs::write(&package, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../engine-core/src/cmd/fixtures/CrossGrain.craftplugin"))).unwrap();
+        for (folder, path) in [(false, package), (true, dir.path().to_owned())] {
+            let files = Arc::new(ScriptedFiles::held());
+            let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services { files: Some(files.clone()), ..Default::default() });
+            let ctx = app.ctx().clone();
+            app.run("file.new", json!({"width":40,"height":30,"mode":"rgb"})).unwrap();
+            app.run("select.all", json!({})).unwrap();
+            open(&mut app).unwrap();
+            for _ in 0..2 {
+                app.framework.dialogs.get_mut::<Portrait>().unwrap().action = Some(if folder { Action::ChooseFolder } else { Action::Choose });
+                take(&mut app, &ctx);
+            }
+            assert_eq!(files.requests().len(), 1);
+            assert!(app.file_dialog_open());
+            app.framework.dialogs.get_mut::<Portrait>().unwrap().action = Some(Action::Diffusion);
+            take(&mut app, &ctx);
+            let replacement = app.session.plugin_review_status().unwrap();
+            files.answer(Picked::Paths(vec![path])).unwrap();
+            app.poll_file_dialog();
+            assert!(!app.file_dialog_open());
+            assert_eq!(app.session.plugin_review_status().unwrap(), replacement);
+            let dialog = app.framework.dialogs.get_mut::<Portrait>().unwrap();
+            assert!(dialog.library.folder().is_none());
+            dialog.action = Some(Action::Enable);
+            take(&mut app, &ctx);
+            assert_eq!(app.framework.dialogs.get_mut::<Portrait>().unwrap().enabled.as_ref().unwrap().package().status, replacement);
         }
     }
 
