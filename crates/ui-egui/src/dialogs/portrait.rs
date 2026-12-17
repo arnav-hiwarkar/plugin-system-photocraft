@@ -1,4 +1,5 @@
 mod card;
+mod matte;
 use craft::ui::contract::{Bind, Politeness, announce};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
@@ -12,11 +13,14 @@ use serde_json::json;
 use crate::PhotocraftApp;
 
 enum Accepted {
+    Matte(Box<photocraft_engine::portrait_cmds::matte::EnabledMatte>),
     Pixels(Box<Enabled>),
     Variables(Box<photocraft_engine::portrait_cmds::card::EnabledCard>),
 }
 
 enum Action {
+    MatteEnable,
+    MattePreview,
     CardEnable,
     CardPreview,
     #[cfg(not(target_arch = "wasm32"))]
@@ -224,6 +228,7 @@ struct Portrait {
     #[cfg(not(target_arch = "wasm32"))]
     library: library::Library,
     card: Option<card::Form>,
+    matte: Option<matte::Form>,
     range: RangeView,
     high_depth: bool,
     review: Option<Review>,
@@ -276,7 +281,11 @@ struct Portrait {
 }
 
 pub(super) fn open(app: &mut PhotocraftApp) -> Result<DialogId, String> {
-    if app.session.active().is_none_or(|d| d.doc.selection.is_none() && d.doc.variables.defs.is_empty()) {
+    if app.session.active().is_none() {
+        return Err(tl!("Open a document first.").into());
+    }
+    #[cfg(target_arch = "wasm32")]
+    if app.session.active().is_some_and(|d| d.doc.selection.is_none() && d.doc.variables.defs.is_empty()) {
         return Err(tl!("Select an area to retouch or define template variables under Image › Variables.").into());
     }
     let high_depth = app.session.active().is_some_and(|d| d.doc.depth != photocraft_color::SampleType::U8);
@@ -307,6 +316,8 @@ impl Portrait {
         let result = import(session).and_then(|card| {
             if let Some(review) = card {
                 self.card = Some(card::Form::new(review));
+            } else if let Some(review) = session.review_matte()? {
+                self.matte = Some(matte::Form::new(review));
             } else {
                 self.review = Some(session.review_portrait()?);
             }
@@ -327,6 +338,13 @@ impl Portrait {
     }
 
     fn body(&mut self, ui: &mut egui::Ui) {
+        if let Some(form) = &mut self.matte {
+            form.show(ui, &mut self.action);
+            if let Some(error) = &self.error {
+                ui.label(error);
+            }
+            return;
+        }
         if let Some(card) = &mut self.card {
             card.show(ui, &mut self.action);
             if let Some(error) = &self.error {
@@ -337,7 +355,7 @@ impl Portrait {
         if self.enabled.is_none() {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(tl!("Off"));
-                ui.label(tl!("Choose a package for a selection or template variables."));
+                ui.label(tl!("Choose a package for a layer mask, selection or template variables."));
             });
             ui.horizontal_wrapped(|ui| {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -361,7 +379,7 @@ impl Portrait {
                 }
             });
             if self.high_depth {
-                ui.label(tl!("Choose an optical Grade for 16-bit or float RGB. Diffusion adds warm light around highlights."));
+                ui.label(tl!("Choose a mask tool or optical Grade for 16-bit or float RGB. Diffusion adds warm light around highlights."));
             } else if self.review.is_none() {
                 ui.label(tl!("Diffusion softens highlights. Portrait adjusts detail, Mend repairs painted areas and Grade changes color."));
             }
@@ -369,7 +387,7 @@ impl Portrait {
             if self.review.is_none() {
                 use library::{Host, Route};
                 ui.separator();
-                if let Some(action) = library_panel!(ui, &mut self.library, Host::PhotoCraft, &[Route::Selection, Route::Card]) {
+                if let Some(action) = library_panel!(ui, &mut self.library, Host::PhotoCraft, &[Route::Selection, Route::Card, Route::Tool]) {
                     self.action = Some(match action {
                         library::Action::ChooseFolder => Action::ChooseFolder,
                         library::Action::Review(entry) => Action::ReviewEntry(Box::new(entry)),
@@ -1002,6 +1020,9 @@ impl Portrait {
         if self.action.is_some() {
             return false;
         }
+        if let Some(form) = &self.matte {
+            return form.ready();
+        }
         if let Some(card) = &self.card {
             return card.ready();
         }
@@ -1093,6 +1114,16 @@ impl Portrait {
     fn update(&mut self, session: &mut photocraft_engine::Session, ctx: &egui::Context, action: Action) -> Result<(), String> {
         self.error = None;
         match action {
+            Action::MatteEnable | Action::MattePreview => {
+                let form = self.matte.as_mut().ok_or("Import a mask tool first.")?;
+                if matches!(action, Action::MatteEnable) {
+                    form.enable(session)?;
+                    announce(ctx, tl!("Mask tool enabled for this target.").to_string(), Politeness::Polite);
+                } else {
+                    form.preview(session, ctx)?;
+                    announce(ctx, tl!("Rendering private preview…").to_string(), Politeness::Polite);
+                }
+            }
             Action::CardEnable | Action::CardPreview => {
                 let form = self.card.as_mut().ok_or("Import a card first.")?;
                 if matches!(action, Action::CardEnable) {
@@ -1291,6 +1322,9 @@ impl StackDialog for Portrait {
             return None;
         }
         if shown.accepted.is_some() && self.ready() {
+            if let Some(form) = &mut self.matte {
+                return form.enabled.take().map(|tool| DialogResult::Ok(Accepted::Matte(Box::new(tool))));
+            }
             if let Some(form) = &mut self.card {
                 return form.enabled.take().map(|card| DialogResult::Ok(Accepted::Variables(Box::new(card))));
             }
@@ -1308,6 +1342,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 crate::notices::error(app, tl!("Apply the package yourself in the editor window.").to_string());
             } else {
                 let outcome = match enabled {
+                    Accepted::Matte(tool) => tool.apply(&mut app.session),
                     Accepted::Pixels(enabled) => enabled.apply(&mut app.session),
                     Accepted::Variables(card) => card.apply(&mut app.session),
                 };
@@ -1321,6 +1356,15 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>() else { return };
+    if let Some(enabled) = dialog.matte.as_ref().and_then(|form| form.enabled.as_ref())
+        && let Err(error) = enabled.check(&app.session)
+    {
+        app.session.clear_plugin_review();
+        announce(ctx, error.clone(), Politeness::Polite);
+        dialog.imported(Err(error));
+        ctx.request_repaint();
+        return;
+    }
     if let Some(enabled) = dialog.card.as_ref().and_then(|form| form.enabled.as_ref())
         && let Err(error) = enabled.check(&app.session)
     {
@@ -1331,7 +1375,8 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     // A queued replacement or discard wins even if the old worker has finished.
     if dialog.action.is_none()
-        && let Some(outcome) = dialog.card.as_mut().and_then(|form| form.poll(&app.session))
+        && let Some(outcome) =
+            dialog.matte.as_mut().and_then(|form| form.poll(&app.session)).or_else(|| dialog.card.as_mut().and_then(|form| form.poll(&app.session)))
     {
         match outcome {
             Ok(()) => announce(ctx, tl!("Private preview ready.").to_string(), Politeness::Polite),
@@ -1443,7 +1488,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     if let Err(e) = dialog.update(&mut app.session, ctx, action) {
-        if dialog.card.is_some() {
+        if dialog.card.is_some() || dialog.matte.is_some() {
             announce(ctx, e.clone(), Politeness::Polite);
             dialog.error = Some(e);
         } else if dialog.enabled.is_some() {
@@ -1490,6 +1535,19 @@ mod tests {
         dialog.show_before = false;
         dialog.dirty = true;
         assert!(!dialog.ready());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mask_review_can_open_without_a_selection_or_template_variables() {
+        use super::{PhotocraftApp, Portrait, open};
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width":40,"height":30,"mode":"rgb"})).unwrap();
+        let d = app.session.active().unwrap();
+        assert!(d.doc.selection.is_none() && d.doc.variables.defs.is_empty());
+        open(&mut app).unwrap();
+        assert!(!app.framework.dialogs.get_mut::<Portrait>().unwrap().ready());
+        assert!(app.session.plugin_review_status().is_none());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

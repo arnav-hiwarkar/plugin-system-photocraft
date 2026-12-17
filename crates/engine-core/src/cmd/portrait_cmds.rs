@@ -1,4 +1,5 @@
 pub mod card;
+pub mod matte;
 mod native_optics;
 pub use native_optics::{HighlightReview, LinearRange, RangeProof};
 
@@ -147,7 +148,7 @@ fn stroke_bounds(strokes: &[Vec<StrokePoint>]) -> Rect {
     r.unwrap_or(Rect::new(0, 0, 0, 0))
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Target {
     format: PixelFormat,
     doc: DocId,
@@ -171,7 +172,7 @@ fn plain_rgb(layer: &Layer) -> Result<&Surface> {
     Err(refuse("Choose a plain 8-bit RGB pixel layer."))
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum OpticalProfile {
     Embedded(Arc<Vec<u8>>),
     Working(craft_cms::Builtin),
@@ -1414,6 +1415,9 @@ impl Enabled {
 }
 
 pub(crate) fn preflight(s: &Session) -> Result<()> {
+    if let Some(matte) = &s.matte_apply {
+        return matte.check(s).map_err(refuse);
+    }
     if let Some(card) = &s.card_apply {
         return card.check(s).map_err(refuse);
     }
@@ -1424,6 +1428,9 @@ pub(crate) fn preflight(s: &Session) -> Result<()> {
 }
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
+    if let Some(matte) = s.matte_apply.take() {
+        return matte.commit(s);
+    }
     if let Some(card) = s.card_apply.take() {
         return card.commit(s);
     }

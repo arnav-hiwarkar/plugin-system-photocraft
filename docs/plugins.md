@@ -8,11 +8,21 @@ The engine accepts package bytes through `Session::import_plugin_for_review`. Us
 
 ## Browse a local folder on desktop
 
-Open **Filter → Plugins → Plugin Package…** with a selection or template variables. Choose a folder in the local library, or use **Choose .craftplugin…** to open one file directly. The library scans only the folder you choose. Canceling the folder picker keeps the previous list. Closing the dialog ends the scan.
+Open **Filter → Plugins → Plugin Package…** with an editable RGB raster, a selection or template variables. Choose a folder in the local library, or use **Choose .craftplugin…** to open one file directly. The library scans only the folder you choose. Canceling the folder picker keeps the previous list. Closing the dialog ends the scan.
 
 Use Tab and Shift+Tab to move between search, favorites and the package controls. Press Space on a focused button to activate it. Search or mark favorites while packages are Off. Check any conflict or compatibility message. Refresh after changing files. Browsing grants no access to the document.
 
-Review a selection package or a card. PhotoCraft reopens the file and checks its digest before showing the permissions and available targets. **Back to packages** leaves a selection review. For a card or an enabled selection, use **Disable and discard preview** to return to the list. A replacement attempt discards the old preview and consent even if the file is missing or has changed. Enable the new selection or mapped variables explicitly, preview privately and choose **Apply** for one undoable edit.
+Review a mask tool, selection package or card. PhotoCraft reopens the file and checks its digest before showing the permissions and available targets. **Back to packages** leaves a selection review. For a mask tool, card or enabled selection, use **Disable and discard preview** to return to the list. A replacement attempt discards the old preview and consent even if the file is missing or has changed. Enable the new selection or mapped variables explicitly, preview privately and choose **Apply** for one undoable edit.
+
+## Make an editable mask or load a selection
+
+On desktop, select the RGB pixel layer and return to the composite view. Open a mask tool from the package picker or local library. Check the digest, permission, operation, document, layer number and profile. Tick the displayed destination and choose **Enable for this target**. To target another layer, close the dialog, select it and import again. The package fixes the recipe and destination type. A Background becomes a regular layer when you write its mask.
+
+Choose **Preview coverage**. The grayscale preview averages the staged raw values into blocks up to 384 pixels on the longest preview side. White means full coverage. It excludes mask density and feather. **Stop preview** cancels the worker. Replacing the package or changing the target invalidates the review. **Apply** commits the reviewed full-resolution plane in one undo step. Save as `.pcraft` to reopen the editable mask or selection without the package.
+
+Luminance uses straight layer pixels, profile-specific linear RGB weights and alpha. Other sources are layer alpha, raw mask and selection. A recipe can set a range, soften the edge, invert coverage and limit the change by the current selection. Replace creates or updates a pixel mask. Add takes the greater coverage, subtract keeps the positive difference and intersect takes the lesser coverage. These combinations require a mask. Existing mask settings and off-canvas values survive. Load replaces only the document selection at 8-bit precision. Zero coverage clears it.
+
+Use a still RGB canvas up to 8192 pixels per side and 16,777,216 pixels total. Integer layers use sRGB or Display P3, with the built-in working space for untagged documents. Float layers require embedded linear sRGB. New masks use document depth. Existing masks keep their depth. No named channel is created.
 
 ## Package controls
 
