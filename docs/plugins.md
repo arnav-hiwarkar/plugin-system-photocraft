@@ -6,6 +6,20 @@ Saved smart filters retain their recorded parameters. Trying to render or edit a
 
 The engine accepts package bytes through `Session::import_plugin_for_review`. Use `compare_plugin_receipt` to compare a test line, `plugin_review_status` to read the result and `clear_plugin_review` to discard it. Review belongs to one session. Even a match leaves the package off.
 
+## Check layers before handing off a document
+
+Use **CleanSlate** to find problems without changing your document. You can start without a selection.
+
+1. Open the document and choose **Filter → Plugins → Plugin Package…**.
+2. Use **Choose .craftplugin…** for a single package. For a suite, choose its folder in the local library and review the inspection entry.
+3. Check the active document and the rules listed under **Read once · This document only**. Select **Inspect** to allow one check of layer names, visibility, locks, layer count and canvas dimensions. **Stop inspection** cancels the check.
+4. Use **Next** and **Previous** to read each finding. Layer 1 is the top layer. Count each group followed by its contents, even when collapsed. A layer’s own visibility switch and any lock on that layer count. A document finding covers the canvas or total layer count.
+5. Choose **Back to packages** or **Close** to discard the results. Make any fixes yourself in the Layers panel, then review the package again.
+
+The check includes up to 4,096 layers and groups with up to 4 MiB of names in total. Exceeding either limit stops the check without a partial report. Long names appear with an ellipsis in the dialog. The check uses the full names.
+
+Inspection reads no image pixels, file paths or thumbnails. It writes no report and adds no undo step. Changing the document, selection or package ends the review. PhotoCraft does not keep checking in the background.
+
 ## Browse a local folder on desktop
 
 Open **Filter → Plugins → Plugin Package…** with a document open. Each package checks its own requirements. Choose a folder in the local library, or use **Choose .craftplugin…** to open one file directly. The library scans only the folder you choose. Canceling the folder picker keeps the previous list. Closing the dialog ends the scan.

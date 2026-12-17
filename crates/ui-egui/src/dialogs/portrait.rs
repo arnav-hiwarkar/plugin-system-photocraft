@@ -3,6 +3,8 @@ mod art;
 mod card;
 mod fusion;
 mod guides;
+#[cfg(not(target_arch = "wasm32"))]
+mod inspection;
 mod matte;
 mod mix;
 #[cfg(not(target_arch = "wasm32"))]
@@ -33,6 +35,8 @@ enum Accepted {
 }
 
 enum Action {
+    #[cfg(not(target_arch = "wasm32"))]
+    InspectDocument,
     #[cfg(not(target_arch = "wasm32"))]
     Art(art::Request),
     #[cfg(not(target_arch = "wasm32"))]
@@ -264,6 +268,8 @@ struct Portrait {
     fusion: Option<fusion::Form>,
     mix: Option<mix::Form>,
     guides: Option<guides::Form>,
+    #[cfg(not(target_arch = "wasm32"))]
+    inspection: Option<inspection::Form>,
     matte: Option<matte::Form>,
     range: RangeView,
     high_depth: bool,
@@ -363,6 +369,8 @@ impl Portrait {
         let result = import(session).and_then(|card| {
             if let Some(review) = card {
                 self.card = Some(card::Form::new(review));
+            } else if let Some(review) = session.review_inspection()? {
+                self.inspection = Some(inspection::Form::new(review));
             } else if let Some(review) = session.review_place()? {
                 self.place = Some(place::Form::new(review));
             } else if let Some(review) = session.review_art()? {
@@ -419,6 +427,14 @@ impl Portrait {
     }
 
     fn body(&mut self, ui: &mut egui::Ui) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(form) = &mut self.inspection {
+            form.show(ui, &mut self.action);
+            if let Some(error) = &self.error {
+                ui.label(error);
+            }
+            return;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(form) = &mut self.art {
             form.show(ui, &mut self.action);
@@ -477,7 +493,10 @@ impl Portrait {
             }
             ui.horizontal_wrapped(|ui| {
                 ui.strong(tl!("Off"));
-                ui.label(tl!("Choose a package for paths, a layer mask, selection or template variables."));
+                #[cfg(target_arch = "wasm32")]
+                ui.label(tl!("Choose a package for a selection or template variables."));
+                #[cfg(not(target_arch = "wasm32"))]
+                ui.label(tl!("Choose a package to inspect layers or work with paths, masks, selections or template variables."));
             });
             ui.horizontal_wrapped(|ui| {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1253,6 +1272,10 @@ impl Portrait {
     fn update(&mut self, session: &mut photocraft_engine::Session, ctx: &egui::Context, action: Action) -> Result<(), String> {
         self.error = None;
         match action {
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::InspectDocument => {
+                self.inspection.as_mut().ok_or("Review an inspection package first.")?.start(session, ctx)?;
+            }
             Action::FusionEnable | Action::FusionPreview => {
                 let form = self.fusion.as_mut().ok_or("Import an HDR merge first.")?;
                 if matches!(action, Action::FusionEnable) {
@@ -1458,7 +1481,10 @@ impl StackDialog for Portrait {
             ui.disable();
         }
         let mut ready = self.ready();
-        let shown = FormDialog::new(tl!("Plugin Package").to_string(), Bind::bound(&mut ready))
+        let form = FormDialog::new(tl!("Plugin Package").to_string(), Bind::bound(&mut ready));
+        #[cfg(not(target_arch = "wasm32"))]
+        let form = if self.inspection.is_some() { form.buttons(craft::ui::patterns::form_dialogs::FormButtons::Close).history(false) } else { form };
+        let shown = form
             .alt_resets(false)
             .enter_confirms(false)
             .ok_label(tl!("Apply").to_string())
@@ -1536,6 +1562,18 @@ pub(super) fn dismiss_stale(app: &mut PhotocraftApp, ctx: &egui::Context) {
         app.framework.dialogs.cancel::<Portrait>(ctx);
         let _ = app.framework.dialogs.take::<Portrait>();
         ctx.request_repaint();
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>()
+        && let Some(form) = &dialog.inspection
+        && let Err(error) = form.review.check(&app.session)
+    {
+        app.session.clear_plugin_review();
+        announce(ctx, error.clone(), Politeness::Polite);
+        dialog.imported(Err(error));
+        dialog.reveal = true;
+        ctx.request_repaint();
     }
 }
 
@@ -1601,6 +1639,18 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>() else { return };
+    #[cfg(not(target_arch = "wasm32"))]
+    if dialog.action.is_none()
+        && let Some(outcome) = dialog.inspection.as_mut().and_then(|form| form.poll(&app.session))
+    {
+        let message = outcome.unwrap_or_else(|error| {
+            dialog.error = Some(error.clone());
+            error
+        });
+        announce(ctx, message, Politeness::Polite);
+        ctx.request_repaint();
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(form) = &dialog.art
         && let Err(error) = form.check(&app.session)
@@ -1822,6 +1872,12 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     if let Err(e) = dialog.update(&mut app.session, ctx, action) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if dialog.inspection.is_some() {
+            announce(ctx, e.clone(), Politeness::Polite);
+            dialog.error = Some(e);
+            return;
+        }
         if dialog.guides.is_some() || dialog.card.is_some() || dialog.fusion.is_some() || dialog.mix.is_some() || dialog.matte.is_some() {
             announce(ctx, e.clone(), Politeness::Polite);
             dialog.error = Some(e);
