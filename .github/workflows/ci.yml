@@ -76,7 +76,7 @@ concurrency:
 jobs:
   plugin-validation:
     if: github.event_name == 'push' && github.ref != 'refs/heads/main'
-    uses: arnav-hiwarkar/plugin-system/.github/workflows/ci.yml@4b6d1127fe2e7d0ea04b0c319b29800d5035c59c
+    uses: arnav-hiwarkar/plugin-system/.github/workflows/ci.yml@ee41b6543e0a9743b91d40167236e96c0fb93bcc
 
   # Git dependencies come from github.com/storytold, and Cargo.lock is complete and up to date.
   git-sources:
