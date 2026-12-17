@@ -480,6 +480,8 @@ struct Pad {
     tilt: bool,
     strokes: Vec<Vec<PenSample>>,
     drawing: bool,
+    // A rejected first sample leaves the existing paths valid for preview, saving and undo.
+    rejected: Option<String>,
     error: Option<String>,
 }
 
@@ -497,6 +499,7 @@ impl Pad {
             tilt: guide.tilt,
             strokes: Vec::new(),
             drawing: false,
+            rejected: None,
             error: None,
         }
     }
@@ -506,15 +509,20 @@ impl Pad {
     }
 
     fn record(&mut self, mut sample: PenSample) -> Result<bool, String> {
-        if !self.drawing {
-            if self.strokes.len() >= 64 {
-                return Err(tl!("Remove a stroke before drawing more.").to_string());
-            }
-            self.strokes.push(Vec::new());
-            self.drawing = true;
+        if !self.drawing && self.strokes.len() >= 64 {
+            return Err(tl!("Remove a stroke before drawing more.").to_string());
         }
         if self.pressure && sample.pressure.is_none() {
-            return Err(tl!("Remove the last stroke and use a pressure pen with tablet pressure enabled.").to_string());
+            return Err(if self.drawing {
+                tl!("Remove the last stroke and use a pressure pen with tablet pressure enabled.").to_string()
+            } else {
+                tl!("Use a pressure pen with tablet pressure enabled or place a dab by number.").to_string()
+            });
+        }
+        if !self.drawing {
+            self.strokes.push(Vec::new());
+            self.drawing = true;
+            self.rejected = None;
         }
         let stroke = self.strokes.last_mut().ok_or("Missing stroke.")?;
         if sample.tilt == Some([0.; 2]) && !stroke.iter().any(|p| p.tilt.is_some()) {
@@ -535,6 +543,23 @@ impl Pad {
         Ok(true)
     }
 
+    fn record_pointer(&mut self, sample: PenSample, report: impl FnOnce(String)) -> bool {
+        match self.record(sample) {
+            Ok(edit) => edit,
+            Err(message) => {
+                if self.rejected.as_ref() != Some(&message) {
+                    report(message.clone());
+                }
+                if self.drawing {
+                    self.error = Some(message);
+                } else {
+                    self.rejected = Some(message);
+                }
+                false
+            }
+        }
+    }
+
     fn remove_strokes(&mut self, all: bool) {
         if all {
             self.strokes.clear();
@@ -542,6 +567,7 @@ impl Pad {
             self.strokes.pop();
         }
         self.drawing = false;
+        self.rejected = None;
         self.error = None;
     }
 
@@ -598,14 +624,9 @@ impl Pad {
                 pressure: pen.map(|p| p.pressure),
                 tilt: pen.filter(|_| frame.kind == craft::behavior::PointerKind::Pen).map(|p| p.tilt.map(|v| (v / std::f32::consts::FRAC_PI_2).clamp(-1., 1.))),
             };
-            match self.record(sample) {
-                Ok(edit) => changed = edit,
-                Err(e) => {
-                    announce(ui.ctx(), e.clone(), Politeness::Polite);
-                    self.error = Some(e);
-                    changed = true;
-                }
-            }
+            changed = self.record_pointer(sample, |message| {
+                announce(ui.ctx(), message, Politeness::Polite);
+            });
         }
         if !down && self.drawing {
             self.drawing = false;
@@ -664,7 +685,7 @@ impl Pad {
                 }
             }
         }
-        if let Some(error) = &self.error {
+        if let Some(error) = self.error.as_ref().or(self.rejected.as_ref()) {
             ui.label(error);
         }
         ui.horizontal_wrapped(|ui| {

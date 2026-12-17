@@ -43,6 +43,19 @@ impl Files {
         token.ptr_eq(&Arc::downgrade(&self.decision))
     }
 
+    fn begin(&mut self, request: &Request) -> Result<Option<Pending>, String> {
+        match request {
+            // ask_owned_file must see a still-valid picker on retry so it can offer recovery.
+            Request::Choose(_) if self.pending.is_none() => return Ok(None),
+            Request::Confirm(token) if self.current(token) => {}
+            Request::Restore if self.pending.is_none() => {}
+            _ => return Err("Stroke file decision expired.".into()),
+        }
+        let pending = self.pending.take();
+        self.reset();
+        Ok(pending)
+    }
+
     pub(super) fn forget_previous(&mut self) {
         self.previous = None;
     }
@@ -112,13 +125,7 @@ pub(in crate::dialogs::portrait) fn request(app: &mut PhotocraftApp, ctx: &egui:
     tool.check(&app.session)?;
     let pad = form.pad.as_mut().filter(|p| !p.drawing).ok_or("Finish drawing first.")?;
     let files = &mut form.files;
-    if let Request::Confirm(token) = &request
-        && !files.current(token)
-    {
-        return Err("Stroke file decision expired.".into());
-    }
-    let pending = files.pending.take();
-    files.reset();
+    let pending = files.begin(&request)?;
     let message = match (request, pending) {
         (Request::Choose(kind), None) => {
             form.refresh.due = None;
@@ -164,12 +171,14 @@ pub(in crate::dialogs::portrait) fn request(app: &mut PhotocraftApp, ctx: &egui:
         }
         (Request::Confirm(_), Some(Pending::Replace(paths))) => {
             files.previous = Some(std::mem::replace(&mut pad.strokes, paths));
+            pad.rejected = None;
             form.invalidate();
             tl!("Strokes loaded. Preview coverage again.").to_string()
         }
         (Request::Restore, None) => {
             pad.strokes = files.previous.take().ok_or("No previous strokes.")?;
             pad.error = None;
+            pad.rejected = None;
             form.invalidate();
             tl!("Previous strokes restored. Preview coverage again.").to_string()
         }
@@ -182,7 +191,50 @@ pub(in crate::dialogs::portrait) fn request(app: &mut PhotocraftApp, ctx: &egui:
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Pad, StrokeGuide};
     use super::*;
+
+    #[test]
+    fn rejected_first_sample_keeps_the_loaded_paths_and_the_previous_drawing() {
+        let mut pad = Pad::new(StrokeGuide { origin: [0., 0.], size: [1, 1], rgba: vec![255; 4], extent: [8., 8.], pressure: true, tilt: false });
+        pad.add_dab().unwrap();
+        let original = pad.strokes.clone();
+        let sample = PenSample { x: 1., y: 2., pressure: Some(0.5), tilt: None };
+        let loaded = vec![vec![sample]; 64];
+        let mut files = Files { previous: Some(std::mem::replace(&mut pad.strokes, loaded.clone())), ..Default::default() };
+        let mut reported = false;
+        if pad.record_pointer(sample, |_| reported = true) {
+            files.forget_previous();
+        }
+        assert!(reported && pad.ready());
+        assert_eq!(pad.strokes, loaded);
+        assert_eq!(files.previous.as_ref(), Some(&original));
+        pad.strokes = files.previous.take().unwrap();
+        assert!(!pad.record_pointer(PenSample { pressure: None, ..sample }, |_| {}));
+        assert_eq!(pad.strokes, original);
+        assert!(pad.ready());
+        assert!(pad.record_pointer(sample, |_| {}));
+        assert!(pad.rejected.is_none());
+    }
+
+    #[test]
+    fn retry_preserves_live_picker_until_the_answer_or_an_edit() {
+        let mut files = Files::default();
+        let save = Request::Choose(PickKind::Save);
+        assert!(files.begin(&save).unwrap().is_none());
+        let first = Arc::downgrade(&files.decision);
+        assert!(files.begin(&save).unwrap().is_none());
+        assert!(files.begin(&Request::Choose(PickKind::Open)).unwrap().is_none());
+        assert!(first.upgrade().is_some());
+        files.reset();
+        files.pending = Some(Pending::Write(PathBuf::from("drawing.pcstrokes")));
+        assert!(files.begin(&save).is_err());
+        assert!(first.upgrade().is_none());
+        assert!(files.begin(&Request::Confirm(first)).is_err());
+        let confirm = Request::Confirm(Arc::downgrade(&files.decision));
+        assert!(matches!(files.begin(&confirm), Ok(Some(Pending::Write(_)))));
+        assert!(files.begin(&confirm).is_err());
+    }
 
     #[test]
     fn changing_paths_retires_both_picker_and_confirmation_even_for_the_same_filename() {
