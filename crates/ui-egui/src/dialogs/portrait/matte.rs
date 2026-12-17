@@ -90,6 +90,20 @@ impl Form {
                     }
                 }
             }
+        } else if self.review.channel().is_some() {
+            ui.label(tl!("Create one saved alpha channel. The layer, mask, selection and existing channels stay unchanged."));
+            if self.enabled.is_none()
+                && let Some(channel) = self.review.channel_mut()
+            {
+                use photocraft_doc::ColorIndicates;
+                let label = ui.label(tl!("New channel name"));
+                let name = ui.add(egui::TextEdit::singleline(&mut channel.name).char_limit(64)).labelled_by(label.id);
+                let masked = ui.radio_value(&mut channel.indicates, ColorIndicates::MaskedAreas, tl!("Masked Areas · white selects"));
+                let selected = ui.radio_value(&mut channel.indicates, ColorIndicates::SelectedAreas, tl!("Selected Areas · black selects"));
+                if name.changed() || masked.changed() || selected.changed() {
+                    self.chosen = false;
+                }
+            }
         } else if retouch {
             ui.label(tl!("Paint on selected pixels. Apply adds one clipped layer in one undo step. The source stays unchanged."));
         } else {
@@ -132,7 +146,13 @@ impl Form {
                 *action = Some(Action::MattePreview);
             }
             if let Some(image) = &mut self.preview {
-                let caption = ui.label(if pattern.is_some() {
+                let caption = ui.label(if let Some(channel) = self.review.channel() {
+                    if channel.indicates == photocraft_doc::ColorIndicates::SelectedAreas {
+                        tl!("Saved channel · black is fully selected, white is empty.")
+                    } else {
+                        tl!("Saved channel · white is fully selected, black is empty.")
+                    }
+                } else if pattern.is_some() {
                     tl!("Top row, color with transparency and alpha. Bottom row, height and encoded XYZ normals.")
                 } else if retouch {
                     tl!("Corrected selection · source alpha preserved")

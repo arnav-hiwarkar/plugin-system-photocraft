@@ -1,4 +1,6 @@
 //! Private coverage and clipped retouch proposals consumed by the package command.
+mod channel;
+pub use channel::NewChannel;
 mod pattern;
 mod retouch;
 use craft_plugin_review::field::pattern::Pattern;
@@ -27,13 +29,17 @@ use std::sync::{
 enum Recipe {
     Pattern(Pattern, [u32; 2]),
     Retouch(Retouch, Rect),
-    Matte(Matte),
+    Matte(Matte, Option<NewChannel>),
     Stroke(BrushSpec, StrokeStyle),
 }
 
 impl Recipe {
+    fn channel(&self) -> Option<&NewChannel> {
+        if let Self::Matte(_, channel) = self { channel.as_ref() } else { None }
+    }
+
     fn load(&self) -> bool {
-        matches!(self, Self::Matte(m) if m.operation == Operation::LoadSelection)
+        matches!(self, Self::Matte(m, _) if m.operation == Operation::LoadSelection)
     }
 }
 
@@ -79,14 +85,20 @@ impl Scope {
         {
             return Err("Expected single-channel coverage.".into());
         }
-        if let Recipe::Matte(recipe) = recipe {
+        if let Recipe::Matte(recipe, channel) = recipe {
+            if channel.is_some() != (recipe.operation == Operation::CreateChannel) {
+                return Err("The channel destination does not match the package.".into());
+            }
+            if let Some(channel) = channel {
+                channel.check(&d.doc)?;
+            }
             if (recipe.source == Source::Selection || recipe.limit_to_selection) && target.selection.is_none() {
                 return Err("Make a selection first.".into());
             }
             if mask.is_none()
                 && (recipe.source == Source::ExistingMask
-                    || !matches!(recipe.operation, Operation::ReplaceMask | Operation::LoadSelection)
-                    || (recipe.limit_to_selection && recipe.operation != Operation::LoadSelection))
+                    || (!matches!(recipe.operation, Operation::LoadSelection | Operation::CreateChannel)
+                        && (recipe.operation != Operation::ReplaceMask || recipe.limit_to_selection)))
             {
                 return Err("Choose a layer with an existing pixel mask.".into());
             }
@@ -155,7 +167,11 @@ impl Session {
                 }
                 Recipe::Retouch(r.clone(), area)
             }
-            Command::Matte(recipe) => Recipe::Matte(*recipe),
+            Command::Matte(recipe) => {
+                let channel =
+                    if recipe.operation == Operation::CreateChannel { Some(NewChannel::suggest(&self.active().ok_or("Document closed.")?.doc)) } else { None };
+                Recipe::Matte(*recipe, channel)
+            }
             Command::Stroke { brush, style } => Recipe::Stroke(brush.clone(), style.clone()),
             _ => return Err("Unsupported PhotoCraft tool.".into()),
         };
@@ -178,6 +194,14 @@ impl MatteReview {
         *period = value;
         Ok(())
     }
+    pub fn channel(&self) -> Option<&NewChannel> {
+        self.scope.recipe.channel()
+    }
+
+    pub fn channel_mut(&mut self) -> Option<&mut NewChannel> {
+        if let Recipe::Matte(_, channel) = &mut self.scope.recipe { channel.as_mut() } else { None }
+    }
+
     pub fn is_retouch(&self) -> bool {
         matches!(self.scope.recipe, Recipe::Retouch(..))
     }
@@ -187,7 +211,8 @@ impl MatteReview {
     pub fn destination(&self) -> String {
         let s = &self.scope;
         let t = &s.target;
-        let dest = match &s.recipe {
+        let channel_label;
+        let dest: &str = match &s.recipe {
             Recipe::Pattern(_, [w, h]) => {
                 return format!(
                     "Add a full-canvas RGBA layer above {} #{} and four data channels · {} #{} · revision {} · {} × {} · tile {w} × {h} px · {:?} {:?}",
@@ -203,7 +228,11 @@ impl MatteReview {
                 );
             }
             Recipe::Retouch(..) => "Add a clipped correction with an editable mask",
-            Recipe::Matte(m) if m.operation == Operation::LoadSelection => "Replace document selection",
+            Recipe::Matte(_, Some(channel)) => {
+                channel_label = channel.destination();
+                &channel_label
+            }
+            Recipe::Matte(m, _) if m.operation == Operation::LoadSelection => "Replace document selection",
             Recipe::Stroke(..) if s.background && s.mask.is_none() => "Convert Background and reveal only painted parts of the current selection",
             Recipe::Stroke(..) if s.mask.is_none() => "Create a black mask and reveal only painted parts of the current selection",
             Recipe::Stroke(..) => "Reveal painted parts of the current selection on the existing mask",
@@ -246,7 +275,7 @@ impl MatteReview {
                     retouch::RADIUS
                 );
             }
-            Recipe::Matte(r) => *r,
+            Recipe::Matte(r, _) => *r,
             Recipe::Stroke(b, style) => {
                 return format!(
                     "{} · reveal within selection · radius {} px · hardness {} · flow {} · spacing {} · pressure size {} / flow {} / curve {} · tilt offset {} / flow {} · scatter {} · seed {}",
@@ -277,6 +306,7 @@ impl MatteReview {
             Operation::SubtractMask => "subtract from mask (floor at zero)",
             Operation::IntersectMask => "intersect with mask (minimum)",
             Operation::LoadSelection => "replace selection",
+            Operation::CreateChannel => "create a new alpha channel",
         };
         let mut settings = format!("{source} → {operation}");
         if let Some([low, high]) = r.range {
@@ -357,7 +387,7 @@ impl EnabledMatte {
             Recipe::Stroke(..) | Recipe::Retouch(..) if !(1..=64).contains(&strokes.len()) || strokes.iter().any(|v| !(1..=256).contains(&v.len())) => {
                 return Err("Draw 1–64 strokes of 1–256 samples each.".into());
             }
-            Recipe::Matte(_) | Recipe::Pattern(..) if !strokes.is_empty() => return Err("This tool does not take strokes.".into()),
+            Recipe::Matte(..) | Recipe::Pattern(..) if !strokes.is_empty() => return Err("This tool does not take strokes.".into()),
             _ => {}
         }
         let scope = Scope::read(s, &self.recipe)?;
@@ -366,6 +396,12 @@ impl EnabledMatte {
         let layer = doc.layer(scope.target.layer).ok_or("Layer removed.")?;
         let (pixels, display, mask, selection) = if matches!(self.recipe, Recipe::Pattern(..)) {
             (None, s.color().canvas_display(doc).map_err(|e| e.to_string())?.transform.clone(), None, None)
+        } else if let Recipe::Matte(m, Some(_)) = &self.recipe {
+            // A new plane has no previous coverage. Snapshot only the recipe inputs.
+            let pixels = layer.surface().filter(|_| matches!(m.source, Source::Alpha | Source::Luminance)).cloned();
+            let mask = layer.mask.as_ref().filter(|_| m.source == Source::ExistingMask).map(|m| m.surface.clone());
+            let selection = doc.selection.as_ref().filter(|_| m.source == Source::Selection || m.limit_to_selection).cloned();
+            (pixels, None, mask, selection)
         } else {
             let pixels = layer.surface().ok_or("Missing pixels.")?;
             let (pixels, display) =
@@ -422,6 +458,15 @@ impl EnabledMatte {
                     Ok(json!({"layer":output.0,"source":id.0}))
                 })
             }
+            Output::Channel(channel) => {
+                channel.surface.region_health(scope.target.bounds).map_err(super::refuse)?;
+                self.grant.finish(&s.plugin_review, &scope, &result.ticket).map_err(super::refuse)?;
+                s.edit("New Alpha Channel", move |doc, _| {
+                    let index = doc.channels.len();
+                    doc.channels.push(channel);
+                    Ok(json!({"applied":true,"channel":index,"name":doc.channels[index].name}))
+                })
+            }
             Output::Coverage { surface, nonempty } => {
                 self.grant.finish(&s.plugin_review, &scope, &result.ticket).map_err(super::refuse)?;
                 s.edit(if load { "Load Selection" } else { "Edit Layer Mask" }, move |doc, _| {
@@ -463,6 +508,7 @@ pub struct MatteJob {
 enum Output {
     Pattern(Box<pattern::Material>),
     Correction { correction: Surface, surface: Surface, area: Rect },
+    Channel(photocraft_doc::AlphaChannel),
     Coverage { surface: Surface, nonempty: bool },
 }
 pub struct MatteResult {
@@ -494,7 +540,7 @@ impl MatteJob {
                     ticket: self.ticket,
                 });
             }
-            Recipe::Matte(_) => None,
+            Recipe::Matte(..) => None,
             Recipe::Stroke(b, style) => {
                 let error = |e| format!("Brush replay failed: {e:?}");
                 let file = PackFile::new("Stroke", vec![b.clone()]).map_err(error)?;
@@ -511,22 +557,26 @@ impl MatteJob {
         let step = w.max(h).div_ceil(384);
         let size = [w.div_ceil(step), h.div_ceil(step)];
         let mut sums = vec![0.0_f64; size[0] * size[1]];
-        let mut surface = if load {
+        let channel = self.scope.recipe.channel().map(|dest| dest.blank(self.scope.target.format.sample));
+        let mut surface = if let Some(ch) = &channel {
+            ch.surface.clone()
+        } else if load {
             Surface::new(PixelFormat::GRAY8)
         } else {
             self.mask.clone().unwrap_or_else(|| Surface::new(PixelFormat::GRAY8.with_sample(self.scope.target.format.sample)))
         };
         let mut nonempty = false;
-        let mut changed = coverage.is_none() && !load && self.mask.is_none();
+        // Even a zero-filled channel adds a named document object.
+        let mut changed = channel.is_some() || (coverage.is_none() && !load && self.mask.is_none());
         let scratch = spill::read_error_generation();
         let rows = Matte::MAX_SPAN / w;
         let (read_pixels, read_selection, read_mask) = match &self.scope.recipe {
             Recipe::Pattern(..) => return Err("Unexpected pattern in coverage pass.".into()),
             Recipe::Stroke(..) | Recipe::Retouch(..) => (false, true, true),
-            Recipe::Matte(m) => (
+            Recipe::Matte(m, _) => (
                 matches!(m.source, Source::Alpha | Source::Luminance),
                 load || m.source == Source::Selection || m.limit_to_selection,
-                !load || m.source == Source::ExistingMask,
+                (!load && channel.is_none()) || m.source == Source::ExistingMask,
             ),
         };
         let mut pixels = Vec::new();
@@ -546,7 +596,7 @@ impl MatteJob {
             let selection = self.selection.as_ref().filter(|_| read_selection).map(read).transpose()?;
             let mask = self.mask.as_ref().filter(|_| read_mask).map(read).transpose()?;
             out.resize(n, 0.);
-            if let Recipe::Matte(recipe) = &self.scope.recipe {
+            if let Recipe::Matte(recipe, _) = &self.scope.recipe {
                 recipe.process(
                     Span { profile: self.scope.profile, rgba: &pixels, mask: mask.as_deref(), selection: selection.as_deref() },
                     &mut out,
@@ -564,7 +614,12 @@ impl MatteJob {
                     *value = if amount == 0. { old } else { old + (1. - old) * amount };
                 }
             }
-            surface.try_write_region(band, &out).map_err(|_| "Cannot stage the editable mask or selection.")?;
+            if let Some(ch) = &channel {
+                for value in &mut out {
+                    *value = ch.selection_strength(*value);
+                }
+            }
+            surface.try_write_region(band, &out).map_err(|_| "Cannot stage coverage.")?;
             // Inspect the actual quantized edit, including the empty-selection convention.
             let stored = read(&surface)?;
             let old = if load { selection } else { mask };
@@ -602,7 +657,13 @@ impl MatteJob {
                 rgba.extend_from_slice(&[byte, byte, byte, 255]);
             }
         }
-        Ok(MatteResult { output: Output::Coverage { surface, nonempty }, size, rgba, stop: self.stop, ticket: self.ticket })
+        let output = if let Some(mut channel) = channel {
+            channel.surface = surface;
+            Output::Channel(channel)
+        } else {
+            Output::Coverage { surface, nonempty }
+        };
+        Ok(MatteResult { output, size, rgba, stop: self.stop, ticket: self.ticket })
     }
 }
 
@@ -610,6 +671,118 @@ impl MatteJob {
 mod tests {
     use super::*;
     use craft_plugin_review::tool::Tool;
+
+    #[test]
+    fn channel_preview_matches_saved_gray_and_loads_the_same_strength_at_both_polarities() {
+        use craft_cms::Builtin;
+        use photocraft_doc::ColorIndicates::{MaskedAreas, SelectedAreas};
+        for (depth, profile, expected) in [(8, Builtin::Srgb, 0.2126), (16, Builtin::DisplayP3, 0.22897), (32, Builtin::LinearSrgb, 0.2126)] {
+            for indicates in [MaskedAreas, SelectedAreas] {
+                let mut s = image(depth, profile);
+                let original = crate::active_layer_of(&s).unwrap().clone();
+                let mut review = import(&mut s, Matte { operation: Operation::CreateChannel, ..Default::default() });
+                let dest = review.channel_mut().unwrap();
+                dest.name = "Highlights".into();
+                dest.indicates = indicates;
+                assert!(review.destination().contains("Highlights"));
+                assert!(!s.plugin_review_status().unwrap().enabled);
+                let before = s.active().unwrap().history.past_len();
+                let mut enabled = review.enable(&s).unwrap();
+                let bytes = preview(&s, &mut enabled);
+                assert!(s.active().unwrap().doc.channels.is_empty());
+                assert_eq!(s.active().unwrap().history.past_len(), before);
+                enabled.apply(&mut s).unwrap();
+                s.clear_plugin_review();
+                let state = s.active().unwrap();
+                assert_eq!(state.history.past_len(), before + 1);
+                assert_eq!(state.doc.channels.len(), 1);
+                assert_eq!(state.doc.layer(original.id).unwrap().surface(), original.surface());
+                assert!(state.doc.layer(original.id).unwrap().mask.is_none() && state.doc.selection.is_none());
+                let data = photocraft_format::save_to_bytes(&state.doc, &Default::default()).unwrap();
+                let reopened = photocraft_format::load_from_bytes(&data).unwrap();
+                assert_eq!(reopened.channels, state.doc.channels);
+                let channel = &reopened.channels[0];
+                assert_eq!(channel.name, "Highlights");
+                assert_eq!(channel.indicates, indicates);
+                assert_eq!(channel.surface.format().sample, state.doc.depth);
+                let gray = channel.surface.sample_channel(0, 0, 0);
+                assert_eq!(bytes[0], (gray * 255.).round() as u8);
+                assert!((channel.selection_strength(gray) - expected).abs() < if depth == 8 { 0.0021 } else { 0.00003 });
+                s.execute("edit.undo", json!({})).unwrap();
+                assert!(s.active().unwrap().doc.channels.is_empty());
+                s.execute("edit.redo", json!({})).unwrap();
+                assert_eq!(s.active().unwrap().doc.channels, reopened.channels);
+                s.execute("select.loadSelection", json!({"channel":"Highlights"})).unwrap();
+                let loaded = s.active().unwrap().doc.selection.as_ref().unwrap();
+                assert!((loaded.sample_channel(0, 0, 0) - expected).abs() < 0.003);
+            }
+        }
+    }
+
+    #[test]
+    fn new_channel_reads_only_its_inputs_and_limits_against_zero() {
+        let mut s = planes();
+        let mask_before = mask(&s).clone();
+        let selection = s.active().unwrap().doc.selection.clone();
+        let recipe = Matte { operation: Operation::CreateChannel, source: Source::ExistingMask, limit_to_selection: true, ..Default::default() };
+        let mut enabled = import(&mut s, recipe).enable(&s).unwrap();
+        let job = enabled.start(&s).unwrap();
+        assert!(job.pixels.is_none() && job.mask.is_some() && job.selection.is_some());
+        let result = job.render(&AtomicBool::new(false)).unwrap();
+        enabled.accept(&s, result).unwrap();
+        enabled.apply(&mut s).unwrap();
+        let doc = &s.active().unwrap().doc;
+        assert_eq!(doc.selection, selection);
+        assert_eq!(mask(&s), &mask_before);
+        let saved = doc.channels.clone();
+        for (x, expected) in [(0, 0.6 * 0.4), (1, 0.2 * 0.8)] {
+            assert!((saved[0].surface.sample_channel(x, 0, 0) - expected).abs() < 0.003);
+        }
+        let mut enabled = import(&mut s, Matte { source: Source::Alpha, invert: true, limit_to_selection: false, ..recipe }).enable(&s).unwrap();
+        let job = enabled.start(&s).unwrap();
+        assert!(job.pixels.is_some() && job.mask.is_none() && job.selection.is_none());
+        let result = job.render(&AtomicBool::new(false)).unwrap();
+        enabled.accept(&s, result).unwrap();
+        enabled.apply(&mut s).unwrap();
+        let doc = &s.active().unwrap().doc;
+        assert_eq!(doc.channels.len(), 2);
+        assert_eq!(doc.channels[0], saved[0]);
+        assert_ne!(doc.channels[0].name, doc.channels[1].name);
+        assert_eq!(doc.channels[1].surface.sample_channel(0, 0, 0), 0.);
+        assert_eq!(doc.selection, selection);
+        assert_eq!(mask(&s), &mask_before);
+    }
+
+    #[test]
+    fn channel_names_and_consent_are_checked_before_read_and_again_before_apply() {
+        let mut s = planes();
+        for operation in [Operation::ReplaceMask, Operation::LoadSelection] {
+            assert!(import(&mut s, Matte { operation, ..Default::default() }).channel_mut().is_none());
+        }
+        let recipe = Matte { operation: Operation::CreateChannel, ..Default::default() };
+        let mut review = import(&mut s, recipe);
+        for invalid in ["", " ", "Line\nBreak", "RGB", "Red", "Quick Mask", "targeted", &"x".repeat(65)] {
+            review.channel_mut().unwrap().name = invalid.into();
+            assert!(review.enable(&s).is_err());
+            assert!(!s.plugin_review_status().unwrap().enabled);
+        }
+        review.channel_mut().unwrap().name = "Edges".into();
+        let mut enabled = review.enable(&s).unwrap();
+        assert!(enabled.start(&s).unwrap().render(&AtomicBool::new(true)).is_err());
+        preview(&s, &mut enabled);
+        s.edit("Other channel", |doc, _| {
+            doc.channels.push(photocraft_doc::AlphaChannel::new("EDGES", Surface::new(PixelFormat::GRAY8)));
+            Ok(())
+        })
+        .unwrap();
+        let before = s.active().unwrap().history.past_len();
+        assert!(enabled.apply(&mut s).is_err());
+        let mut fresh = import(&mut s, recipe);
+        fresh.channel_mut().unwrap().name = "Edges".into();
+        assert!(fresh.enable(&s).is_err());
+        assert_eq!(s.active().unwrap().history.past_len(), before);
+        assert_eq!(s.active().unwrap().doc.channels.len(), 1);
+    }
 
     fn image(depth: u32, profile: craft_cms::Builtin) -> Session {
         let mut s = crate::session();

@@ -68,7 +68,15 @@ Choose **Preview coverage**. The grayscale preview averages the staged raw value
 
 Luminance uses straight layer pixels, profile-specific linear RGB weights and alpha. Other sources are layer alpha, raw mask and selection. A recipe can set a range, soften the edge, invert coverage and limit the change by the current selection. Replace creates or updates a pixel mask. Add takes the greater coverage, subtract keeps the positive difference and intersect takes the lesser coverage. These combinations require a mask. Existing mask settings and off-canvas values survive. Load replaces only the document selection at 8-bit precision. Zero coverage clears it.
 
-Use a still RGB canvas up to 8192 pixels per side and 16,777,216 pixels total. Integer layers use sRGB or Display P3, with the built-in working space for untagged documents. Float layers require embedded linear sRGB. New masks use document depth. Existing masks keep their depth. No named channel is created.
+Use a still RGB canvas up to 8192 pixels per side and 16,777,216 pixels total. Integer layers use sRGB or Display P3, with the built-in working space for untagged documents. Float layers require embedded linear sRGB. New masks use document depth. Existing masks keep their depth. These operations leave saved channels alone.
+
+## Save coverage as a new alpha channel
+
+1. Open a channel package such as **ChannelProof.craftplugin** in **Filter → Plugins → Plugin Package…**. The same RGB layer, profile and canvas limits apply as for editable masks. Check the recipe and source. A raw mask source requires an existing mask. A selection source or a selection limit requires a selection.
+2. Enter a **New channel name** of 1–64 characters without surrounding spaces or control characters. Choose a name distinct from existing alpha and spot channels, even when the case differs. Names such as RGB, Red and Quick Mask are reserved.
+3. Choose **Masked Areas** for white where fully selected or **Selected Areas** for black where fully selected. Either way, loading the channel restores the same selection strength. The recipe’s inversion changes the strength itself. A selection limit multiplies that strength by the current selection, leaving unselected pixels empty.
+4. Tick the destination and choose **Enable for this target**. Changing the name or polarity clears the tick. Choose **Preview coverage** to see the gray values that will be saved. The preview averages blocks of the full-resolution channel. Use **Disable and discard preview** to start over.
+5. Choose **Apply** to add one channel at document depth, even for completely empty coverage. The active layer, Background status, mask, selection and existing channels stay unchanged. Undo removes the new channel in one step. Save as `.pcraft` to reopen it in the Channels panel without the package.
 
 ## Paint a selection with a pressure brush
 
