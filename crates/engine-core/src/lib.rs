@@ -209,6 +209,7 @@ pub fn active_layer_of(s: &Session) -> std::result::Result<&photocraft_doc::Laye
 pub struct Session {
     plugin_review: craft_plugin_review::Review,
     portrait_apply: Option<portrait_cmds::Apply>,
+    card_apply: Option<Box<portrait_cmds::card::EnabledCard>>,
     /// The open documents, each in a `Tracked`: views key on its revision, which every write moves.
     docs: Vec<craft_tracked::Tracked<DocState>>,
     /// Each open document's native save cache, shared with its save workers; dropped when the document closes.

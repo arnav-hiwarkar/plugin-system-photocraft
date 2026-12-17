@@ -10,6 +10,14 @@ The engine accepts package bytes through `Session::import_plugin_for_review`. Us
 
 **Filter → Plugins → Plugin Package…** opens the host's review. Enable for the selected target to edit package controls. With **Chromapath**, try the Path curve, the Tint pad and the Finish dial. Search includes headings and hints across all tabs. **Reset visible** restores matching scalar defaults. An author can declare groups, numeric controls and canvases. Only PhotoCraft manages the dialog, target permissions and final edit. Color pickers and brush tools retain their native behavior.
 
+## Fill two template variables
+
+In an existing still RGB document, define a Text Replacement variable on editable type and a Visibility variable on a different layer. Open **Filter → Plugins → Plugin Package…** without a pixel selection. Choose a packed Guest Card or another compatible card. Check the package ID, version and digest. Map each slot by variable name and layer number, then choose **Enable for these variables**.
+
+Start from the current values or choose **Use package defaults**. Enter single-line text within the displayed UTF-8 byte limit and set visibility. **Preview changes** renders a private 8-bit view. Editing either value requires another preview. Cancel discards it. **Apply** makes one undoable edit. Save as `.pcraft` to reopen the editable layers without the package. No data set is run or updated. A later import always needs fresh consent.
+
+Use unlocked, unlinked layers and a single text style with available fonts. The local preview supports up to 8192 pixels per side and 16,777,216 pixels total. Timelines, video and smart objects are excluded. If the document or selection changes, import again.
+
 ## Keep the original and compare previews
 
 For single-layer Portrait or Grade, turn on **Apply to a new raster copy** before Enable. This option requires a selection on a visible, unlinked top-level Normal raster at full opacity without clipping, masks, video or layer effects. Apply places a new corrected raster immediately above the source and hides the original. Its pixels stay intact. Undo removes the copy and restores visibility in one step. With the option off, Apply changes the selected layer. The destination cannot be changed by replaying command parameters.

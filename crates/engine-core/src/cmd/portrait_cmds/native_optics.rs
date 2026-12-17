@@ -170,7 +170,7 @@ fn thumbnail([r, g, b, a]: [f32; 4], linear: bool, hdr: Option<crate::proof_sim:
     [color(r), color(g), color(b), a]
 }
 
-fn display_bytes(mut samples: Vec<f32>, transform: Option<&craft_cms::Transform>, stop: &impl Fn() -> bool) -> Result<Vec<u8>, String> {
+pub(super) fn display_bytes(mut samples: Vec<f32>, transform: Option<&craft_cms::Transform>, stop: &impl Fn() -> bool) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(samples.len());
     for chunk in samples.chunks_mut(4096) {
         if stop() {

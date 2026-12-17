@@ -176,6 +176,19 @@ fn data_sets(s: &mut Session, p: &Value) -> Result<Value> {
     list(s)
 }
 
+// Shared by data sets and the private two-variable package preview.
+pub(super) fn replace_type_value(t: &mut photocraft_doc::TextLayer, text: &str) {
+    // As in Photoshop, the new text takes the style of the first character it
+    // replaces (and its paragraph's settings): clearing the runs fell back to the
+    // summary style and lost weight, italic, tracking, caps… (#2742).
+    let style = t.char_runs().into_iter().next().map(|r| r.style).unwrap_or_default();
+    let para = t.paragraph_runs().into_iter().next().map(|r| r.style).unwrap_or_default();
+    t.text = text.to_owned();
+    t.runs = vec![TextRun { len: t.text.len(), style }];
+    t.paragraphs = vec![ParagraphRun { len: t.text.len(), style: para }];
+    t.sync_summary();
+}
+
 /// Apply one data set's values to the document (visibility, text, pixels). A history step.
 fn apply_to_doc(doc: &mut Document, vars: &Variables, set: &DataSet) -> Result<()> {
     for dv in &set.values {
@@ -191,15 +204,7 @@ fn apply_to_doc(doc: &mut Document, vars: &Variables, set: &DataSet) -> Result<(
                 if let Some(l) = doc.layer_mut(def.layer)
                     && let LayerContent::Text(t) = &mut l.content
                 {
-                    // As in Photoshop, the new text takes the style of the first character it
-                    // replaces (and its paragraph's settings): clearing the runs fell back to the
-                    // summary style and lost weight, italic, tracking, caps… (#2742).
-                    let style = t.char_runs().into_iter().next().map(|r| r.style).unwrap_or_default();
-                    let para = t.paragraph_runs().into_iter().next().map(|r| r.style).unwrap_or_default();
-                    t.text = text.clone();
-                    t.runs = vec![TextRun { len: t.text.len(), style }];
-                    t.paragraphs = vec![ParagraphRun { len: t.text.len(), style: para }];
-                    t.sync_summary();
+                    replace_type_value(t, text);
                     // The compositor draws a type layer from its cache: clearing it left the
                     // layer blank until some other edit re-rendered it (#990).
                     crate::type_cmds::refresh_at(dpi, format, t);

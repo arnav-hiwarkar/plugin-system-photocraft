@@ -1,3 +1,4 @@
+pub mod card;
 mod native_optics;
 pub use native_optics::{HighlightReview, LinearRange, RangeProof};
 
@@ -1411,6 +1412,9 @@ impl Enabled {
 }
 
 pub(crate) fn preflight(s: &Session) -> Result<()> {
+    if let Some(card) = &s.card_apply {
+        return card.check(s).map_err(refuse);
+    }
     let Apply(grant, _, _, references, optics) =
         s.portrait_apply.as_ref().ok_or_else(|| refuse("open Plugin Package, import a package and click Enable for this selection"))?;
     grant.check(&s.plugin_review, &target(s, *references, *optics)?).map_err(refuse)?;
@@ -1418,6 +1422,9 @@ pub(crate) fn preflight(s: &Session) -> Result<()> {
 }
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
+    if let Some(card) = s.card_apply.take() {
+        return card.commit(s);
+    }
     let Apply(grant, Preview { layer, area, touched, changed, replacement, params, .. }, copy, references, optics) =
         s.portrait_apply.take().ok_or_else(|| refuse("enable and preview the package first"))?;
     if p != &params {
@@ -1487,7 +1494,9 @@ pub fn specs() -> Vec<CommandSpec> {
         menu: &["Filter", "Plugins"],
         shortcut: None,
         params: r##"{"detail":0..200=40,"tone":0..200=100,"radius":1..8=3,"strength":0..1?,"reach":1..128?,"texture":0..1?,"brush":string?,"strokes":json?}"##,
-        enabled,
+        enabled: |s| {
+            if s.active().is_some_and(|d| !d.doc.variables.defs.is_empty()) { Ok(()) } else { enabled(s) }
+        },
         run,
         journal: false,
     }]

@@ -1,3 +1,4 @@
+mod card;
 use craft::ui::contract::{Bind, Politeness, announce};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
@@ -8,7 +9,14 @@ use serde_json::json;
 
 use crate::PhotocraftApp;
 
+enum Accepted {
+    Pixels(Box<Enabled>),
+    Variables(Box<photocraft_engine::portrait_cmds::card::EnabledCard>),
+}
+
 enum Action {
+    CardEnable,
+    CardPreview,
     #[cfg(not(target_arch = "wasm32"))]
     Choose,
     Bundle,
@@ -207,6 +215,7 @@ impl RangeView {
 
 #[derive(Default)]
 struct Portrait {
+    card: Option<card::Form>,
     range: RangeView,
     high_depth: bool,
     review: Option<Review>,
@@ -259,8 +268,8 @@ struct Portrait {
 }
 
 pub(super) fn open(app: &mut PhotocraftApp) -> Result<DialogId, String> {
-    if app.session.active().is_none_or(|d| d.doc.selection.is_none()) {
-        return Err(tl!("Select the area to retouch first. You can paint a selection in Quick Mask.").into());
+    if app.session.active().is_none_or(|d| d.doc.selection.is_none() && d.doc.variables.defs.is_empty()) {
+        return Err(tl!("Select an area to retouch or define template variables under Image › Variables.").into());
     }
     let high_depth = app.session.active().is_some_and(|d| d.doc.depth != photocraft_color::SampleType::U8);
     Ok(app.framework.dialogs.open(Portrait { high_depth, ..Portrait::default() }))
@@ -284,10 +293,17 @@ impl Portrait {
     }
 
     fn body(&mut self, ui: &mut egui::Ui) {
+        if let Some(card) = &mut self.card {
+            card.show(ui, &mut self.action);
+            if let Some(error) = &self.error {
+                ui.label(error);
+            }
+            return;
+        }
         if self.enabled.is_none() {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(tl!("Off"));
-                ui.label(tl!("Review a package before enabling it for this selection."));
+                ui.label(tl!("Choose a package for a selection or template variables."));
             });
             ui.horizontal_wrapped(|ui| {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -936,6 +952,9 @@ impl Portrait {
     }
 
     fn ready(&self) -> bool {
+        if let Some(card) = &self.card {
+            return card.ready();
+        }
         self.state == ReviewState::Exact
             && !self.show_before
             && !self.moving
@@ -1024,6 +1043,16 @@ impl Portrait {
     fn update(&mut self, session: &mut photocraft_engine::Session, ctx: &egui::Context, action: Action) -> Result<(), String> {
         self.error = None;
         match action {
+            Action::CardEnable | Action::CardPreview => {
+                let form = self.card.as_mut().ok_or("Import a card first.")?;
+                if matches!(action, Action::CardEnable) {
+                    form.enable(session)?;
+                    announce(ctx, tl!("Variables enabled. Review the current values.").to_string(), Politeness::Polite);
+                } else {
+                    form.preview(session)?;
+                    announce(ctx, tl!("Private preview ready.").to_string(), Politeness::Polite);
+                }
+            }
             #[cfg(not(target_arch = "wasm32"))]
             Action::Choose => return Ok(()),
             Action::Diffusion => self.imported(session.import_bundled_diffusion()),
@@ -1162,7 +1191,7 @@ impl Portrait {
 }
 
 impl StackDialog for Portrait {
-    type Result = Enabled;
+    type Result = Accepted;
 
     fn id(&self) -> DialogId {
         dialog_id("photocraft.portrait")
@@ -1207,7 +1236,10 @@ impl StackDialog for Portrait {
             return None;
         }
         if shown.accepted.is_some() && self.ready() {
-            return self.enabled.take().map(DialogResult::Ok);
+            if let Some(form) = &mut self.card {
+                return form.enabled.take().map(|card| DialogResult::Ok(Accepted::Variables(Box::new(card))));
+            }
+            return self.enabled.take().map(|enabled| DialogResult::Ok(Accepted::Pixels(Box::new(enabled))));
         }
         shown.closed.map(|_| DialogResult::Cancel)
     }
@@ -1219,14 +1251,28 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         if let DialogResult::Ok(enabled) = result {
             if automated {
                 crate::notices::error(app, tl!("Apply the package yourself in the editor window.").to_string());
-            } else if let Err(e) = enabled.apply(&mut app.session) {
-                crate::notices::error(app, e.to_string());
+            } else {
+                let outcome = match enabled {
+                    Accepted::Pixels(enabled) => enabled.apply(&mut app.session),
+                    Accepted::Variables(card) => card.apply(&mut app.session),
+                };
+                if let Err(e) = outcome {
+                    crate::notices::error(app, e.to_string());
+                }
             }
         }
         ctx.request_repaint();
         return;
     }
     let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>() else { return };
+    if let Some(enabled) = dialog.card.as_ref().and_then(|form| form.enabled.as_ref())
+        && let Err(error) = enabled.check(&app.session)
+    {
+        announce(ctx, error.clone(), Politeness::Polite);
+        dialog.imported(Err(error));
+        ctx.request_repaint();
+        return;
+    }
     dialog.high_depth = app.session.active().is_some_and(|d| d.doc.depth != photocraft_color::SampleType::U8);
     if let Some(enabled) = &dialog.enabled
         && let Err(e) = enabled.controls(&app.session)
@@ -1297,6 +1343,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if matches!(action, Action::Choose) {
         use craft::host::{PickKind, PickRequest, Picked};
         dialog.reset();
+        app.session.clear_plugin_review();
         let Some(serial) = app.framework.dialogs.open_serial(dialog_id("photocraft.portrait")) else { return };
         let request = PickRequest::new(PickKind::Open, "file").filter("Plugin package", &["craftplugin"]);
         if let Err(e) = app.ask_file(request, move |app, picked| {
@@ -1306,7 +1353,12 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
             let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>() else { return Ok(json!(null)) };
             let Picked::Paths(paths) = picked else { return Err("Choose a local plugin file.".into()) };
             let [path] = paths.as_slice() else { return Err("Choose one plugin file.".into()) };
-            dialog.imported(app.session.import_portrait_file(path));
+            dialog.reset();
+            match app.session.import_package_file(path) {
+                Ok(Some(review)) => dialog.card = Some(card::Form::new(review)),
+                Ok(None) => dialog.imported(app.session.review_portrait()),
+                Err(error) => dialog.imported(Err(error)),
+            }
             Ok(json!(null))
         }) {
             crate::notices::error(app, e);
@@ -1314,7 +1366,10 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     if let Err(e) = dialog.update(&mut app.session, ctx, action) {
-        if dialog.enabled.is_some() {
+        if dialog.card.is_some() {
+            announce(ctx, e.clone(), Politeness::Polite);
+            dialog.error = Some(e);
+        } else if dialog.enabled.is_some() {
             dialog.preview_error(ctx, e);
         } else {
             announce(ctx, e.clone(), Politeness::Polite);
