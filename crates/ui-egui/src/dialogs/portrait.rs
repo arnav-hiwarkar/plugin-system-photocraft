@@ -1,3 +1,5 @@
+#[cfg(not(target_arch = "wasm32"))]
+mod art;
 mod card;
 mod matte;
 use craft::ui::contract::{Bind, Politeness, announce};
@@ -13,12 +15,16 @@ use serde_json::json;
 use crate::PhotocraftApp;
 
 enum Accepted {
+    #[cfg(not(target_arch = "wasm32"))]
+    Art(Box<photocraft_engine::portrait_cmds::art::Preview>),
     Matte(Box<photocraft_engine::portrait_cmds::matte::EnabledMatte>),
     Pixels(Box<Enabled>),
     Variables(Box<photocraft_engine::portrait_cmds::card::EnabledCard>),
 }
 
 enum Action {
+    #[cfg(not(target_arch = "wasm32"))]
+    Art(art::Request),
     MatteEnable,
     MattePreview,
     CardEnable,
@@ -228,6 +234,8 @@ struct Portrait {
     #[cfg(not(target_arch = "wasm32"))]
     library: library::Library,
     card: Option<card::Form>,
+    #[cfg(not(target_arch = "wasm32"))]
+    art: Option<art::Form>,
     matte: Option<matte::Form>,
     range: RangeView,
     high_depth: bool,
@@ -316,6 +324,8 @@ impl Portrait {
         let result = import(session).and_then(|card| {
             if let Some(review) = card {
                 self.card = Some(card::Form::new(review));
+            } else if let Some(review) = session.review_art()? {
+                self.art = Some(art::Form::new(review));
             } else if let Some(review) = session.review_matte()? {
                 self.matte = Some(matte::Form::new(review));
             } else {
@@ -338,6 +348,14 @@ impl Portrait {
     }
 
     fn body(&mut self, ui: &mut egui::Ui) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(form) = &mut self.art {
+            form.show(ui, &mut self.action);
+            if let Some(error) = &self.error {
+                ui.label(error);
+            }
+            return;
+        }
         if let Some(form) = &mut self.matte {
             form.show(ui, &mut self.action);
             if let Some(error) = &self.error {
@@ -355,7 +373,7 @@ impl Portrait {
         if self.enabled.is_none() {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(tl!("Off"));
-                ui.label(tl!("Choose a package for a layer mask, selection or template variables."));
+                ui.label(tl!("Choose a package for paths, a layer mask, selection or template variables."));
             });
             ui.horizontal_wrapped(|ui| {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1020,6 +1038,10 @@ impl Portrait {
         if self.action.is_some() {
             return false;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(form) = &self.art {
+            return form.ready();
+        }
         if let Some(form) = &self.matte {
             return form.ready();
         }
@@ -1135,7 +1157,7 @@ impl Portrait {
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Action::Choose | Action::ChooseFolder => return Ok(()),
+            Action::Choose | Action::ChooseFolder | Action::Art(_) => return Ok(()),
             #[cfg(not(target_arch = "wasm32"))]
             Action::ReviewEntry(entry) => {
                 self.open_package(session, |s| s.import_package_entry(&entry))?;
@@ -1322,6 +1344,10 @@ impl StackDialog for Portrait {
             return None;
         }
         if shown.accepted.is_some() && self.ready() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(form) = &mut self.art {
+                return form.accept().map(|p| DialogResult::Ok(Accepted::Art(p)));
+            }
             if let Some(form) = &mut self.matte {
                 return form.enabled.take().map(|tool| DialogResult::Ok(Accepted::Matte(Box::new(tool))));
             }
@@ -1342,6 +1368,8 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 crate::notices::error(app, tl!("Apply the package yourself in the editor window.").to_string());
             } else {
                 let outcome = match enabled {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Accepted::Art(tool) => tool.apply(&mut app.session),
                     Accepted::Matte(tool) => tool.apply(&mut app.session),
                     Accepted::Pixels(enabled) => enabled.apply(&mut app.session),
                     Accepted::Variables(card) => card.apply(&mut app.session),
@@ -1356,6 +1384,16 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>() else { return };
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(form) = &dialog.art
+        && let Err(error) = form.check(&app.session)
+    {
+        app.session.clear_plugin_review();
+        announce(ctx, error.clone(), Politeness::Polite);
+        dialog.imported(Err(error));
+        ctx.request_repaint();
+        return;
+    }
     if let Some(enabled) = dialog.matte.as_ref().and_then(|form| form.enabled.as_ref())
         && let Err(error) = enabled.check(&app.session)
     {
@@ -1454,6 +1492,16 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     ctx.request_repaint();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Action::Art(request) = action {
+        if let Err(e) = art::request(app, ctx, request) {
+            announce(ctx, e.clone(), Politeness::Polite);
+            if let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>() {
+                dialog.error = Some(e);
+            }
+        }
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if matches!(action, Action::Choose | Action::ChooseFolder) {
         use craft::host::{PickKind, PickRequest, Picked};

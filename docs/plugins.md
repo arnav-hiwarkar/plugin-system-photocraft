@@ -12,7 +12,19 @@ Open **Filter → Plugins → Plugin Package…** with an editable RGB raster, a
 
 Use Tab and Shift+Tab to move between search, favorites and the package controls. Press Space on a focused button to activate it. Search or mark favorites while packages are Off. Check any conflict or compatibility message. Refresh after changing files. Browsing grants no access to the document.
 
-Review a mask tool, selection package or card. PhotoCraft reopens the file and checks its digest before showing the permissions and available targets. **Back to packages** leaves a selection review. For a mask tool, card or enabled selection, use **Disable and discard preview** to return to the list. A replacement attempt discards the old preview and consent even if the file is missing or has changed. Enable the new selection or mapped variables explicitly, preview privately and choose **Apply** for one undoable edit.
+Review a path or mask tool, selection package or card. PhotoCraft reopens the file and checks its digest before showing the permissions and available targets. **Back to packages** leaves a selection review. For a mask tool, card or enabled selection, use **Disable and discard preview** to return to the list. A replacement attempt discards the old preview and consent even if the file is missing or has changed. Enable the new selection or mapped variables explicitly, preview privately and choose **Apply** for one undoable edit.
+
+## Exchange editable paths on desktop
+
+Open a still RGB document with an unlocked raster layer active in composite view. In **Filter → Plugins → Plugin Package…**, choose an Art tool from a local library or a single `.craftplugin` file. Check the package digest and document. The tool starts Off.
+
+**Export** — Choose **Work Path** or a numbered saved path. Check the outline, knots, canvas and geometry digest. Choose **Save these outlines to a new JSON file…** and give it a new name. Existing files cannot be replaced. Saving leaves the document untouched and gives the receiving editor no permission to apply anything.
+
+**Import** — Choose **Choose and preview art JSON…** and pick one local `craft.art.1` file up to 512 KiB. The tool's `fit` setting either preserves source canvas pixels at the upper left or stretches each axis independently to the document size. PhotoCraft applies the source affine first. The preview frames all handles and the document rectangle, including off-canvas geometry. Check the claimed origin, transforms, digest and new path name. Tick the approval box and choose **Apply**. The Paths panel gains a new editable saved path in one undo step. The work path stays intact. Save as `.pcraft` to reopen without the package or JSON.
+
+**Discard and choose another source** drops the preview and approval. Cancel, disable or reimport to end the review. Changes to the document or selection invalidate the preview. Applying uses the reviewed snapshot without reopening the file. Neither file paths nor access permissions travel in the package command.
+
+Only static Combine outlines transfer. PhotoCraft keeps open and closed contours, absolute cubic controls and smooth hints. Other editors may lose the hints. Export rejects symmetry paths, inverted paths, other fill rules and compound operations. Paint, feather, mask properties, timing and live links are outside this format.
 
 ## Make an editable mask or load a selection
 

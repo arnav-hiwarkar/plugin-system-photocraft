@@ -1,3 +1,5 @@
+#[cfg(not(target_arch = "wasm32"))]
+pub mod art;
 pub mod card;
 pub mod matte;
 mod native_optics;
@@ -1415,6 +1417,10 @@ impl Enabled {
 }
 
 pub(crate) fn preflight(s: &Session) -> Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(art) = &s.art_apply {
+        return art.check(s).map_err(refuse);
+    }
     if let Some(matte) = &s.matte_apply {
         return matte.check(s).map_err(refuse);
     }
@@ -1428,6 +1434,10 @@ pub(crate) fn preflight(s: &Session) -> Result<()> {
 }
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(art) = s.art_apply.take() {
+        return art.commit(s);
+    }
     if let Some(matte) = s.matte_apply.take() {
         return matte.commit(s);
     }
