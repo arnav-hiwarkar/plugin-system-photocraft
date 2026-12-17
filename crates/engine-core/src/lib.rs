@@ -208,6 +208,7 @@ pub fn active_layer_of(s: &Session) -> std::result::Result<&photocraft_doc::Laye
 #[derive(Default)]
 pub struct Session {
     plugin_review: craft_plugin_review::Review,
+    plugin_document: Arc<()>,
     portrait_apply: Option<portrait_cmds::Apply>,
     #[cfg(not(target_arch = "wasm32"))]
     art_apply: Option<Box<portrait_cmds::art::Preview>>,

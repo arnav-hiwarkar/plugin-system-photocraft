@@ -940,3 +940,23 @@ fn close_all_qualifies_the_live_origin_after_prompting_another_tab() {
         }
     }
 }
+
+#[test]
+fn quit_holds_the_live_package_until_close_is_confirmed() {
+    let mut app = app_with_docs(1);
+    make_dirty(&mut app, 0);
+    app.run("select.all", json!({})).unwrap();
+    let id = doc_id(&app, 0);
+    let ctx = app.ctx().clone();
+    let dialog = crate::dialogs::portrait::open(&mut app).unwrap();
+    let mut enabled = app.session.import_bundled_grade().unwrap().enable(&app.session).unwrap();
+    assert!(matches!(close_decision(&mut app), CloseDecision::Hold));
+    apply(&mut app, &ctx, id, Answer::Cancel, false).unwrap();
+    assert!(app.framework.dialogs.get_dyn(dialog).is_some());
+    let job = enabled.start(&app.session, &json!({})).unwrap();
+    app.allow_close = true;
+    assert!(matches!(close_decision(&mut app), CloseDecision::Close));
+    assert!(app.framework.dialogs.get_dyn(dialog).is_none());
+    assert!(app.session.plugin_review_status().is_none());
+    assert!(job.render().is_err());
+}

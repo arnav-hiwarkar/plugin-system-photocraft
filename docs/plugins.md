@@ -329,3 +329,11 @@ Choose **Preview HDR merge**. The private worker reads the full canvas. The disp
 Check both measured offsets and confidence scores when using automatic alignment. To adjust them, choose **Correct offsets and review again**. Each pair gives the location to sample in that outer image relative to a middle pixel. For example, X +2 and Y −1 reads two pixels right and one up. Fixed offsets disable the search. Approve the corrections and preview again. A changed stack or package requires a fresh review.
 
 **Apply** hides the three sources and inserts the reviewed 32-bit raster above them. One Undo restores the original stack. Save as `.pcraft` to keep the result and originals editable without the package.
+
+## Switching documents and quitting
+
+Package review belongs to the active document. Switching tabs, opening another document, closing the active document or successfully reverting it ends the review. Returning to the same tab or reopening the same file requires a fresh import and approval. A pending preview or file choice from the earlier review cannot apply or export anything.
+
+This covers selection and Portrait effects, template cards, guides, paths, placement, blends, HDR merges and mask or layer tools including Match. The editor discards private overlays and proposals. Applied edits remain ordinary document content, with their existing history and save state.
+
+Cancelling a close or quit prompt keeps the review usable if the active document stayed the same. If the prompt switched tabs or already closed a document, cancelling does not restore the earlier approval. Confirmed quit ends any remaining review.

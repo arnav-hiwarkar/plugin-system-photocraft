@@ -470,6 +470,17 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_template_stops_the_card_before_rendering() {
+        let mut s = template();
+        let mut card = import(&mut s).enable(&s, 1, 0).unwrap();
+        let job = card.start(&s, &values()).unwrap();
+        let closed = s.close(0).unwrap();
+        assert!(s.plugin_review_status().is_none());
+        assert!(job.render(&std::sync::atomic::AtomicBool::new(false)).is_err());
+        verify(&closed.doc, "Old", true);
+    }
+
+    #[test]
     fn private_preview_and_one_native_edit_survive_removal() {
         let mut s = template();
         assert!(s.is_enabled(super::super::ID));

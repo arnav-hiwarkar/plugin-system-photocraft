@@ -139,7 +139,10 @@ pub(super) fn revert(s: &mut Session) -> Result<Value> {
     })?;
     let st = s.active_mut().ok_or(EngineError::NoDocument)?;
     st.saved_revision = st.revision;
-    Ok(json!({"path": path, "layers": st.doc.layers.len()}))
+    let layers = st.doc.layers.len();
+    // Revert replaces the contents but deliberately preserves the tab identity.
+    s.retire_plugin_document();
+    Ok(json!({"path": path, "layers": layers}))
 }
 
 /// Open As with bytes of another format than the one chosen (#14048): the reference decodes with the chosen format

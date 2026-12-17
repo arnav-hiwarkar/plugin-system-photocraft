@@ -195,6 +195,7 @@ pub fn close_decision(app: &mut PhotocraftApp) -> CloseDecision {
         app.jobs.close_after_saves = true;
         return CloseDecision::Hold;
     }
+    super::portrait::quit(app);
     CloseDecision::Close
 }
 

@@ -249,6 +249,7 @@ impl RangeView {
 
 #[derive(Default)]
 struct Portrait {
+    document: std::sync::Arc<()>,
     #[cfg(not(target_arch = "wasm32"))]
     library: library::Library,
     card: Option<card::Form>,
@@ -319,8 +320,10 @@ pub(super) fn open(app: &mut PhotocraftApp) -> Result<DialogId, String> {
     if app.session.active().is_some_and(|d| d.doc.selection.is_none() && d.doc.variables.defs.is_empty()) {
         return Err(tl!("Select an area to retouch or define template variables under Image › Variables.").into());
     }
+    let ctx = app.ctx().clone();
+    dismiss_stale(app, &ctx);
     let high_depth = app.session.active().is_some_and(|d| d.doc.depth != photocraft_color::SampleType::U8);
-    Ok(app.framework.dialogs.open(Portrait { high_depth, ..Portrait::default() }))
+    Ok(app.framework.dialogs.open(Portrait { document: app.session.plugin_document().clone(), high_depth, ..Portrait::default() }))
 }
 
 fn reference_title(slot: usize) -> &'static str {
@@ -332,6 +335,7 @@ impl Portrait {
         *self = Self {
             #[cfg(not(target_arch = "wasm32"))]
             library: std::mem::take(&mut self.library),
+            document: self.document.clone(),
             high_depth: self.high_depth,
             ..Self::default()
         };
@@ -1402,7 +1406,7 @@ impl Portrait {
 }
 
 impl StackDialog for Portrait {
-    type Result = Accepted;
+    type Result = (std::sync::Arc<()>, Accepted);
 
     fn id(&self) -> DialogId {
         dialog_id("photocraft.portrait")
@@ -1447,42 +1451,64 @@ impl StackDialog for Portrait {
             return None;
         }
         if shown.accepted.is_some() && self.ready() {
+            let document = self.document.clone();
+            let accept = |value| DialogResult::Ok((document, value));
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(form) = &mut self.art {
-                return form.accept().map(|p| DialogResult::Ok(Accepted::Art(p)));
+                return form.accept().map(|p| accept(Accepted::Art(p)));
             }
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(form) = self.place.take() {
-                return Some(DialogResult::Ok(Accepted::Place(Box::new(form))));
-            }
-            if let Some(form) = &mut self.mix {
-                return form.enabled.take().map(|tool| DialogResult::Ok(Accepted::Mix(Box::new(tool))));
+                return Some(accept(Accepted::Place(Box::new(form))));
             }
             if let Some(form) = &mut self.fusion {
-                return form.enabled.take().map(|tool| DialogResult::Ok(Accepted::Fusion(Box::new(tool))));
+                return form.enabled.take().map(|tool| accept(Accepted::Fusion(Box::new(tool))));
             }
             if let Some(form) = &mut self.mix {
-                return form.enabled.take().map(|tool| DialogResult::Ok(Accepted::Mix(Box::new(tool))));
+                return form.enabled.take().map(|tool| accept(Accepted::Mix(Box::new(tool))));
             }
             if let Some(form) = &mut self.guides {
-                return form.enabled.take().map(|tool| DialogResult::Ok(Accepted::Guides(Box::new(tool))));
+                return form.enabled.take().map(|tool| accept(Accepted::Guides(Box::new(tool))));
             }
             if let Some(form) = &mut self.matte {
-                return form.enabled.take().map(|tool| DialogResult::Ok(Accepted::Matte(Box::new(tool))));
+                return form.enabled.take().map(|tool| accept(Accepted::Matte(Box::new(tool))));
             }
             if let Some(form) = &mut self.card {
-                return form.enabled.take().map(|card| DialogResult::Ok(Accepted::Variables(Box::new(card))));
+                return form.enabled.take().map(|card| accept(Accepted::Variables(Box::new(card))));
             }
-            return self.enabled.take().map(|enabled| DialogResult::Ok(Accepted::Pixels(Box::new(enabled))));
+            return self.enabled.take().map(|enabled| accept(Accepted::Pixels(Box::new(enabled))));
         }
         shown.closed.map(|_| DialogResult::Cancel)
     }
 }
 
+// Drop the entire form, including pending offers, pending tasks, overlays and textures.
+// Drain its cancellation here so it cannot clear a later document's new import.
+pub(super) fn dismiss_stale(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let current = app.session.plugin_document();
+    if app.framework.dialogs.get_mut::<Portrait>().is_some_and(|dialog| !std::sync::Arc::ptr_eq(&dialog.document, current)) {
+        app.framework.dialogs.cancel::<Portrait>(ctx);
+        let _ = app.framework.dialogs.take::<Portrait>();
+        ctx.request_repaint();
+    }
+}
+
+pub(super) fn quit(app: &mut PhotocraftApp) {
+    app.session.retire_plugin_document();
+    let ctx = app.ctx().clone();
+    dismiss_stale(app, &ctx);
+    let _ = app.framework.dialogs.take::<Portrait>();
+}
+
 pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    dismiss_stale(app, ctx);
     let automated = app.automation_input || app.control_invoked || app.programmatic_playback || app.session.authorize.is_some();
     if let Some(result) = app.framework.dialogs.take::<Portrait>() {
-        if let DialogResult::Ok(enabled) = result {
+        if let DialogResult::Ok((document, enabled)) = result {
+            if !std::sync::Arc::ptr_eq(&document, app.session.plugin_document()) {
+                ctx.request_repaint();
+                return;
+            }
             if automated {
                 crate::notices::error(app, tl!("Apply the package yourself in the editor window.").to_string());
             } else {
@@ -1501,7 +1527,12 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
                         {
                             form.reset();
                             announce(ctx, error.to_string(), Politeness::Polite);
-                            app.framework.dialogs.open(Portrait { place: Some(*form), error: Some(error.to_string()), ..Portrait::default() });
+                            app.framework.dialogs.open(Portrait {
+                                document: app.session.plugin_document().clone(),
+                                place: Some(*form),
+                                error: Some(error.to_string()),
+                                ..Portrait::default()
+                            });
                             ctx.request_repaint();
                             return;
                         }
@@ -1699,13 +1730,16 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
             app.session.clear_plugin_review();
         }
         let Some(serial) = app.framework.dialogs.open_serial(dialog_id("photocraft.portrait")) else { return };
+        let document = app.session.plugin_document().clone();
         let request = if folder {
             PickRequest::folder("plugin-library").title(tl!("Choose a local package folder"))
         } else {
             PickRequest::new(PickKind::Open, "file").filter("Plugin package", &["craftplugin"])
         };
         if let Err(e) = app.ask_file(request, move |app, picked| {
-            if app.framework.dialogs.open_serial(dialog_id("photocraft.portrait")) != Some(serial) {
+            if !std::sync::Arc::ptr_eq(&document, app.session.plugin_document())
+                || app.framework.dialogs.open_serial(dialog_id("photocraft.portrait")) != Some(serial)
+            {
                 return Ok(json!(null));
             }
             let Some(dialog) = app.framework.dialogs.get_mut::<Portrait>() else { return Ok(json!(null)) };
@@ -1741,6 +1775,31 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
 mod tests {
     use super::pan_drag;
     use egui::vec2;
+
+    #[test]
+    fn returning_before_the_next_pass_drops_the_old_dialog_and_queued_import() {
+        use super::{Action, PhotocraftApp, Portrait, open, take};
+        use serde_json::json;
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width":40,"height":30})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let ctx = app.ctx().clone();
+        let id = open(&mut app).unwrap();
+        let dialog = app.framework.dialogs.get_mut::<Portrait>().unwrap();
+        dialog.action = Some(Action::Bundle);
+        dialog.strokes.push(vec![[1., 2., 1.]]);
+        app.session.execute("file.new", json!({"width":40,"height":30})).unwrap();
+        assert!(app.session.set_active(0));
+        app.session.import_bundled_grade().unwrap();
+        let fresh = app.session.plugin_review_status().unwrap();
+        take(&mut app, &ctx);
+        assert!(app.framework.dialogs.get_dyn(id).is_none());
+        assert_eq!(app.session.plugin_review_status(), Some(fresh));
+        open(&mut app).unwrap();
+        let dialog = app.framework.dialogs.get_mut::<Portrait>().unwrap();
+        assert!(dialog.strokes.is_empty() && dialog.action.is_none() && !dialog.ready());
+    }
 
     #[test]
     fn native_optics_map_exposure_moves_only_the_highlight_threshold() {

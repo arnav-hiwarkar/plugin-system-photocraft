@@ -151,7 +151,11 @@ pub(super) fn request(app: &mut PhotocraftApp, ctx: &egui::Context, request: Req
     let token = Arc::downgrade(&form.picker);
     let ctx = ctx.clone();
     let picker = PickRequest::new(PickKind::Open, "file").filter("PNG", &["png"]).title(tl!("Choose a PNG for thumbnail review"));
+    let document = app.session.plugin_document().clone();
     app.ask_file(picker, move |app, picked| {
+        if !Arc::ptr_eq(&document, app.session.plugin_document()) {
+            return Ok(json!(null));
+        }
         if app.framework.dialogs.open_serial(dialog_id("photocraft.portrait")) != Some(serial) || token.upgrade().is_none() {
             return Ok(json!(null));
         }
