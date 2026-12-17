@@ -60,11 +60,8 @@ impl Material {
         use super::super::refuse;
         let status = s.plugin_review_status().ok_or_else(|| refuse("Package removed."))?;
         let target = scope.target.layer;
-        if let super::Recipe::Pattern(_, _, Some(replacement)) = &scope.recipe
-            && let Some(path) = &replacement.update
-            && craft_plugin_review::Review::default().import_file(path).map_err(refuse)?.digest != status.digest
-        {
-            return Err(refuse("The update file changed. Choose it again."));
+        if let super::Recipe::Pattern(_, _, Some(replacement)) = &scope.recipe {
+            replacement.check_update().map_err(refuse)?;
         }
         s.edit("Seamless pattern", move |doc, active| {
             let (id, first) = if let super::Recipe::Pattern(_, _, Some(saved)) = &scope.recipe {
@@ -482,6 +479,14 @@ mod tests {
         assert!(stale.enable(&s).is_err());
         assert!(review.enable(&s).unwrap().apply(&mut s).is_err());
         let mut tool = review.enable(&s).unwrap();
+        let pending = tool.start(&s).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(pending.render(&AtomicBool::new(false)).is_err());
+        std::fs::write(&path, revised(id, [2, 0, 0])).unwrap();
+        let stale = tool.start(&s).unwrap().render(&AtomicBool::new(false)).unwrap();
+        std::fs::write(&path, revised(id, [2, 0, 1])).unwrap();
+        assert!(tool.accept(&s, stale).is_err());
+        std::fs::write(&path, revised(id, [2, 0, 0])).unwrap();
         let result = tool.start(&s).unwrap().render(&AtomicBool::new(false)).unwrap();
         tool.accept(&s, result).unwrap();
         std::fs::write(&path, revised(id, [2, 0, 1])).unwrap();

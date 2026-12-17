@@ -37,7 +37,18 @@ pub(in super::super) struct Saved {
 #[derive(Clone, PartialEq)]
 pub(in super::super) struct Replacement {
     pub(in super::super) original: Saved,
-    pub(in super::super) update: Option<std::path::PathBuf>,
+    pub(in super::super) update: Option<(std::path::PathBuf, String)>,
+}
+
+impl Replacement {
+    pub(in super::super) fn check_update(&self) -> Result<(), String> {
+        if let Some((path, digest)) = &self.update
+            && craft_plugin_review::Review::default().import_file(path)?.digest != *digest
+        {
+            return Err("The update file changed. Choose it again.".into());
+        }
+        Ok(())
+    }
 }
 
 fn space(scope: &Scope) -> &'static str {
@@ -322,7 +333,11 @@ impl PatternRecovery {
             }
             let next = Pattern { seed: original.pattern.seed, relief: original.pattern.relief, ..defaults.clone() };
             next.validate()?;
-            review.scope.recipe = Recipe::Pattern(next, original.period, Some(Box::new(Replacement { original, update: Some(path.to_owned()) })));
+            review.scope.recipe = Recipe::Pattern(
+                next,
+                original.period,
+                Some(Box::new(Replacement { original, update: Some((path.to_owned(), review.offer.status.digest.clone())) })),
+            );
             review.saved_pattern = None;
             Ok(review)
         });

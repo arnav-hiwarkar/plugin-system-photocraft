@@ -600,6 +600,9 @@ impl EnabledMatte {
             return Err("Discarded tool preview.".into());
         }
         self.pending = None;
+        if let Recipe::Pattern(_, _, Some(replacement)) = &self.recipe {
+            replacement.check_update()?;
+        }
         let image = (result.size, std::mem::take(&mut result.rgba));
         self.proposal = Some(result);
         Ok(image)
@@ -770,6 +773,10 @@ impl MatteJob {
             }
             Recipe::Pattern(p, period, saved) => {
                 if let Some(saved) = saved {
+                    if cancelled() {
+                        return Err("Pattern preview cancelled.".into());
+                    }
+                    saved.check_update()?;
                     saved.original.verify(&self.scope, &cancelled)?;
                 }
                 let (material, size, rgba) = pattern::render(p, *period, &self.scope, self.display.as_deref(), cancelled)?;
