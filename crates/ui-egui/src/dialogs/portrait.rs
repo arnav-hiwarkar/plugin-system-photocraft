@@ -3,6 +3,7 @@ mod art;
 mod card;
 mod guides;
 mod matte;
+mod mix;
 use craft::ui::contract::{Bind, Politeness, announce};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
@@ -18,6 +19,7 @@ use crate::PhotocraftApp;
 enum Accepted {
     #[cfg(not(target_arch = "wasm32"))]
     Art(Box<photocraft_engine::portrait_cmds::art::Preview>),
+    Mix(Box<photocraft_engine::portrait_cmds::mix::Enabled>),
     Guides(Box<photocraft_engine::portrait_cmds::guides::Enabled>),
     Matte(Box<photocraft_engine::portrait_cmds::matte::EnabledMatte>),
     Pixels(Box<Enabled>),
@@ -27,6 +29,8 @@ enum Accepted {
 enum Action {
     #[cfg(not(target_arch = "wasm32"))]
     Art(art::Request),
+    MixEnable,
+    MixPreview,
     GuideEnable,
     GuidePreview,
     MatteEnable,
@@ -240,6 +244,7 @@ struct Portrait {
     card: Option<card::Form>,
     #[cfg(not(target_arch = "wasm32"))]
     art: Option<art::Form>,
+    mix: Option<mix::Form>,
     guides: Option<guides::Form>,
     matte: Option<matte::Form>,
     range: RangeView,
@@ -331,6 +336,8 @@ impl Portrait {
                 self.card = Some(card::Form::new(review));
             } else if let Some(review) = session.review_art()? {
                 self.art = Some(art::Form::new(review));
+            } else if let Some(review) = session.review_mix()? {
+                self.mix = Some(mix::Form::new(review));
             } else if let Some(review) = session.review_guides()? {
                 self.guides = Some(guides::Form::new(review));
             } else if let Some(review) = session.review_matte()? {
@@ -357,6 +364,13 @@ impl Portrait {
     fn body(&mut self, ui: &mut egui::Ui) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(form) = &mut self.art {
+            form.show(ui, &mut self.action);
+            if let Some(error) = &self.error {
+                ui.label(error);
+            }
+            return;
+        }
+        if let Some(form) = &mut self.mix {
             form.show(ui, &mut self.action);
             if let Some(error) = &self.error {
                 ui.label(error);
@@ -1056,6 +1070,9 @@ impl Portrait {
         if let Some(form) = &self.art {
             return form.ready();
         }
+        if let Some(form) = &self.mix {
+            return form.ready();
+        }
         if let Some(form) = &self.guides {
             return form.ready();
         }
@@ -1153,6 +1170,16 @@ impl Portrait {
     fn update(&mut self, session: &mut photocraft_engine::Session, ctx: &egui::Context, action: Action) -> Result<(), String> {
         self.error = None;
         match action {
+            Action::MixEnable | Action::MixPreview => {
+                let form = self.mix.as_mut().ok_or("Import a layer blend first.")?;
+                if matches!(action, Action::MixEnable) {
+                    form.enable(session)?;
+                    announce(ctx, tl!("Mix enabled for this target.").to_string(), Politeness::Polite);
+                } else {
+                    form.start(session, ctx)?;
+                    announce(ctx, tl!("Rendering private preview…").to_string(), Politeness::Polite);
+                }
+            }
             Action::GuideEnable | Action::GuidePreview => {
                 let form = self.guides.as_mut().ok_or("Import a guide layout first.")?;
                 if matches!(action, Action::GuideEnable) {
@@ -1375,6 +1402,9 @@ impl StackDialog for Portrait {
             if let Some(form) = &mut self.art {
                 return form.accept().map(|p| DialogResult::Ok(Accepted::Art(p)));
             }
+            if let Some(form) = &mut self.mix {
+                return form.enabled.take().map(|tool| DialogResult::Ok(Accepted::Mix(Box::new(tool))));
+            }
             if let Some(form) = &mut self.guides {
                 return form.enabled.take().map(|tool| DialogResult::Ok(Accepted::Guides(Box::new(tool))));
             }
@@ -1400,6 +1430,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 let outcome = match enabled {
                     #[cfg(not(target_arch = "wasm32"))]
                     Accepted::Art(tool) => tool.apply(&mut app.session),
+                    Accepted::Mix(tool) => tool.apply(&mut app.session),
                     Accepted::Guides(tool) => tool.apply(&mut app.session),
                     Accepted::Matte(tool) => tool.apply(&mut app.session),
                     Accepted::Pixels(enabled) => enabled.apply(&mut app.session),
@@ -1430,6 +1461,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         .as_ref()
         .and_then(|form| form.enabled.as_ref())
         .map(|tool| tool.check(&app.session))
+        .or_else(|| dialog.mix.as_ref().and_then(|form| form.enabled.as_ref()).map(|tool| tool.check(&app.session)))
         .or_else(|| dialog.matte.as_ref().and_then(|form| form.enabled.as_ref()).map(|tool| tool.check(&app.session)))
     {
         app.session.clear_plugin_review();
@@ -1452,6 +1484,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
             .guides
             .as_mut()
             .and_then(|form| form.poll(&app.session))
+            .or_else(|| dialog.mix.as_mut().and_then(|form| form.poll(&app.session)))
             .or_else(|| dialog.matte.as_mut().and_then(|form| form.poll(&app.session)))
             .or_else(|| dialog.card.as_mut().and_then(|form| form.poll(&app.session)))
     {
@@ -1578,7 +1611,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     if let Err(e) = dialog.update(&mut app.session, ctx, action) {
-        if dialog.guides.is_some() || dialog.card.is_some() || dialog.matte.is_some() {
+        if dialog.guides.is_some() || dialog.card.is_some() || dialog.mix.is_some() || dialog.matte.is_some() {
             announce(ctx, e.clone(), Politeness::Polite);
             dialog.error = Some(e);
         } else if dialog.enabled.is_some() {

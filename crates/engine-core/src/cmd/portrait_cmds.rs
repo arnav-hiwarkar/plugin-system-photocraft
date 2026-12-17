@@ -3,6 +3,7 @@ pub mod art;
 pub mod card;
 pub mod guides;
 pub mod matte;
+pub mod mix;
 mod native_optics;
 pub use native_optics::{HighlightReview, LinearRange, RangeProof};
 
@@ -1425,6 +1426,9 @@ pub(crate) fn preflight(s: &Session) -> Result<()> {
     if let Some(guides) = &s.guide_apply {
         return guides.check(s).map_err(refuse);
     }
+    if let Some(mix) = &s.mix_apply {
+        return mix.check(s).map_err(refuse);
+    }
     if let Some(matte) = &s.matte_apply {
         return matte.check(s).map_err(refuse);
     }
@@ -1444,6 +1448,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(guides) = s.guide_apply.take() {
         return guides.commit(s);
+    }
+    if let Some(mix) = s.mix_apply.take() {
+        return mix.commit(s);
     }
     if let Some(matte) = s.matte_apply.take() {
         return matte.commit(s);

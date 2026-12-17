@@ -267,3 +267,15 @@ Choose a visible, unlocked, unlinked 8-bit sRGB pixel layer at the document root
 - **Chroma Key** and **Pixel Sort** require proof colors and gamut warnings off. Only fully selected source pixels enter the linear sRGB filter. Their bounding rectangle can contain up to 8,847,360 pixels. Gaps and partially selected pixels stay transparent and break sorting runs. Chroma key adjusts transparency and spill. Pixel sort moves whole RGBA pixels within eligible runs. Output is clipped to the 8-bit sRGB range. A fully transparent result is refused.
 
 The filter preview shows the isolated layer within those bounds above its alpha plane. Apply leaves the original visible underneath, so hide it to inspect transparency. Stop or discard a preview to leave the document alone. After changing the selection or source, review again. Apply adds one layer in one undo step. Save in PhotoCraft’s native format to keep the layer without the package.
+
+## Blend two layers on desktop
+
+Activate the upper of two adjacent, visible top-level RGBA pixel layers. The lower layer is the backdrop. Unlock both, including any Background, and use Normal blending at full opacity and fill. Remove masks, clipping, links and active styles. Use composite view in a still RGB document, reset HDR preview adjustments and turn off proof colors and gamut warnings.
+
+Open a layer blend package in **Filter → Plugins → Plugin Package…**. Check the digest, document, layer order, mode, strength and coverage. Approve both inputs and the destination, then choose **Enable for this target** and **Preview blend**. Both layers are read on the same document pixel grid across the canvas, up to 16,777,216 pixels and 8192 per side. Off-canvas pixels stay on the originals. An 8-bit selection multiplies the source strength once, including feathered edges. Outside the selection the output copies the backdrop. Deselect for full coverage.
+
+Blending uses linear premultiplied RGB in the document primaries. Use 8- or 16-bit sRGB or Display P3, including the matching working space for untagged documents. For signed values or values above white use 32-bit RGB with an embedded linear sRGB profile. An integer destination refuses out-of-range blends. Hidden straight color at zero alpha contributes no light.
+
+The private preview shows the new layer alone with transparency. It averages the staged pixels in linear light at up to 384 pixels per side and converts to 8-bit monitor color. The display clips values outside the ordinary display range. The float layer keeps the full result. **Stop preview** cancels rendering. **Disable and discard preview** or Cancel leaves the document untouched. Changes to the package, layers, document, selection or display require a new review.
+
+**Apply** hides the two originals to avoid counting their transparency twice and inserts one editable raster above them. Undo restores both in one step. Save as `.pcraft` to reopen all three layers without the package.
