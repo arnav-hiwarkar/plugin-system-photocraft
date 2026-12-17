@@ -674,6 +674,7 @@ impl Portrait {
                     let controls: &[Control] = enabled.package_controls();
                     let values: &mut [f32] = &mut self.values;
                     self.edited |= photocraft_engine::portrait_cmds::control_panel!(ui, ("photocraft.selection", &status.id, &status.digest), controls, values);
+                    self.edited |= photocraft_engine::portrait_cmds::preference_panel!(ui, status, controls, values);
                 });
             }
             if let Some((reach, texture, strength)) = &mut self.repair {
