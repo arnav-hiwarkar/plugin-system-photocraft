@@ -1,11 +1,24 @@
 //! Desktop Stroke review only. A file carries samples, never a preview or approval.
 use super::{EnabledMatte, PenSample, Recipe, Rect, Session, spill};
-use craft_plugin_review::output::Destination;
-use std::{fs, io::Read, path::Path};
+use craft_plugin_review::{input::SelectedFile, output::Destination};
+use std::path::Path;
 
 const LIMIT: u64 = 352 * 1024;
 const INVALID: &str = "Invalid or incomplete stroke samples.";
 const MAGIC: &[u8] = b"PCSTROKE\x01document-px-top-left-xy-right-down\0";
+
+/// One metadata-only picker decision, with the stroke format's fixed byte limit.
+pub struct StrokeSource(SelectedFile);
+
+impl StrokeSource {
+    pub fn capture(path: &Path) -> Result<Self, String> {
+        SelectedFile::capture(path, LIMIT).map(Self)
+    }
+
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
 
 struct Format {
     header: Vec<u8>,
@@ -72,15 +85,16 @@ impl EnabledMatte {
     /// Host only, following a separate one-file read confirmation. Caller confirms replacement.
     pub fn load_strokes(&self, s: &Session, path: &Path) -> Result<Vec<Vec<PenSample>>, String> {
         let format = self.stroke_format(s)?;
-        if !path.is_absolute() || !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() <= LIMIT) {
-            return Err("Choose a regular local stroke file up to 352 KiB.".into());
-        }
-        let file = fs::File::open(path).map_err(|e| e.to_string())?;
-        if !file.metadata().is_ok_and(|m| m.is_file() && m.len() <= LIMIT) {
-            return Err(INVALID.into());
-        }
-        let mut bytes = Vec::new();
-        file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        self.read_strokes(s, format, StrokeSource::capture(path)?)
+    }
+
+    /// Consume the desktop picker's original identity only after explicit read consent.
+    pub fn load_strokes_from(&self, s: &Session, source: StrokeSource) -> Result<Vec<Vec<PenSample>>, String> {
+        self.read_strokes(s, self.stroke_format(s)?, source)
+    }
+
+    fn read_strokes(&self, s: &Session, format: Format, source: StrokeSource) -> Result<Vec<Vec<PenSample>>, String> {
+        let bytes = source.0.read()?;
         self.check_stroke_source(s)?;
         format.decode(&bytes)
     }

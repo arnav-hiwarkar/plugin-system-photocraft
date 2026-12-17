@@ -1,9 +1,9 @@
-//! Local, one-use file decisions. Neither picker completion nor plugin consent performs I/O.
+//! Local, one-use file decisions. Picker completion checks metadata only.
 use super::super::{PhotocraftApp, Portrait, automated_review, dialog_id};
 use super::{Action, Form, PenSample, Politeness, announce};
 use craft::host::{PickKind, PickRequest, Picked};
-use photocraft_engine::portrait_cmds::StrokeDestination;
-use std::{path::PathBuf, sync::Arc};
+use photocraft_engine::portrait_cmds::{StrokeDestination, matte::StrokeSource};
+use std::sync::Arc;
 
 type Paths = Vec<Vec<PenSample>>;
 
@@ -14,7 +14,7 @@ pub(in crate::dialogs::portrait) enum Request {
 }
 
 enum Pending {
-    Read(PathBuf),
+    Read(StrokeSource),
     Write(StrokeDestination),
     Replace(Paths),
 }
@@ -82,8 +82,8 @@ impl Form {
                     ui.monospace(path.path().display().to_string());
                     tl!("Write one new file without replacing")
                 }
-                Pending::Read(path) => {
-                    ui.monospace(path.display().to_string());
+                Pending::Read(source) => {
+                    ui.monospace(source.path().display().to_string());
                     tl!("Read this file once")
                 }
                 Pending::Replace(paths) => {
@@ -154,7 +154,7 @@ pub(in crate::dialogs::portrait) fn request(app: &mut PhotocraftApp, ctx: &egui:
                     _ => return Err(tl!("Choose one local file.").into()),
                 };
                 form.files.reset();
-                form.files.pending = Some(if save { Pending::Write(StrokeDestination::capture(&path)?) } else { Pending::Read(path) });
+                form.files.pending = Some(if save { Pending::Write(StrokeDestination::capture(&path)?) } else { Pending::Read(StrokeSource::capture(&path)?) });
                 announce(app.ctx(), tl!("Confirm access to the selected stroke file.").to_string(), Politeness::Polite);
                 Ok(serde_json::Value::Null)
             })?;
@@ -164,8 +164,8 @@ pub(in crate::dialogs::portrait) fn request(app: &mut PhotocraftApp, ctx: &egui:
             tool.save_strokes_to(&app.session, &path, &pad.strokes)?;
             tl!("Stroke file saved.").to_string()
         }
-        (Request::Confirm(_), Some(Pending::Read(path))) => {
-            let paths = tool.load_strokes(&app.session, &path)?;
+        (Request::Confirm(_), Some(Pending::Read(source))) => {
+            let paths = tool.load_strokes_from(&app.session, source)?;
             let message = format!("{} {}", tl!("Ready to replace with"), counts(&paths));
             files.pending = Some(Pending::Replace(paths));
             message

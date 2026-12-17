@@ -11,6 +11,8 @@ mod retouch;
 #[cfg(not(target_arch = "wasm32"))]
 mod stroke_file;
 use craft_plugin_review::field::{adjust::Curves, filters::Filter, pattern::Pattern};
+#[cfg(not(target_arch = "wasm32"))]
+pub use stroke_file::StrokeSource;
 
 use super::{Primaries, Target};
 use crate::{Session, color_cmds::ColorExt};
@@ -1376,6 +1378,30 @@ mod tests {
         std::fs::create_dir(&picked).unwrap();
         assert!(review.save_strokes_to(&s, &destination, &[vec![pen()]]).is_err());
         assert!(!file.exists());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn replacing_a_valid_stroke_file_after_picking_requires_a_new_decision() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("drawing.pcstrokes");
+        let mut s = planes();
+        let history = s.active().unwrap().history.past_len();
+        s.import_plugin_for_review(&stroke_package()).unwrap();
+        let review = s.review_matte().unwrap().unwrap().enable(&s).unwrap();
+        review.save_strokes(&s, &path, &[vec![pen()]]).unwrap();
+        let picked = StrokeSource::capture(&path).unwrap();
+        // Unix can distinguish equal-size files by inode. Elsewhere creation times can coincide.
+        let alternate = vec![vec![PenSample { pressure: Some(0.75), ..pen() }; if cfg!(unix) { 1 } else { 2 }]];
+        std::fs::rename(&path, folder.path().join("original.pcstrokes")).unwrap();
+        review.save_strokes(&s, &path, &alternate).unwrap();
+
+        // The replacement matches the package, canvas and selection.
+        assert!(review.load_strokes_from(&s, picked).is_err());
+        let fresh = StrokeSource::capture(&path).unwrap();
+        assert_eq!(review.load_strokes_from(&s, fresh).unwrap(), alternate);
+        assert_eq!(review.load_strokes(&s, &path).unwrap(), alternate);
+        assert_eq!(s.active().unwrap().history.past_len(), history);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
