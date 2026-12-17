@@ -13,6 +13,10 @@
 
 <h1 align="center">PhotoCraft</h1>
 
+> **Plugin development build** · This independent repository builds on [Storytold’s PhotoCraft](https://github.com/storytold/photocraft). Use the `plugin-system` branch for the features described in the [editor guide](docs/plugins.md). The upstream download links below refer to standard releases.
+>
+> [Plugin workspace](https://github.com/arnav-hiwarkar/plugin-system) · [SDK and Studio](https://github.com/arnav-hiwarkar/plugin-system-sdk) · [Try the showcase](https://github.com/arnav-hiwarkar/plugin-system-sdk/blob/plugin-system/docs/showcase.md#photocraft)
+
 <p align="center">
   <b>Image editing; an open-source, clean-room reimplementation of Adobe Photoshop, rebuilt in pure Rust.</b><br>
   Layers, masks, adjustment layers, layer styles, type, vectors, brushes and real PSD files,<br>
