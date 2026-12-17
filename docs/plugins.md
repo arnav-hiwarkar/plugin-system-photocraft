@@ -291,3 +291,17 @@ Blending uses linear premultiplied RGB in the document primaries. Use 8- or 16-b
 The private preview shows the new layer alone with transparency. It averages the staged pixels in linear light at up to 384 pixels per side and converts to 8-bit monitor color. The display clips values outside the ordinary display range. The float layer keeps the full result. **Stop preview** cancels rendering. **Disable and discard preview** or Cancel leaves the document untouched. Changes to the package, layers, document, selection or display require a new review.
 
 **Apply** hides the two originals to avoid counting their transparency twice and inserts one editable raster above them. Undo restores both in one step. Save as `.pcraft` to reopen all three layers without the package.
+
+## Merge three HDR exposures
+
+Use a still 32-bit RGB document with an embedded linear sRGB profile. Deselect, reset the HDR display adjustments and switch off proof colors and gamut warnings. The full canvas can be up to 8192 pixels on either side and 8,388,608 pixels total.
+
+Arrange three adjacent top-level RGBA rasters in the package’s EV order from bottom to top. The middle layer is the reference. Activate the top one. All three must be visible, unlocked and unlinked, with Normal blending, full opacity and fill, and no clipping, masks or styles.
+
+Open **Filter → Plugins → Plugin Package…** and choose a packed HDR merge tool from the local library or file picker. Compare the document, layer names, IDs and EV values with your stack. Review the alignment search radius, offsets and deghost setting. Approve the order, alignment and output, then choose **Enable for this target**.
+
+Choose **Preview HDR merge**. The private worker reads the full canvas. The display thumbnail averages in linear light and clips to the monitor preview range. The visible linear RGB range reports the minimum and maximum across full-resolution samples with positive alpha, before display clipping. The staged layer keeps straight float RGB and the middle exposure’s alpha, including its hidden color at zero alpha. **Stop preview** cancels the job. Discard leaves the document unchanged.
+
+Check both measured offsets and confidence scores when using automatic alignment. To adjust them, choose **Correct offsets and review again**. Each pair gives the location to sample in that outer image relative to a middle pixel. For example, X +2 and Y −1 reads two pixels right and one up. Fixed offsets disable the search. Approve the corrections and preview again. A changed stack or package requires a fresh review.
+
+**Apply** hides the three sources and inserts the reviewed 32-bit raster above them. One Undo restores the original stack. Save as `.pcraft` to keep the result and originals editable without the package.

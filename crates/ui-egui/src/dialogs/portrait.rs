@@ -1,6 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod art;
 mod card;
+mod fusion;
 mod guides;
 mod matte;
 mod mix;
@@ -23,6 +24,7 @@ enum Accepted {
     Art(Box<photocraft_engine::portrait_cmds::art::Preview>),
     #[cfg(not(target_arch = "wasm32"))]
     Place(Box<place::Form>),
+    Fusion(Box<photocraft_engine::portrait_cmds::fusion::Enabled>),
     Mix(Box<photocraft_engine::portrait_cmds::mix::Enabled>),
     Guides(Box<photocraft_engine::portrait_cmds::guides::Enabled>),
     Matte(Box<photocraft_engine::portrait_cmds::matte::EnabledMatte>),
@@ -35,7 +37,9 @@ enum Action {
     Art(art::Request),
     #[cfg(not(target_arch = "wasm32"))]
     Place(place::Request),
+    FusionEnable,
     MixEnable,
+    FusionPreview,
     MixPreview,
     GuideEnable,
     GuidePreview,
@@ -252,6 +256,7 @@ struct Portrait {
     art: Option<art::Form>,
     #[cfg(not(target_arch = "wasm32"))]
     place: Option<place::Form>,
+    fusion: Option<fusion::Form>,
     mix: Option<mix::Form>,
     guides: Option<guides::Form>,
     matte: Option<matte::Form>,
@@ -346,6 +351,8 @@ impl Portrait {
                 self.place = Some(place::Form::new(review));
             } else if let Some(review) = session.review_art()? {
                 self.art = Some(art::Form::new(review));
+            } else if let Some(review) = session.review_fusion()? {
+                self.fusion = Some(fusion::Form::new(review));
             } else if let Some(review) = session.review_mix()? {
                 self.mix = Some(mix::Form::new(review));
             } else if let Some(review) = session.review_guides()? {
@@ -382,6 +389,13 @@ impl Portrait {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(form) = &mut self.place {
+            form.show(ui, &mut self.action);
+            if let Some(error) = &self.error {
+                ui.label(error);
+            }
+            return;
+        }
+        if let Some(form) = &mut self.fusion {
             form.show(ui, &mut self.action);
             if let Some(error) = &self.error {
                 ui.label(error);
@@ -1092,6 +1106,9 @@ impl Portrait {
         if let Some(form) = &self.place {
             return form.ready();
         }
+        if let Some(form) = &self.fusion {
+            return form.ready();
+        }
         if let Some(form) = &self.mix {
             return form.ready();
         }
@@ -1192,6 +1209,16 @@ impl Portrait {
     fn update(&mut self, session: &mut photocraft_engine::Session, ctx: &egui::Context, action: Action) -> Result<(), String> {
         self.error = None;
         match action {
+            Action::FusionEnable | Action::FusionPreview => {
+                let form = self.fusion.as_mut().ok_or("Import an HDR merge first.")?;
+                if matches!(action, Action::FusionEnable) {
+                    form.enable(session)?;
+                    announce(ctx, tl!("HDR merge enabled for this target.").to_string(), Politeness::Polite);
+                } else {
+                    form.start(session, ctx)?;
+                    announce(ctx, tl!("Rendering private preview…").to_string(), Politeness::Polite);
+                }
+            }
             Action::MixEnable | Action::MixPreview => {
                 let form = self.mix.as_mut().ok_or("Import a layer blend first.")?;
                 if matches!(action, Action::MixEnable) {
@@ -1431,6 +1458,12 @@ impl StackDialog for Portrait {
             if let Some(form) = &mut self.mix {
                 return form.enabled.take().map(|tool| DialogResult::Ok(Accepted::Mix(Box::new(tool))));
             }
+            if let Some(form) = &mut self.fusion {
+                return form.enabled.take().map(|tool| DialogResult::Ok(Accepted::Fusion(Box::new(tool))));
+            }
+            if let Some(form) = &mut self.mix {
+                return form.enabled.take().map(|tool| DialogResult::Ok(Accepted::Mix(Box::new(tool))));
+            }
             if let Some(form) = &mut self.guides {
                 return form.enabled.take().map(|tool| DialogResult::Ok(Accepted::Guides(Box::new(tool))));
             }
@@ -1474,6 +1507,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
                         }
                         result
                     }
+                    Accepted::Fusion(tool) => tool.apply(&mut app.session),
                     Accepted::Mix(tool) => tool.apply(&mut app.session),
                     Accepted::Guides(tool) => tool.apply(&mut app.session),
                     Accepted::Matte(tool) => tool.apply(&mut app.session),
@@ -1528,6 +1562,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         .as_ref()
         .and_then(|form| form.enabled.as_ref())
         .map(|tool| tool.check(&app.session))
+        .or_else(|| dialog.fusion.as_ref().and_then(|form| form.enabled.as_ref()).map(|tool| tool.check(&app.session)))
         .or_else(|| dialog.mix.as_ref().and_then(|form| form.enabled.as_ref()).map(|tool| tool.check(&app.session)))
         .or_else(|| dialog.matte.as_ref().and_then(|form| form.enabled.as_ref()).map(|tool| tool.check(&app.session)))
     {
@@ -1551,6 +1586,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
             .guides
             .as_mut()
             .and_then(|form| form.poll(&app.session))
+            .or_else(|| dialog.fusion.as_mut().and_then(|form| form.poll(&app.session)))
             .or_else(|| dialog.mix.as_mut().and_then(|form| form.poll(&app.session)))
             .or_else(|| dialog.matte.as_mut().and_then(|form| form.poll(&app.session)))
             .or_else(|| dialog.card.as_mut().and_then(|form| form.poll(&app.session)))
@@ -1688,7 +1724,7 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     if let Err(e) = dialog.update(&mut app.session, ctx, action) {
-        if dialog.guides.is_some() || dialog.card.is_some() || dialog.mix.is_some() || dialog.matte.is_some() {
+        if dialog.guides.is_some() || dialog.card.is_some() || dialog.fusion.is_some() || dialog.mix.is_some() || dialog.matte.is_some() {
             announce(ctx, e.clone(), Politeness::Polite);
             dialog.error = Some(e);
         } else if dialog.enabled.is_some() {

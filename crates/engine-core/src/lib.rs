@@ -218,6 +218,7 @@ pub struct Session {
     #[cfg(not(target_arch = "wasm32"))]
     place_apply: Option<Box<portrait_cmds::place::Preview>>,
     guide_apply: Option<Box<portrait_cmds::guides::Enabled>>,
+    fusion_apply: Option<Box<portrait_cmds::fusion::Enabled>>,
     mix_apply: Option<Box<portrait_cmds::mix::Enabled>>,
     matte_apply: Option<Box<portrait_cmds::matte::EnabledMatte>>,
     card_apply: Option<Box<portrait_cmds::card::EnabledCard>>,

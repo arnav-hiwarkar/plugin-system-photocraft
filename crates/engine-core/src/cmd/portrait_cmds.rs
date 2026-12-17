@@ -1,6 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod art;
 pub mod card;
+pub mod fusion;
 pub mod guides;
 pub mod matte;
 pub mod mix;
@@ -1432,6 +1433,9 @@ pub(crate) fn preflight(s: &Session) -> Result<()> {
     if let Some(guides) = &s.guide_apply {
         return guides.check(s).map_err(refuse);
     }
+    if let Some(fusion) = &s.fusion_apply {
+        return fusion.check(s).map_err(refuse);
+    }
     if let Some(mix) = &s.mix_apply {
         return mix.check(s).map_err(refuse);
     }
@@ -1458,6 +1462,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(guides) = s.guide_apply.take() {
         return guides.commit(s);
+    }
+    if let Some(fusion) = s.fusion_apply.take() {
+        return fusion.commit(s);
     }
     if let Some(mix) = s.mix_apply.take() {
         return mix.commit(s);
