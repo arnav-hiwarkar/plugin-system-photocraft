@@ -69,13 +69,15 @@ impl Form {
         ui.heading(&offer.tool.title);
         ui.label(format!("{} · {a}.{b}.{c}", offer.status.id));
         ui.monospace(&offer.status.digest);
-        ui.label(offer.tool.command.permission());
+        if !self.review.is_curves() {
+            ui.label(offer.tool.command.permission());
+        }
         ui.label(self.review.settings());
         let retouch = self.review.is_retouch();
         let pattern = self.review.pattern_period();
         if self.review.is_curves() {
             ui.label(tl!(
-                "Read only selection coverage. The editable adjustment affects the composite below it through a copy of the selection. One undo removes it."
+                "The package uses selection coverage only. PhotoCraft renders the document privately for preview. Each adjustment has its own editable copy of the same mask. One undo removes all listed adjustments."
             ));
         } else if self.review.is_filter() {
             ui.label(tl!("Read selection coverage and fully selected pixels only. Partial selection and gaps stay transparent. One undo removes the new layer. Hide the source to inspect transparency."));
@@ -141,7 +143,7 @@ impl Form {
                     egui::Button::new(if self.review.is_filter() {
                         tl!("Preview filtered layer")
                     } else if self.review.is_curves() {
-                        tl!("Preview adjustment mask")
+                        tl!("Preview color and mask")
                     } else if pattern.is_some() {
                         tl!("Preview pattern")
                     } else if retouch {
@@ -159,7 +161,7 @@ impl Form {
                 let caption = ui.label(if self.review.is_filter() {
                     tl!("Fully selected bounds · isolated output above, alpha below. White is opaque.")
                 } else if self.review.is_curves() {
-                    tl!("Full canvas adjustment mask only · white applies the curves, black protects the image.")
+                    tl!("Full canvas · combined color without proofing or gamut warnings above, selection mask below. White applies each adjustment, black protects the image.")
                 } else if let Some(channel) = self.review.channel() {
                     if channel.indicates == photocraft_doc::ColorIndicates::SelectedAreas {
                         tl!("Saved channel · black is fully selected, white is empty.")

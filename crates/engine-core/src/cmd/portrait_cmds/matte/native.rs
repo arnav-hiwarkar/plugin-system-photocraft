@@ -1,4 +1,4 @@
-//! Native layer proposals. The adjustment reads only coverage. The filter sees
+//! Native layer proposals. Only the host compositor sees the document. The filter sees
 //! straight linear samples at fully selected coordinates and zeros everywhere else.
 use super::{Filter, MatteJob, Recipe, Rect, Surface, spill};
 use craft_plugin_review::field::{
@@ -7,7 +7,7 @@ use craft_plugin_review::field::{
 };
 use photocraft_color::convert::{linear_to_srgb, srgb_to_linear};
 use photocraft_doc::{
-    Adjustment, Layer, LayerContent, LayerMask, PixelFormat,
+    Adjustment, Document, Layer, LayerContent, LayerId, LayerMask, PixelFormat,
     adjust::{CurvePoint, ToneSpace},
 };
 
@@ -116,7 +116,30 @@ fn filtered(job: &MatteJob, filter: Filter, selection: &Surface, area: Rect, sto
     Ok(surface)
 }
 
-type Preview = (Layer, [usize; 2], Vec<u8>);
+pub(super) fn curves(s: &crate::Session, rows: &[Curves]) -> Result<Recipe, String> {
+    let doc = &s.active().ok_or("Document closed.")?.doc;
+    super::check_canvas(doc.size)?;
+    let count = doc.layer_count().saturating_add(rows.len());
+    let pixels = doc.size.width as usize * doc.size.height as usize;
+    if count > 512 || count.saturating_mul(pixels) > 268_435_456 {
+        return Err("Reduce the layer count or canvas size before previewing Curves.".into());
+    }
+    let mut taken: std::collections::HashSet<String> = doc.walk().into_iter().map(|(_, _, l)| l.name.clone()).collect();
+    let mut effects = Vec::with_capacity(rows.len());
+    for row in rows {
+        let name = crate::presets::unique_name_by("Curves", |name| taken.contains(name));
+        taken.insert(name.clone());
+        effects.push((name, row.clone()));
+    }
+    Ok(Recipe::Curves(effects))
+}
+
+// Both paths insert each next adjustment above the previous one.
+pub(super) fn insert(doc: &mut Document, source: LayerId, layers: impl IntoIterator<Item = Layer>) -> LayerId {
+    layers.into_iter().fold(source, |below, layer| doc.insert_above(Some(below), layer))
+}
+
+type Preview = (Vec<Layer>, [usize; 2], Vec<u8>);
 
 pub(super) fn render(job: &MatteJob, stop: impl Fn() -> bool) -> Result<Preview, String> {
     check(&stop)?;
@@ -126,72 +149,112 @@ pub(super) fn render(job: &MatteJob, stop: impl Fn() -> bool) -> Result<Preview,
     let (area, mask) = scan(selection, bounds, matches!(job.scope.recipe, Recipe::Filter(_)), &stop)?;
     selection.region_health(bounds)?;
     spill::check_since(scratch)?;
-    let (layer, view) = match &job.scope.recipe {
-        Recipe::Curves(c) => {
-            let mut layer = Layer::new("Curves", LayerContent::Adjustment(adjustment(c)?));
-            layer.mask = Some(LayerMask { surface: mask, ..LayerMask::hide_all() });
-            (layer, bounds)
+    let (layers, preview) = match &job.scope.recipe {
+        Recipe::Curves(rows) => {
+            let source = job.scope.composite.as_ref().and_then(|c| c.0.upgrade()).ok_or("Document changed.")?;
+            source.scratch_health()?;
+            let mut doc = (*source).clone();
+            let mut layers = Vec::with_capacity(rows.len());
+            for (name, c) in rows {
+                check(&stop)?;
+                let mut layer = Layer::new(name.clone(), LayerContent::Adjustment(adjustment(c)?));
+                // Surface clones share the immutable coverage tiles until edited.
+                layer.mask = Some(LayerMask { surface: mask.clone(), ..LayerMask::hide_all() });
+                layers.push(layer);
+            }
+            insert(&mut doc, job.scope.target.layer, layers.iter().cloned());
+            let mut preview = Thumbnail::new(bounds);
+            check(&stop)?;
+            photocraft_compose::try_render_bands(&doc, bounds, 64, |band| {
+                for (dy, row) in band.px.chunks_exact(bounds.width() as usize).enumerate() {
+                    check(&stop)?;
+                    let y = band.rect.y0 + dy as i32;
+                    let coverage = mask.try_read_region(Rect::new(bounds.x0, y, bounds.x1, y + 1)).map_err(|e| e.to_string())?;
+                    for (x, (&pixel, value)) in row.iter().zip(coverage).enumerate() {
+                        preview.add(x, y, pixel, value);
+                    }
+                }
+                Ok::<_, String>(())
+            })
+            .map_err(|error| match error {
+                photocraft_compose::RenderBandsError::Sink(message) => message,
+                photocraft_compose::RenderBandsError::Allocation(_) => "Cannot allocate the Curves preview.".to_string(),
+            })?;
+            doc.scratch_health()?;
+            (layers, preview)
         }
         Recipe::Filter(f) => {
             let name = match f {
                 Filter::ChromaKey { .. } => "Chroma Key",
                 Filter::PixelSort { .. } => "Pixel Sort",
             };
-            (Layer::new(name, LayerContent::Raster(filtered(job, *f, selection, area, &stop)?)), area)
+            let pixels = filtered(job, *f, selection, area, &stop)?;
+            pixels.region_health(area)?;
+            let mut preview = Thumbnail::new(area);
+            for y in area.y0..area.y1 {
+                check(&stop)?;
+                let row = pixels.try_read_region(Rect::new(area.x0, y, area.x1, y + 1)).map_err(|e| e.to_string())?;
+                for (x, p) in row.chunks_exact(4).enumerate() {
+                    preview.add(x, y, [p[0], p[1], p[2], p[3]], p[3]);
+                }
+            }
+            (vec![Layer::new(name, LayerContent::Raster(pixels))], preview)
         }
         _ => return Err("Expected a native layer tool.".into()),
     };
-    let (size, rgba) = thumbnail(&layer, view, job.display.as_deref(), &stop)?;
+    let (size, rgba) = preview.finish(job.display.as_deref(), &stop)?;
     spill::check_since(scratch)?;
     check(&stop)?;
-    Ok((layer, size, rgba))
+    Ok((layers, size, rgba))
 }
 
-// Average the actual stored U8 result with alpha weighting. Show alpha as
-// a separate grayscale plane so the underlying source cannot obscure a key.
-fn thumbnail(layer: &Layer, view: Rect, display: Option<&craft_cms::Transform>, stop: &impl Fn() -> bool) -> Result<([usize; 2], Vec<u8>), String> {
-    let (w, h) = (view.width() as usize, view.height() as usize);
-    let step = w.max(h).div_ceil(320);
-    let (cols, rows) = (w.div_ceil(step), h.div_ceil(step));
-    let mut blocks = vec![[0f32; 4]; cols * rows];
-    let pixels = layer.surface();
-    let plane = pixels.or_else(|| layer.mask.as_ref().map(|m| &m.surface)).ok_or("Missing staged plane.")?;
-    plane.region_health(view)?;
-    let channels = if pixels.is_some() { 4 } else { 1 };
-    for y in 0..h {
-        check(stop)?;
-        let top = view.y0 + y as i32;
-        let row = plane.try_read_region(Rect::new(view.x0, top, view.x1, top + 1)).map_err(|e| e.to_string())?;
-        for (x, sample) in row.chunks_exact(channels).enumerate() {
-            let block = &mut blocks[y / step * cols + x / step];
-            if let &[r, g, b, a] = sample {
-                for (sum, v) in block.iter_mut().zip([r, g, b, 1.]) {
-                    *sum += v * a;
+// Alpha-weight straight color and average the independent mask (filter alpha
+// for raster results) over exactly the same full-resolution samples.
+struct Thumbnail {
+    view: Rect,
+    step: usize,
+    cols: usize,
+    blocks: Vec<[f32; 4]>,
+    coverage: Vec<f32>,
+}
+
+impl Thumbnail {
+    fn new(view: Rect) -> Self {
+        let (w, h) = (view.width() as usize, view.height() as usize);
+        let step = w.max(h).div_ceil(320);
+        let cols = w.div_ceil(step);
+        let n = cols * h.div_ceil(step);
+        Self { view, step, cols, blocks: vec![[0.; 4]; n], coverage: vec![0.; n] }
+    }
+
+    fn add(&mut self, x: usize, y: i32, [r, g, b, a]: [f32; 4], value: f32) {
+        let i = (y - self.view.y0) as usize / self.step * self.cols + x / self.step;
+        for (sum, v) in self.blocks[i].iter_mut().zip([r, g, b, 1.]) {
+            *sum += v * a;
+        }
+        self.coverage[i] += value;
+    }
+
+    fn finish(self, display: Option<&craft_cms::Transform>, stop: &impl Fn() -> bool) -> Result<([usize; 2], Vec<u8>), String> {
+        let Self { view, step, cols, mut blocks, coverage } = self;
+        let (w, h) = (view.width() as usize, view.height() as usize);
+        let mut plane = Vec::with_capacity(blocks.len() * 4);
+        for (i, b) in blocks.iter_mut().enumerate() {
+            let total = b[3];
+            if total > 0. {
+                for c in &mut b[..3] {
+                    *c /= total;
                 }
-            } else {
-                block[3] += sample[0];
             }
+            let count = (w - i % cols * step).min(step) * (h - i / cols * step).min(step);
+            b[3] = total / count as f32;
+            let v = (255. * coverage[i] / count as f32).round() as u8;
+            plane.extend([v, v, v, 255]);
         }
+        let mut rgba = super::super::native_optics::display_bytes(blocks.into_flattened(), display, stop)?;
+        rgba.extend(plane);
+        Ok(([cols, h.div_ceil(step) * 2], rgba))
     }
-    let mut alpha = Vec::with_capacity(blocks.len() * 4);
-    for (i, b) in blocks.iter_mut().enumerate() {
-        let total = b[3];
-        if total > 0. {
-            for c in &mut b[..3] {
-                *c /= total;
-            }
-        }
-        let count = (w - i % cols * step).min(step) * (h - i / cols * step).min(step);
-        b[3] = total / count as f32;
-        let v = (255. * b[3]).round() as u8;
-        alpha.extend([v, v, v, 255]);
-    }
-    if pixels.is_none() {
-        return Ok(([cols, rows], alpha));
-    }
-    let mut rgba = super::super::native_optics::display_bytes(blocks.into_flattened(), display, stop)?;
-    rgba.extend(alpha);
-    Ok(([cols, rows * 2], rgba))
 }
 
 #[cfg(test)]

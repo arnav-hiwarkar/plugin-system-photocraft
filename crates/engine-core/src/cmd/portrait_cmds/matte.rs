@@ -28,7 +28,7 @@ use std::sync::{
 
 #[derive(Clone, PartialEq)]
 enum Recipe {
-    Curves(Curves),
+    Curves(Vec<(String, Curves)>),
     Filter(Filter),
     Pattern(Pattern, [u32; 2]),
     Retouch(Retouch, Rect),
@@ -46,8 +46,20 @@ impl Recipe {
     }
 }
 
+// A composite depends on every layer, including ones outside the selected target.
+// Keep only an identity token in the grant. A copy-on-write edit invalidates it.
+#[derive(Clone)]
+struct Composite(std::sync::Weak<photocraft_doc::Document>);
+
+impl PartialEq for Composite {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct Scope {
+    composite: Option<Composite>,
     display: Option<u64>,
     target: Target,
     active: u64,
@@ -115,14 +127,10 @@ impl Scope {
             if target.format.sample != SampleType::U8 || profile != Profile::Srgb || layer.locks != Default::default() {
                 return Err("Choose an unlocked 8-bit sRGB layer.".into());
             }
-            if let Recipe::Filter(_) = recipe {
-                if s.color().proof_ref(d.doc.id).is_some_and(|p| p.enabled || p.gamut_warning) {
-                    return Err("Turn off proof colors and gamut warnings before previewing filters.".into());
-                }
-                Some(s.color().display_signature(&d.doc))
-            } else {
-                None
+            if matches!(recipe, Recipe::Filter(_)) && s.color().proof_ref(d.doc.id).is_some_and(|p| p.enabled || p.gamut_warning) {
+                return Err("Turn off proof colors and gamut warnings before previewing filters.".into());
             }
+            Some(s.color().display_signature(&d.doc))
         } else if matches!(recipe, Recipe::Pattern(..)) {
             Some(s.color().display_signature(&d.doc))
         } else if let Recipe::Retouch(settings, area) = recipe {
@@ -136,6 +144,7 @@ impl Scope {
             None
         };
         Ok(Self {
+            composite: matches!(recipe, Recipe::Curves(_)).then(|| Composite(Arc::downgrade(&d.doc))),
             display,
             active: s.active_generation(),
             selected: d.selected_layers().to_vec(),
@@ -163,7 +172,8 @@ impl Session {
         let offer = self.plugin_review.tool_offer(Host::PhotoCraft)?;
         offer.tool.command.validate()?;
         let recipe = match &offer.tool.command {
-            Command::Curves(c) => Recipe::Curves(c.clone()),
+            Command::Curves(c) => native::curves(self, std::slice::from_ref(c))?,
+            Command::CurveStack(rows) => native::curves(self, rows)?,
             Command::Filter(f) => Recipe::Filter(*f),
             Command::Pattern(p) => {
                 let size = self.active().ok_or("Document closed.")?.doc.size;
@@ -281,7 +291,13 @@ impl MatteReview {
     }
     pub fn settings(&self) -> String {
         let r = match &self.scope.recipe {
-            Recipe::Curves(c) => return format!("Input → output (0–255) · RGB {:?} · red {:?} · green {:?} · blue {:?}", c.master, c.red, c.green, c.blue),
+            Recipe::Curves(rows) => {
+                let mut list = String::from("Apply from bottom to top · input → output (0–255)");
+                for (i, (name, c)) in rows.iter().enumerate() {
+                    list.push_str(&format!("\n{}. {name} · RGB {:?} · red {:?} · green {:?} · blue {:?}", i + 1, c.master, c.red, c.green, c.blue));
+                }
+                return list;
+            }
             Recipe::Filter(f) => return native::settings(*f),
             Recipe::Pattern(p, _) => {
                 return format!(
@@ -432,7 +448,7 @@ impl EnabledMatte {
             if matches!(self.recipe, Recipe::Filter(_)) {
                 (Some(layer.surface().ok_or("Missing pixels.")?.snapshot_tiles(bounds)), retouch::display(s)?, None, Some(selection))
             } else {
-                (None, None, None, Some(selection))
+                (None, retouch::display(s)?, None, Some(selection))
             }
         } else if let Recipe::Matte(m, Some(_)) = &self.recipe {
             // A new plane has no previous coverage. Snapshot only the recipe inputs.
@@ -475,23 +491,33 @@ impl EnabledMatte {
         let id = scope.target.layer;
         let load = self.recipe.load();
         match result.output {
-            Output::Layer(layer) => {
+            Output::Layers(layers) => {
                 let bounds = scope.target.bounds;
                 let doc = &s.active().ok_or(crate::EngineError::NoDocument)?.doc;
                 doc.selection.as_ref().ok_or_else(|| super::refuse("Missing selection."))?.region_health(bounds).map_err(super::refuse)?;
-                if let Some(pixels) = layer.surface() {
-                    super::plain_rgb(doc.layer(id).ok_or(crate::EngineError::NoLayer(id))?)?.region_health(bounds).map_err(super::refuse)?;
-                    pixels.region_health(bounds).map_err(super::refuse)?;
+                if scope.composite.is_some() {
+                    doc.scratch_health().map_err(super::refuse)?;
                 }
-                if let Some(mask) = &layer.mask {
-                    mask.surface.region_health(bounds).map_err(super::refuse)?;
+                for layer in &layers {
+                    if let Some(pixels) = layer.surface() {
+                        super::plain_rgb(doc.layer(id).ok_or(crate::EngineError::NoLayer(id))?)?.region_health(bounds).map_err(super::refuse)?;
+                        pixels.region_health(bounds).map_err(super::refuse)?;
+                    }
+                    if let Some(mask) = &layer.mask {
+                        mask.surface.region_health(bounds).map_err(super::refuse)?;
+                    }
                 }
+                let name = layers.first().ok_or_else(|| super::refuse("Missing layer."))?.name.clone();
                 self.grant.finish(&s.plugin_review, &scope, &result.ticket).map_err(super::refuse)?;
-                let name = layer.name.clone();
                 s.edit(&name, move |doc, active| {
-                    let output = doc.insert_above(Some(id), *layer);
+                    let ordered: Vec<_> = layers.iter().map(|l| l.id.0).collect();
+                    let output = native::insert(doc, id, layers);
                     *active = Some(output);
-                    Ok(json!({"layer":output.0,"source":id.0}))
+                    let mut response = json!({"layer":output.0,"source":id.0});
+                    if ordered.len() > 1 {
+                        response["layers"] = json!(ordered);
+                    }
+                    Ok(response)
                 })
             }
             Output::Pattern(material) => {
@@ -563,7 +589,7 @@ pub struct MatteJob {
 }
 
 enum Output {
-    Layer(Box<photocraft_doc::Layer>),
+    Layers(Vec<photocraft_doc::Layer>),
     Pattern(Box<pattern::Material>),
     Correction { correction: Surface, surface: Surface, area: Rect },
     Channel(photocraft_doc::AlphaChannel),
@@ -585,8 +611,8 @@ impl MatteJob {
         let (w, h) = (bounds.width() as usize, bounds.height() as usize);
         let coverage = match &self.scope.recipe {
             Recipe::Curves(_) | Recipe::Filter(_) => {
-                let (layer, size, rgba) = native::render(&self, cancelled)?;
-                return Ok(MatteResult { output: Output::Layer(Box::new(layer)), size, rgba, stop: self.stop, ticket: self.ticket });
+                let (layers, size, rgba) = native::render(&self, cancelled)?;
+                return Ok(MatteResult { output: Output::Layers(layers), size, rgba, stop: self.stop, ticket: self.ticket });
             }
             Recipe::Pattern(p, period) => {
                 let (material, size, rgba) = pattern::render(p, *period, &self.scope, self.display.as_deref(), cancelled)?;
