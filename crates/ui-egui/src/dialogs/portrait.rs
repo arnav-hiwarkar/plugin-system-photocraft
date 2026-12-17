@@ -589,7 +589,7 @@ impl Portrait {
                 if let Some(action) = library_panel!(ui, &mut self.library, Host::PhotoCraft, &[Route::Selection, Route::Card, Route::Tool]) {
                     self.action = Some(match action {
                         library::Action::ChooseFolder => Action::ChooseFolder,
-                        library::Action::Review(entry) => Action::ReviewEntry(Box::new(entry)),
+                        library::Action::Review(entry) => Action::ReviewEntry(entry),
                     });
                 }
             } else if ui.button(tl!("Back to packages")).clicked() {
