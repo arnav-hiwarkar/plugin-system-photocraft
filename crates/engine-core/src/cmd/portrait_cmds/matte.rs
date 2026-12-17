@@ -6,6 +6,7 @@ pub use channel::NewChannel;
 mod matching;
 mod native;
 mod pattern;
+pub use pattern::PatternRecovery;
 mod retouch;
 use craft_plugin_review::field::{adjust::Curves, filters::Filter, pattern::Pattern};
 

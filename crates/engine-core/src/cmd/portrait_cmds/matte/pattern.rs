@@ -6,6 +6,7 @@ use craft_plugin_review::field::pattern::Texel;
 use photocraft_color::convert::linear_to_srgb;
 use photocraft_doc::{AlphaChannel, Layer, LayerContent};
 mod saved;
+pub use saved::PatternRecovery;
 pub(super) use saved::Saved;
 use serde_json::json;
 
@@ -311,6 +312,72 @@ mod tests {
     }
 
     #[test]
+    fn inspect_reopened_pattern_without_import_and_recover_off() {
+        let original = generated();
+        let id = original.active().unwrap().active_layer;
+        let bytes = photocraft_format::save_to_bytes(&original.active().unwrap().doc, &Default::default()).unwrap();
+        let mut s = crate::session();
+        s.add_document(photocraft_format::load_from_bytes(&bytes).unwrap(), None);
+        s.set_active_layer(id);
+        let before = s.active().unwrap().doc.clone();
+        let hint = s.saved_pattern().unwrap().unwrap();
+        assert_eq!(hint.settings(), ([17, 11], 42, 0.25));
+        assert!(hint.review(&s).is_err());
+        assert!(s.plugin_review_status().is_none());
+        let status = s.import_plugin_for_review(&package()).unwrap();
+        assert_eq!(hint.package(), (status.id.as_str(), status.version, status.digest.as_str()));
+        let review = hint.review(&s).unwrap();
+        assert!(review.regenerating_pattern());
+        assert_eq!(review.pattern_controls(), Some((42, 0.25)));
+        assert!(!s.plugin_review_status().unwrap().enabled);
+        assert!(std::sync::Arc::ptr_eq(&before, &s.active().unwrap().doc));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn locate_rejects_missing_and_repacked_files_then_retries_without_enabling() {
+        let mut s = generated();
+        let hint = s.saved_pattern().unwrap().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("mint.craftplugin");
+        assert!(hint.locate(&mut s, &path).is_err());
+        assert!(s.plugin_review_status().is_none());
+        let mut replacement = mint();
+        replacement.detail = 0.1;
+        let bytes = Tool {
+            schema: "craft.tool.1".into(),
+            id: hint.package().0.into(),
+            version: hint.package().1,
+            title: "Mint Islands".into(),
+            command: Command::Pattern(replacement),
+        }
+        .pack()
+        .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        assert!(hint.locate(&mut s, &path).is_err());
+        assert!(s.plugin_review_status().is_none());
+        std::fs::write(&path, package()).unwrap();
+        assert!(hint.locate(&mut s, &path).unwrap().regenerating_pattern());
+        assert!(!s.plugin_review_status().unwrap().enabled);
+    }
+
+    #[test]
+    fn inspection_rejects_oversize_future_and_unsafe_display_text() {
+        let mut s = generated();
+        let id = s.active().unwrap().active_layer.unwrap();
+        let packet = s.active().unwrap().doc.layer(id).unwrap().xmp.clone().unwrap();
+        for bad in [packet.replace("mint-islands", "mint\nislands"), packet.replace(r#""schema":1"#, r#""schema":2"#), format!("{packet}{}", "x".repeat(4096))]
+        {
+            s.edit("Change metadata", |doc, _| {
+                doc.layer_mut(id).unwrap().xmp = Some(bad.into());
+                Ok(())
+            })
+            .unwrap();
+            assert!(s.saved_pattern().unwrap().is_err());
+        }
+    }
+
+    #[test]
     fn reopen_regenerate_and_undo_preserve_layer_and_channel_properties() {
         let mut original = generated();
         let id = original.active().unwrap().active_layer.unwrap();
@@ -397,7 +464,10 @@ mod tests {
         }
         .pack()
         .unwrap();
+        let hint = s.saved_pattern().unwrap().unwrap();
         s.import_plugin_for_review(&replacement).unwrap();
+        assert!(hint.review(&s).is_err());
+        assert!(!s.plugin_review_status().unwrap().enabled);
         assert!(s.review_matte().unwrap().unwrap().set_pattern_regeneration(true).is_err());
         for replace_package in [false, true] {
             s.import_plugin_for_review(&package()).unwrap();
@@ -434,6 +504,7 @@ mod tests {
         })
         .unwrap();
         assert!(s.review_matte().unwrap().unwrap().set_pattern_regeneration(true).is_err());
+        assert!(s.saved_pattern().unwrap().is_err());
         s.set_active_layer(Some(id));
         for value in [
             None,

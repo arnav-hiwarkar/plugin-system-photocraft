@@ -90,21 +90,48 @@ impl Saved {
         packet.starts_with(OPEN).then(|| Self::read(review).map(Box::new))
     }
 
+    fn decode(packet: &str) -> Result<Self, String> {
+        if packet.len() > MAX_PACKET {
+            return Err(INVALID.into());
+        }
+        let json = packet.strip_prefix(OPEN).and_then(|s| s.strip_suffix(CLOSE)).ok_or(INVALID)?;
+        let saved: Self = serde_json::from_str(json).map_err(|_| INVALID)?;
+        // This text can be shown before a package has authenticated its identity.
+        if saved.schema != 1
+            || saved.encode()?.as_ref() != packet
+            || !(1..=64).contains(&saved.id.len())
+            || !saved.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-_".contains(&b))
+            || saved.digest.len() != 64
+            || !saved.digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || !saved.period.iter().zip(saved.canvas).all(|(&p, n)| (1..=n).contains(&p))
+        {
+            return Err(INVALID.into());
+        }
+        saved.pattern.validate()?;
+        Ok(saved)
+    }
+
+    fn check_package(&self, status: &Status) -> Result<(), String> {
+        if self.id != status.id {
+            return Err("This is a different package. Choose the package ID shown in the saved pattern.".into());
+        }
+        if self.version != status.version {
+            return Err("This package version differs from the saved pattern. Choose the original version.".into());
+        }
+        if self.digest != status.digest {
+            return Err("Same ID and version, but the package contents changed. Choose the original file.".into());
+        }
+        Ok(())
+    }
+
     fn read(review: &MatteReview) -> Result<Self, String> {
         let scope = &review.scope;
         let doc = scope.composite.as_ref().and_then(|c| c.0.upgrade()).ok_or(STALE)?;
         let id = scope.target.layer;
         let layer = doc.layer(id).ok_or(STALE)?;
-        let packet = layer.xmp.as_deref().filter(|s| s.len() <= MAX_PACKET).ok_or(INVALID)?;
-        let json = packet.strip_prefix(OPEN).and_then(|s| s.strip_suffix(CLOSE)).ok_or(INVALID)?;
-        let saved: Self = serde_json::from_str(json).map_err(|_| INVALID)?;
-        if saved.schema != 1 || saved.encode()?.as_ref() != packet {
-            return Err(INVALID.into());
-        }
+        let saved = Self::decode(layer.xmp.as_deref().ok_or(INVALID)?)?;
         let status = &review.offer.status;
-        if saved.id != status.id || saved.version != status.version || saved.digest != status.digest {
-            return Err("Choose the exact package used to generate this layer.".into());
-        }
+        saved.check_package(status)?;
         if saved.owner != id.0
             || saved.canvas != review.canvas_size()
             || saved.space != space(scope)
@@ -119,7 +146,6 @@ impl Saved {
         if saved.pattern != expected {
             return Err(INVALID.into());
         }
-        saved.pattern.validate()?;
         super::validate_period(scope.target.bounds, saved.period)?;
         saved.channels(&doc)?;
         Ok(saved)
@@ -198,5 +224,55 @@ impl MatteReview {
         changed.validate()?;
         *p = changed;
         Ok(())
+    }
+}
+
+/// A hint from the selected layer, never a grant or a source of file paths.
+#[derive(Clone, PartialEq)]
+pub struct PatternRecovery(Saved);
+
+impl PatternRecovery {
+    pub fn package(&self) -> (&str, [u32; 3], &str) {
+        (&self.0.id, self.0.version, &self.0.digest)
+    }
+
+    pub fn settings(&self) -> ([u32; 2], u32, f32) {
+        (self.0.period, self.0.pattern.seed, self.0.pattern.relief)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn locate(&self, session: &mut super::Session, path: &std::path::Path) -> Result<MatteReview, String> {
+        session.clear_plugin_review();
+        let result = session.plugin_review.import_file(path).and_then(|_| self.review(session));
+        if result.is_err() {
+            session.clear_plugin_review();
+        }
+        result
+    }
+
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub(crate) fn review(&self, session: &super::Session) -> Result<MatteReview, String> {
+        self.0.check_package(&session.plugin_review_status().ok_or(INVALID)?)?;
+        let mut review = session.review_matte()?.ok_or(INVALID)?;
+        review.set_pattern_regeneration(true)?;
+        if !matches!(&review.scope.recipe, Recipe::Pattern(_, _, Some(saved)) if **saved == self.0) {
+            return Err("The selected pattern changed. Reopen Plugin Package to review it again.".into());
+        }
+        Ok(review)
+    }
+}
+
+impl super::Session {
+    /// Inspect only the selected layer's bounded packet. Leave output checks to preview.
+    pub fn saved_pattern(&self) -> Option<Result<PatternRecovery, String>> {
+        let layer = crate::active_layer_of(self).ok()?;
+        let packet = layer.xmp.as_deref()?;
+        packet.starts_with(OPEN).then(|| {
+            let saved = Saved::decode(packet)?;
+            if saved.owner != layer.id.0 {
+                return Err("This is a copy. Select the original pattern layer to regenerate it.".into());
+            }
+            Ok(PatternRecovery(saved))
+        })
     }
 }
