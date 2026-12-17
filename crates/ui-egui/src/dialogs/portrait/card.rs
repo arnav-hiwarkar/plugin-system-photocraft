@@ -1,6 +1,6 @@
-use super::{Action, Thumbnail};
+use super::{Action, Politeness, PreviewTask, Thumbnail, announce};
 use photocraft_engine::Session;
-use photocraft_engine::portrait_cmds::card::{CardReview, EnabledCard, Values};
+use photocraft_engine::portrait_cmds::card::{CardResult, CardReview, EnabledCard, Values};
 
 pub(super) struct Form {
     review: CardReview,
@@ -8,13 +8,14 @@ pub(super) struct Form {
     pub(super) enabled: Option<EnabledCard>,
     values: Values,
     preview: Option<Thumbnail>,
+    running: Option<PreviewTask<CardResult>>,
 }
 
 impl Form {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn new(review: CardReview) -> Self {
         let values = review.package().card.defaults();
-        Self { review, mapping: [None, None], enabled: None, values, preview: None }
+        Self { review, mapping: [None, None], enabled: None, values, running: None, preview: None }
     }
 
     pub(super) fn ready(&self) -> bool {
@@ -29,11 +30,37 @@ impl Form {
         Ok(())
     }
 
-    pub(super) fn preview(&mut self, s: &Session) -> Result<(), String> {
+    fn invalidate(&mut self) {
+        self.running = None;
         self.preview = None;
-        let (size, pixels) = self.enabled.as_mut().ok_or("Enable the mapped variables first.")?.preview(s, &self.values)?;
-        self.preview = Some(Thumbnail::Pixels(size, pixels));
+        if let Some(enabled) = &mut self.enabled {
+            enabled.invalidate();
+        }
+    }
+
+    pub(super) fn preview(&mut self, s: &Session, ctx: &egui::Context) -> Result<(), String> {
+        self.invalidate();
+        let job = self.enabled.as_mut().ok_or("Enable the mapped variables first.")?.start(s, &self.values)?;
+        let wake = ctx.clone();
+        let task = PreviewTask::start_interruptible(move |stop| job.render(&stop), move || wake.request_repaint()).inspect_err(|_| self.invalidate())?;
+        self.running = Some(task);
         Ok(())
+    }
+
+    pub(super) fn poll(&mut self, s: &Session) -> Option<Result<(), String>> {
+        let result = self.running.as_ref()?.poll()?;
+        self.running = None;
+        let accepted = result.and_then(|result| self.enabled.as_mut().ok_or("Enable the mapped variables first.")?.accept(s, &self.values, result));
+        Some(match accepted {
+            Ok((size, pixels)) => {
+                self.preview = Some(Thumbnail::Pixels(size, pixels));
+                Ok(())
+            }
+            Err(e) => {
+                self.invalidate();
+                Err(e)
+            }
+        })
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
@@ -73,12 +100,20 @@ impl Form {
                 self.values = card.defaults();
                 changed = true;
             }
+            let validation = card.validate_values(&self.values);
             if changed {
-                self.preview = None;
+                self.invalidate();
             }
-            if let Err(reason) = card.validate_values(&self.values) {
+            if self.running.is_some() {
+                ui.label(tl!("Rendering private preview…"));
+                if ui.button(tl!("Stop preview")).clicked() {
+                    self.invalidate();
+                    announce(ui.ctx(), tl!("Preview stopped.").to_string(), Politeness::Polite);
+                }
+            } else if let Err(reason) = validation {
                 ui.label(reason);
             } else if ui.button(tl!("Preview changes")).clicked() {
+                self.invalidate();
                 *action = Some(Action::CardPreview);
             }
             if let Some(image) = &mut self.preview {
@@ -94,10 +129,12 @@ impl Form {
         }
         ui.horizontal_wrapped(|ui| {
             if ui.button(tl!("Disable and discard preview")).clicked() {
+                self.invalidate();
                 *action = Some(Action::Discard);
             }
             #[cfg(not(target_arch = "wasm32"))]
             if ui.button(tl!("Choose .craftplugin…")).clicked() {
+                self.invalidate();
                 *action = Some(Action::Choose);
             }
         });

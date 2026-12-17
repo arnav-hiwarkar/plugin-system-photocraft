@@ -4,6 +4,12 @@ pub use craft_plugin_review::card::Values;
 use craft_plugin_review::card::{CardGrant, CardOffer};
 use photocraft_doc::{DocId, Document, LayerContent, LayerId, TextLayer, VarKind, VariableDef};
 use serde_json::json;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+mod thumbnail;
 
 #[derive(Clone, PartialEq)]
 struct Stamp {
@@ -182,7 +188,7 @@ impl CardReview {
         }
         let grant = s.plugin_review.enable_card(&self.offer, target.clone())?;
         let original = target.values(&s.active().ok_or("Document closed.")?.doc)?;
-        Ok(EnabledCard { grant, target, original, proposal: None })
+        Ok(EnabledCard { grant, target, original, pending: None, proposal: None })
     }
 }
 
@@ -208,6 +214,7 @@ pub struct EnabledCard {
     grant: CardGrant<Target>,
     target: Target,
     original: Values,
+    pending: Option<Arc<AtomicBool>>,
     proposal: Option<Proposal>,
 }
 
@@ -222,69 +229,66 @@ impl EnabledCard {
         }
         Ok(())
     }
-    pub fn preview(&mut self, s: &Session, values: &Values) -> Result<([usize; 2], Vec<u8>), String> {
+    pub fn invalidate(&mut self) {
         self.proposal = None;
+        if let Some(stop) = self.pending.take() {
+            stop.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn start(&mut self, s: &Session, values: &Values) -> Result<CardJob, String> {
+        self.invalidate();
         self.check(s)?;
         let values = self.grant.propose(&s.plugin_review, &self.target.current(s)?, values)?;
         if values == self.original {
             return Err("No changes. Edit the text or visibility first.".into());
         }
         let doc = &s.active().ok_or("Document closed.")?.doc;
-        doc.scratch_health()?;
-        let layers = doc.walk();
-        if layers.len() != doc.layer_count() {
-            return Err("Ambiguous layer IDs. Choose another document.".into());
-        }
-        if layers.iter().any(|(_, _, l)| matches!(l.content, LayerContent::Smart(_)) || l.video.is_some()) {
-            return Err("Use a document without smart objects or video for a self-contained preview.".into());
-        }
-        let text = if values.headline != self.original.headline {
-            let Some(LayerContent::Text(t)) = doc.layer(self.target.text.def.layer).map(|l| &l.content) else { return Err("Missing text.".into()) };
-            if t.char_runs().windows(2).any(|r| r[0].style != r[1].style) || t.paragraph_runs().windows(2).any(|r| r[0].style != r[1].style) {
-                return Err("Choose text with one character and paragraph style.".into());
-            }
-            let mut t = t.clone();
-            crate::variables_cmds::replace_type_value(&mut t, &values.headline);
-            if let Some(warning) = crate::type_extra_cmds::missing_font_warnings_for_layer(&t).first() {
-                return Err(warning.clone());
-            }
-            crate::type_cmds::refresh_checked(doc, &mut t).map_err(|_| "Text exceeds the rendering limits.")?;
-            Some(t)
-        } else {
-            None
-        };
-        let proposal = Proposal { text, values };
-        let mut copy = (**doc).clone();
-        proposal.write(&mut copy, &self.target).map_err(|e| e.to_string())?;
-        let generation = photocraft_raster::spill::read_error_generation();
         let color = s.color();
         let display = color.main_display;
         let canvas = color.canvas_display_for(doc, display).map_err(|e| e.to_string())?;
-        let transform = if canvas.transform.is_some() || color.proof_ref(doc.id).is_some_and(|p| p.enabled) {
+        let proof = color.proof_ref(doc.id);
+        if proof.is_some_and(|p| p.gamut_warning || (p.enabled && p.setup.kind != crate::proof_sim::ProofKind::Profile)) {
+            return Err("Turn off gamut warnings and use a profile proof or normal display for a card preview.".into());
+        }
+        let transform = if canvas.transform.is_some() || proof.is_some_and(|p| p.enabled) {
             Some(color.display_transform_for(doc, display).map_err(|e| e.to_string())?)
         } else {
             None
         };
-        let expected = doc.size.width as usize * doc.size.height as usize * 4;
-        let mut image = Vec::new();
-        image.try_reserve_exact(expected).map_err(|_| "Not enough memory for this preview.")?;
-        let cancellation = self.grant.cancellation();
-        photocraft_compose::try_render_bands(&copy, copy.bounds(), 256, |band| {
-            let samples = band.into_px().into_flattened();
-            image.extend(super::native_optics::display_bytes(samples, transform.as_deref(), &|| cancellation.is_cancelled())?);
-            Ok::<_, String>(())
+        let request = Arc::new(AtomicBool::new(false));
+        let cancellation = self.grant.cancellation().for_request(request.clone())?;
+        self.pending = Some(request.clone());
+        Ok(CardJob {
+            doc: Arc::clone(doc),
+            target: self.target.clone(),
+            original_headline: self.original.headline.clone(),
+            linear: canvas.encode_srgb,
+            hdr: color.hdr_preview(doc),
+            values,
+            transform,
+            cancellation,
+            request,
         })
-        .map_err(|e| match e {
-            photocraft_compose::RenderBandsError::Allocation(_) => "Not enough memory for this preview.".to_owned(),
-            photocraft_compose::RenderBandsError::Sink(reason) => reason,
-        })?;
-        if image.len() != expected || image.is_empty() {
-            return Err("Incomplete document preview.".into());
+    }
+
+    pub fn accept(&mut self, s: &Session, values: &Values, result: CardResult) -> Result<([usize; 2], Vec<u8>), String> {
+        if !self.pending.as_ref().is_some_and(|p| Arc::ptr_eq(p, &result.request)) {
+            return Err("A newer preview was requested.".into());
         }
-        photocraft_raster::spill::check_since(generation)?;
-        copy.scratch_health()?;
-        self.proposal = Some(proposal);
-        Ok(([doc.size.width as usize, doc.size.height as usize], image))
+        self.pending = None;
+        self.check(s)?;
+        if result.request.load(Ordering::Acquire) || &result.proposal.values != values {
+            return Err("Preview changed. Preview again.".into());
+        }
+        self.proposal = Some(result.proposal);
+        Ok((result.size, result.image))
+    }
+
+    /// Synchronous entry for headless callers. Desktop uses start and accept separately.
+    pub fn preview(&mut self, s: &Session, values: &Values) -> Result<([usize; 2], Vec<u8>), String> {
+        let result = self.start(s, values)?.render(&AtomicBool::new(false))?;
+        self.accept(s, values, result)
     }
 
     pub fn apply(self, s: &mut Session) -> crate::Result<serde_json::Value> {
@@ -304,6 +308,78 @@ impl EnabledCard {
         self.grant.finish_preview(&s.plugin_review, &current, &proposal.values).map_err(super::refuse)?;
         s.edit("Fill Variables", |doc, _| proposal.write(doc, &current))?;
         Ok(json!({"applied":true}))
+    }
+}
+
+/// Frozen inputs only. Neither the live session nor the apply grant enters the worker.
+pub struct CardJob {
+    doc: Arc<Document>,
+    target: Target,
+    original_headline: String,
+    linear: bool,
+    hdr: Option<crate::proof_sim::HdrPreview>,
+    values: Values,
+    transform: Option<Arc<craft_cms::Transform>>,
+    cancellation: craft_plugin_review::Cancellation,
+    request: Arc<AtomicBool>,
+}
+
+pub struct CardResult {
+    request: Arc<AtomicBool>,
+    proposal: Proposal,
+    size: [usize; 2],
+    image: Vec<u8>,
+}
+
+impl CardJob {
+    pub fn render(self, interrupt: &AtomicBool) -> Result<CardResult, String> {
+        let stop = || interrupt.load(Ordering::Acquire) || self.cancellation.is_cancelled();
+        let check_stop = || if stop() { Err("Preview cancelled.") } else { Ok(()) };
+        check_stop()?;
+        let generation = photocraft_raster::spill::read_error_generation();
+        let doc = &self.doc;
+        let values = self.values;
+        doc.scratch_health()?;
+        let layers = doc.walk();
+        if layers.len() != doc.layer_count() {
+            return Err("Ambiguous layer IDs. Choose another document.".into());
+        }
+        if layers.iter().any(|(_, _, l)| matches!(l.content, LayerContent::Smart(_)) || l.video.is_some()) {
+            return Err("Use a document without smart objects or video for a self-contained preview.".into());
+        }
+        let text = if values.headline != self.original_headline {
+            let Some(LayerContent::Text(t)) = doc.layer(self.target.text.def.layer).map(|l| &l.content) else { return Err("Missing text.".into()) };
+            if t.char_runs().windows(2).any(|r| r[0].style != r[1].style) || t.paragraph_runs().windows(2).any(|r| r[0].style != r[1].style) {
+                return Err("Choose text with one character and paragraph style.".into());
+            }
+            let mut t = t.clone();
+            crate::variables_cmds::replace_type_value(&mut t, &values.headline);
+            if let Some(warning) = crate::type_extra_cmds::missing_font_warnings_for_layer(&t).first() {
+                return Err(warning.clone());
+            }
+            crate::type_cmds::refresh_checked(doc, &mut t).map_err(|_| "Text exceeds the rendering limits.")?;
+            Some(t)
+        } else {
+            None
+        };
+        let proposal = Proposal { text, values };
+        check_stop()?;
+        let mut copy = (**doc).clone();
+        proposal.write(&mut copy, &self.target).map_err(|e| e.to_string())?;
+
+        check_stop()?;
+        let mut thumbnail = thumbnail::Thumbnail::new(copy.size.width as usize, copy.size.height as usize, self.linear, self.hdr)?;
+        photocraft_compose::try_render_bands(&copy, copy.bounds(), 256, |band| thumbnail.push(&band.px, self.transform.as_deref(), &stop)).map_err(
+            |e| match e {
+                photocraft_compose::RenderBandsError::Allocation(_) => "Not enough memory for this preview.".to_owned(),
+                photocraft_compose::RenderBandsError::Sink(reason) => reason,
+            },
+        )?;
+        let (size, image) = thumbnail.finish()?;
+        photocraft_raster::spill::check_since(generation)?;
+        copy.scratch_health()?;
+        check_stop()?;
+        Ok(CardResult { request: self.request, proposal, size, image })
     }
 }
 
@@ -474,5 +550,65 @@ mod tests {
             assert_eq!(s.active().unwrap().history.past_len(), history);
             verify(&s.active().unwrap().doc, "Old", true);
         }
+    }
+
+    #[test]
+    fn identical_retries_have_distinct_results_and_only_acceptance_enables_apply() {
+        let mut s = template();
+        let mut card = import(&mut s).enable(&s, 1, 0).unwrap();
+        let history = s.active().unwrap().history.past_len();
+        let run = |job: CardJob| job.render(&AtomicBool::new(false)).unwrap();
+        let old = run(card.start(&s, &values()).unwrap());
+        let superseded = card.start(&s, &values()).unwrap();
+        let current = card.start(&s, &values()).unwrap();
+        assert!(superseded.render(&AtomicBool::new(false)).is_err());
+        assert!(card.accept(&s, &values(), old).is_err());
+        #[cfg(not(target_arch = "wasm32"))]
+        let result = std::thread::spawn(move || run(current)).join().unwrap();
+        #[cfg(target_arch = "wasm32")]
+        let result = run(current);
+        assert!(card.proposal.is_none());
+        card.accept(&s, &values(), result).unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), history);
+        card.apply(&mut s).unwrap();
+        assert_eq!(s.active().unwrap().history.past_len(), history + 1);
+        s.execute("edit.undo", json!({})).unwrap();
+        verify(&s.active().unwrap().doc, "Old", true);
+    }
+
+    #[test]
+    fn completed_worker_cannot_restore_a_discarded_or_revoked_preview() {
+        for case in 0..6 {
+            let mut s = template();
+            let mut card = import(&mut s).enable(&s, 1, 0).unwrap();
+            let history = s.active().unwrap().history.past_len();
+            let result = card.start(&s, &values()).unwrap().render(&AtomicBool::new(false)).unwrap();
+            let mut current = values();
+            match case {
+                0 => card.invalidate(),
+                1 => current.badge = !current.badge,
+                2 => s.set_active_layer(Some(card.target.badge.def.layer)),
+                3 => card.grant.cancel(),
+                4 => {
+                    import(&mut s);
+                }
+                _ => assert!(s.import_plugin_for_review(b"invalid").is_err()),
+            }
+            assert!(card.accept(&s, &current, result).is_err());
+            assert!(card.apply(&mut s).is_err());
+            assert_eq!(s.active().unwrap().history.past_len(), history);
+            verify(&s.active().unwrap().doc, "Old", true);
+        }
+    }
+
+    #[test]
+    fn interrupting_a_retry_clears_the_previous_accepted_proposal() {
+        let mut s = template();
+        let mut card = import(&mut s).enable(&s, 1, 0).unwrap();
+        card.preview(&s, &values()).unwrap();
+        let retry = card.start(&s, &values()).unwrap();
+        assert!(retry.render(&AtomicBool::new(true)).is_err());
+        assert!(card.apply(&mut s).is_err());
+        verify(&s.active().unwrap().doc, "Old", true);
     }
 }

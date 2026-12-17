@@ -1099,8 +1099,8 @@ impl Portrait {
                     form.enable(session)?;
                     announce(ctx, tl!("Variables enabled. Review the current values.").to_string(), Politeness::Polite);
                 } else {
-                    form.preview(session)?;
-                    announce(ctx, tl!("Private preview ready.").to_string(), Politeness::Polite);
+                    form.preview(session, ctx)?;
+                    announce(ctx, tl!("Rendering private preview…").to_string(), Politeness::Polite);
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -1326,6 +1326,20 @@ pub(super) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
     {
         announce(ctx, error.clone(), Politeness::Polite);
         dialog.imported(Err(error));
+        ctx.request_repaint();
+        return;
+    }
+    // A queued replacement or discard wins even if the old worker has finished.
+    if dialog.action.is_none()
+        && let Some(outcome) = dialog.card.as_mut().and_then(|form| form.poll(&app.session))
+    {
+        match outcome {
+            Ok(()) => announce(ctx, tl!("Private preview ready.").to_string(), Politeness::Polite),
+            Err(error) => {
+                announce(ctx, error.clone(), Politeness::Polite);
+                dialog.error = Some(error);
+            }
+        }
         ctx.request_repaint();
         return;
     }

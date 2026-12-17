@@ -159,7 +159,7 @@ fn decoder(linear: bool, pixels: usize) -> impl Fn(f32) -> f32 + Sync {
     }
 }
 
-fn thumbnail([r, g, b, a]: [f32; 4], linear: bool, hdr: Option<crate::proof_sim::HdrPreview>) -> [f32; 4] {
+pub(super) fn thumbnail([r, g, b, a]: [f32; 4], linear: bool, hdr: Option<crate::proof_sim::HdrPreview>) -> [f32; 4] {
     if a == 0.0 {
         return [0.0; 4];
     }
