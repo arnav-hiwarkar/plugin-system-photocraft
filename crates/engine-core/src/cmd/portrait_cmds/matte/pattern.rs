@@ -7,7 +7,7 @@ use photocraft_color::convert::linear_to_srgb;
 use photocraft_doc::{AlphaChannel, Layer, LayerContent};
 mod saved;
 pub use saved::PatternRecovery;
-pub(super) use saved::Saved;
+pub(super) use saved::{Replacement, Saved, describe};
 use serde_json::json;
 
 pub(super) fn validate_period(bounds: Rect, [x, y]: [u32; 2]) -> Result<(), String> {
@@ -40,6 +40,17 @@ pub(super) struct Material {
 }
 
 impl Material {
+    pub(super) fn replace(&self, doc: &mut photocraft_doc::Document, target: photocraft_doc::LayerId, first: usize) -> Result<(), String> {
+        if doc.channels.get(first..).is_none_or(|tail| tail.len() < 4) {
+            return Err("Missing pattern channels.".into());
+        }
+        doc.layer_mut(target).ok_or("Missing pattern layer.")?.content = LayerContent::Raster(self.color.clone());
+        for (channel, plane) in doc.channels.iter_mut().skip(first).zip(&self.data) {
+            channel.surface = plane.clone();
+        }
+        Ok(())
+    }
+
     pub(super) fn check(&self, bounds: Rect) -> Result<(), String> {
         self.color.region_health(bounds)?;
         self.data.iter().try_for_each(|plane| plane.region_health(bounds))
@@ -49,19 +60,18 @@ impl Material {
         use super::super::refuse;
         let status = s.plugin_review_status().ok_or_else(|| refuse("Package removed."))?;
         let target = scope.target.layer;
+        if let super::Recipe::Pattern(_, _, Some(replacement)) = &scope.recipe
+            && let Some(path) = &replacement.update
+            && craft_plugin_review::Review::default().import_file(path).map_err(refuse)?.digest != status.digest
+        {
+            return Err(refuse("The update file changed. Choose it again."));
+        }
         s.edit("Seamless pattern", move |doc, active| {
             let (id, first) = if let super::Recipe::Pattern(_, _, Some(saved)) = &scope.recipe {
-                let first = saved.first;
+                let first = saved.original.first;
                 let packet = Saved::packet(scope, status, target, first, self.outputs).map_err(refuse)?;
-                if doc.channels.get(first..).is_none_or(|tail| tail.len() < 4) {
-                    return Err(refuse("Missing pattern channels."));
-                }
-                let layer = doc.layer_mut(target).ok_or(crate::EngineError::NoLayer(target))?;
-                layer.content = LayerContent::Raster(self.color);
-                layer.xmp = Some(packet);
-                for (channel, plane) in doc.channels.iter_mut().skip(first).zip(self.data) {
-                    channel.surface = plane;
-                }
+                self.replace(doc, target, first).map_err(refuse)?;
+                doc.layer_mut(target).ok_or(crate::EngineError::NoLayer(target))?.xmp = Some(packet);
                 (target, first)
             } else {
                 let mut layer = Layer::new("Seamless pattern", LayerContent::Raster(self.color));
@@ -167,7 +177,7 @@ pub(super) fn render(
     Ok((material, [tw * 2, th * 2], preview))
 }
 
-fn encode(colors: &mut [f32]) {
+pub(super) fn encode(colors: &mut [f32]) {
     for pixel in colors.chunks_exact_mut(4) {
         for v in &mut pixel[..3] {
             *v = linear_to_srgb(*v);
@@ -375,6 +385,117 @@ mod tests {
             .unwrap();
             assert!(s.saved_pattern().unwrap().is_err());
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn revised(id: &str, version: [u32; 3]) -> Vec<u8> {
+        Tool {
+            schema: "craft.tool.1".into(),
+            id: id.into(),
+            version,
+            title: "Mint Islands".into(),
+            command: Command::Pattern(Pattern { detail: 0.1, cells: [3, 4], ..mint() }),
+        }
+        .pack()
+        .unwrap()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn update_previews_the_native_composite_and_undo_restores_the_exact_saved_instance() {
+        let mut s = generated();
+        let id = s.active().unwrap().active_layer.unwrap();
+        s.edit("Appearance", |doc, _| {
+            doc.layer_mut(id).unwrap().opacity = 0.5;
+            doc.channels[0].opacity = 0.25;
+            Ok(())
+        })
+        .unwrap();
+        let before = s.active().unwrap().doc.clone();
+        let steps = s.active().unwrap().history.past_len();
+        let hint = s.saved_pattern().unwrap().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("new.craftplugin");
+        std::fs::write(&path, revised(hint.package().0, [1, 1, 0])).unwrap();
+        assert!(hint.locate(&mut s, &path).is_err());
+        let mut review = hint.choose_update(&mut s, &path).unwrap();
+        let status = s.plugin_review_status().unwrap();
+        assert!(!status.enabled);
+        assert_eq!(review.pattern_update().unwrap().package(), hint.package());
+        assert_eq!(review.pattern_controls(), Some((42, 0.25)));
+        assert_eq!(review.pattern_period(), Some([17, 11]));
+        assert_ne!(review.settings(), hint.description());
+        assert_eq!(review.pattern_changes().len(), 2);
+        review.set_pattern_controls(7, 0.25).unwrap();
+        assert_eq!(review.pattern_changes().len(), 3);
+        review.set_pattern_controls(42, 0.25).unwrap();
+        assert!(review.set_pattern_regeneration(false).is_err());
+        let mut tool = review.enable(&s).unwrap();
+        let job = tool.start(&s).unwrap();
+        let display = job.display.clone();
+        let expected = |doc: &photocraft_doc::Document| {
+            let native = photocraft_compose::render(doc, doc.bounds()).into_px();
+            display_bytes(native.into_flattened(), display.as_deref(), &|| false).unwrap()
+        };
+        let result = job.render(&AtomicBool::new(false)).unwrap();
+        let (_, after) = tool.accept(&s, result).unwrap();
+        assert_eq!(tool.take_comparison().unwrap().before, expected(&before));
+        assert!(std::sync::Arc::ptr_eq(&before, &s.active().unwrap().doc));
+        tool.apply(&mut s).unwrap();
+        let updated = s.active().unwrap();
+        assert_eq!(updated.history.past_len(), steps + 1);
+        assert_eq!(after, expected(&updated.doc));
+        assert_ne!(after, expected(&before));
+        assert_eq!(updated.doc.channels[0].opacity, before.channels[0].opacity);
+        assert_eq!(updated.doc.layer_count(), before.layer_count());
+        let current = s.saved_pattern().unwrap().unwrap();
+        assert_eq!(current.package(), (status.id.as_str(), status.version, status.digest.as_str()));
+        assert_eq!(current.settings(), hint.settings());
+        assert_eq!(current.description(), review.settings());
+        assert!(current.locate(&mut s, &path).unwrap().regenerating_pattern());
+        std::fs::write(&path, package()).unwrap();
+        assert!(current.choose_update(&mut s, &path).is_err());
+        s.execute("edit.undo", json!({})).unwrap();
+        let restored = &s.active().unwrap().doc;
+        assert_eq!(restored.layer(id), before.layer(id));
+        assert_eq!(restored.channels, before.channels);
+        assert!(s.saved_pattern().unwrap().unwrap() == hint);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn update_refuses_conflicts_stale_consent_changed_files_and_painted_outputs() {
+        let mut s = generated();
+        let hint = s.saved_pattern().unwrap().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("update.craftplugin");
+        let id = hint.package().0;
+        let steps = s.active().unwrap().history.past_len();
+        for bytes in [package(), revised(id, [1, 0, 0]), revised("studio.example.other", [2, 0, 0])] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(hint.choose_update(&mut s, &path).is_err());
+            assert!(s.plugin_review_status().is_none());
+        }
+        std::fs::write(&path, revised(id, [2, 0, 0])).unwrap();
+        let stale = hint.choose_update(&mut s, &path).unwrap();
+        let review = hint.choose_update(&mut s, &path).unwrap();
+        assert!(stale.enable(&s).is_err());
+        assert!(review.enable(&s).unwrap().apply(&mut s).is_err());
+        let mut tool = review.enable(&s).unwrap();
+        let result = tool.start(&s).unwrap().render(&AtomicBool::new(false)).unwrap();
+        tool.accept(&s, result).unwrap();
+        std::fs::write(&path, revised(id, [2, 0, 1])).unwrap();
+        assert!(tool.apply(&mut s).is_err());
+        assert_eq!(s.active().unwrap().history.past_len(), steps);
+        s.edit("Paint", |doc, _| {
+            doc.channels[3].surface.write_region(Rect::new(36, 0, 37, 1), &[1.]);
+            Ok(())
+        })
+        .unwrap();
+        let mut tool = hint.choose_update(&mut s, &path).unwrap().enable(&s).unwrap();
+        assert!(tool.start(&s).unwrap().render(&AtomicBool::new(false)).is_err());
+        assert!(tool.apply(&mut s).is_err());
+        assert_eq!(s.active().unwrap().history.past_len(), steps + 1);
     }
 
     #[test]

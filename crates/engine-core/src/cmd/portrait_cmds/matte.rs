@@ -36,7 +36,7 @@ enum Recipe {
     Curves(Vec<(String, Curves)>, Option<Box<develop::Plan>>),
     Match(craft_plugin_review::field::matching::Transfer, Option<LayerId>),
     Filter(Filter),
-    Pattern(Pattern, [u32; 2], Option<Box<pattern::Saved>>),
+    Pattern(Pattern, [u32; 2], Option<Box<pattern::Replacement>>),
     Retouch(Retouch, Rect),
     Matte(Matte, Option<NewChannel>),
     Stroke(BrushSpec, StrokeStyle),
@@ -288,7 +288,13 @@ impl MatteReview {
         let dest: &str = match &s.recipe {
             Recipe::Pattern(_, [w, h], saved) => {
                 let action = if let Some(saved) = saved {
-                    format!("Regenerate RGBA pixels on {} #{} and replace data channels {}–{}", s.layer, t.layer.0, saved.first + 1, saved.first + 4)
+                    format!(
+                        "Regenerate RGBA pixels on {} #{} and replace data channels {}–{}",
+                        s.layer,
+                        t.layer.0,
+                        saved.original.first + 1,
+                        saved.original.first + 4
+                    )
                 } else {
                     format!("Add a full-canvas RGBA layer above {} #{} and four data channels", s.layer, t.layer.0)
                 };
@@ -363,12 +369,7 @@ impl MatteReview {
                 return list;
             }
             Recipe::Filter(f) => return native::settings(*f),
-            Recipe::Pattern(p, ..) => {
-                return format!(
-                    "Straight linear sRGB + alpha · low {:?} · high {:?} · seed {} · cells {} × {} · detail {} · threshold {} · feather {} · relief {}",
-                    p.low_linear_srgba, p.high_linear_srgba, p.seed, p.cells[0], p.cells[1], p.detail, p.threshold, p.feather, p.relief
-                );
-            }
+            Recipe::Pattern(p, period, _) => return pattern::describe(p, *period),
             Recipe::Retouch(r, area) => {
                 return format!(
                     "Selected pixels only · ({}, {}) · {} × {} px · detail {} px · tone {} px · smoothing {} · texture gain {} · round brush {} px radius",
@@ -769,10 +770,24 @@ impl MatteJob {
             }
             Recipe::Pattern(p, period, saved) => {
                 if let Some(saved) = saved {
-                    saved.verify(&self.scope, &cancelled)?;
+                    saved.original.verify(&self.scope, &cancelled)?;
                 }
                 let (material, size, rgba) = pattern::render(p, *period, &self.scope, self.display.as_deref(), cancelled)?;
-                return Ok(MatteResult { comparison: None, output: Output::Pattern(Box::new(material)), size, rgba, stop: self.stop, ticket: self.ticket });
+                let (size, rgba, comparison) = if let Some(replacement) = saved
+                    && replacement.update.is_some()
+                {
+                    let source = self.scope.composite.as_ref().and_then(|c| c.0.upgrade()).ok_or("Document changed.")?;
+                    let composite =
+                        |doc: &photocraft_doc::Document| native::pattern_composite(doc, bounds, self.scope.profile, self.display.as_deref(), &cancelled);
+                    let (_, before) = composite(&source)?;
+                    let mut staged = (*source).clone();
+                    material.replace(&mut staged, self.scope.target.layer, replacement.original.first)?;
+                    let (size, after) = composite(&staged)?;
+                    (size, after, Some(PaintComparison { before, coverage: None }))
+                } else {
+                    (size, rgba, None)
+                };
+                return Ok(MatteResult { comparison, output: Output::Pattern(Box::new(material)), size, rgba, stop: self.stop, ticket: self.ticket });
             }
             Recipe::Retouch(settings, area) => {
                 let controls = self.controls.as_ref().ok_or("Missing brush controls.")?;

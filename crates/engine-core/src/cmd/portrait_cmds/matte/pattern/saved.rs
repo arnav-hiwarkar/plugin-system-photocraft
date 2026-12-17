@@ -34,6 +34,12 @@ pub(in super::super) struct Saved {
     outputs: [u8; 32],
 }
 
+#[derive(Clone, PartialEq)]
+pub(in super::super) struct Replacement {
+    pub(in super::super) original: Saved,
+    pub(in super::super) update: Option<std::path::PathBuf>,
+}
+
 fn space(scope: &Scope) -> &'static str {
     match scope.profile {
         super::Profile::Srgb => "srgb",
@@ -87,7 +93,7 @@ impl Saved {
         review.pattern_period()?;
         let doc = review.scope.composite.as_ref()?.0.upgrade()?;
         let packet = doc.layer(review.scope.target.layer)?.xmp.as_deref()?;
-        packet.starts_with(OPEN).then(|| Self::read(review).map(Box::new))
+        packet.starts_with(OPEN).then(|| Self::read(review, false).map(Box::new))
     }
 
     fn decode(packet: &str) -> Result<Self, String> {
@@ -124,14 +130,21 @@ impl Saved {
         Ok(())
     }
 
-    fn read(review: &MatteReview) -> Result<Self, String> {
+    fn read(review: &MatteReview, update: bool) -> Result<Self, String> {
         let scope = &review.scope;
         let doc = scope.composite.as_ref().and_then(|c| c.0.upgrade()).ok_or(STALE)?;
         let id = scope.target.layer;
         let layer = doc.layer(id).ok_or(STALE)?;
         let saved = Self::decode(layer.xmp.as_deref().ok_or(INVALID)?)?;
         let status = &review.offer.status;
-        saved.check_package(status)?;
+        if update {
+            if saved.id != status.id || status.version <= saved.version || saved.digest.eq_ignore_ascii_case(&status.digest) {
+                return Err("Choose a newer Pattern version with the same package ID and a different digest.".into());
+            }
+            super::super::native::check_budget(&doc, 0)?;
+        } else {
+            saved.check_package(status)?;
+        }
         if saved.owner != id.0
             || saved.canvas != review.canvas_size()
             || saved.space != space(scope)
@@ -143,7 +156,7 @@ impl Saved {
         }
         let craft_plugin_review::tool::Command::Pattern(defaults) = &review.offer.tool.command else { return Err(INVALID.into()) };
         let expected = Pattern { seed: saved.pattern.seed, relief: saved.pattern.relief, ..defaults.clone() };
-        if saved.pattern != expected {
+        if !update && saved.pattern != expected {
             return Err(INVALID.into());
         }
         super::validate_period(scope.target.bounds, saved.period)?;
@@ -194,7 +207,41 @@ pub(super) fn fingerprint<'a>(
     Ok(*hash.finalize().as_bytes())
 }
 
+pub(in super::super) fn describe(p: &Pattern, [w, h]: [u32; 2]) -> String {
+    format!(
+        "Tile {w} × {h} px · straight linear sRGB + alpha · low {:?} · high {:?} · seed {} · cells {} × {} · detail {} · threshold {} · feather {} · relief {}",
+        p.low_linear_srgba, p.high_linear_srgba, p.seed, p.cells[0], p.cells[1], p.detail, p.threshold, p.feather, p.relief
+    )
+}
+
 impl MatteReview {
+    pub fn pattern_update(&self) -> Option<PatternRecovery> {
+        let Recipe::Pattern(_, _, Some(replacement)) = &self.scope.recipe else { return None };
+        replacement.update.as_ref()?;
+        Some(PatternRecovery(replacement.original.clone()))
+    }
+
+    pub fn pattern_changes(&self) -> Vec<String> {
+        let Recipe::Pattern(next, period, Some(replacement)) = &self.scope.recipe else { return Vec::new() };
+        let old = &replacement.original.pattern;
+        let mut changes = Vec::new();
+        fn compare<T: PartialEq + std::fmt::Debug>(changes: &mut Vec<String>, name: &str, old: T, new: T) {
+            if old != new {
+                changes.push(format!("{name} {old:?} → {new:?}"));
+            }
+        }
+        compare(&mut changes, "Tile", replacement.original.period, *period);
+        compare(&mut changes, "Seed", old.seed, next.seed);
+        compare(&mut changes, "Relief", old.relief, next.relief);
+        compare(&mut changes, "Low", old.low_linear_srgba, next.low_linear_srgba);
+        compare(&mut changes, "High", old.high_linear_srgba, next.high_linear_srgba);
+        compare(&mut changes, "Cells", old.cells, next.cells);
+        compare(&mut changes, "Detail", old.detail, next.detail);
+        compare(&mut changes, "Threshold", old.threshold, next.threshold);
+        compare(&mut changes, "Feather", old.feather, next.feather);
+        changes
+    }
+
     pub fn pattern_regeneration_available(&self) -> Option<Result<(), &str>> {
         self.saved_pattern.as_ref().map(|result| result.as_ref().map(|_| ()).map_err(String::as_str))
     }
@@ -204,10 +251,13 @@ impl MatteReview {
     }
 
     pub fn set_pattern_regeneration(&mut self, regenerate: bool) -> Result<(), String> {
+        if self.pattern_update().is_some() {
+            return Err("Discard the update before choosing another destination.".into());
+        }
         let craft_plugin_review::tool::Command::Pattern(defaults) = &self.offer.tool.command else { return Err(INVALID.into()) };
         self.scope.recipe = if regenerate {
             let saved = self.saved_pattern.clone().ok_or(INVALID)??;
-            Recipe::Pattern(saved.pattern.clone(), saved.period, Some(saved))
+            Recipe::Pattern(saved.pattern.clone(), saved.period, Some(Box::new(Replacement { original: *saved, update: None })))
         } else {
             Recipe::Pattern(defaults.clone(), self.canvas_size(), None)
         };
@@ -232,6 +282,10 @@ impl MatteReview {
 pub struct PatternRecovery(Saved);
 
 impl PatternRecovery {
+    pub fn description(&self) -> String {
+        describe(&self.0.pattern, self.0.period)
+    }
+
     pub fn package(&self) -> (&str, [u32; 3], &str) {
         (&self.0.id, self.0.version, &self.0.digest)
     }
@@ -242,8 +296,36 @@ impl PatternRecovery {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn locate(&self, session: &mut super::Session, path: &std::path::Path) -> Result<MatteReview, String> {
+        self.choose(session, path, false)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn choose_update(&self, session: &mut super::Session, path: &std::path::Path) -> Result<MatteReview, String> {
+        self.choose(session, path, true)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn choose(&self, session: &mut super::Session, path: &std::path::Path, update: bool) -> Result<MatteReview, String> {
         session.clear_plugin_review();
-        let result = session.plugin_review.import_file(path).and_then(|_| self.review(session));
+        if session.authorize.is_some() {
+            return Err("Choose the package directly in the editor.".into());
+        }
+        let result = session.plugin_review.import_file(path).and_then(|_| {
+            if !update {
+                return self.review(session);
+            }
+            let mut review = session.review_matte()?.ok_or(INVALID)?;
+            let craft_plugin_review::tool::Command::Pattern(defaults) = &review.offer.tool.command else { return Err(INVALID.into()) };
+            let original = Saved::read(&review, true)?;
+            if original != self.0 {
+                return Err("The selected pattern changed. Reopen Plugin Package to review it again.".into());
+            }
+            let next = Pattern { seed: original.pattern.seed, relief: original.pattern.relief, ..defaults.clone() };
+            next.validate()?;
+            review.scope.recipe = Recipe::Pattern(next, original.period, Some(Box::new(Replacement { original, update: Some(path.to_owned()) })));
+            review.saved_pattern = None;
+            Ok(review)
+        });
         if result.is_err() {
             session.clear_plugin_review();
         }
@@ -255,7 +337,7 @@ impl PatternRecovery {
         self.0.check_package(&session.plugin_review_status().ok_or(INVALID)?)?;
         let mut review = session.review_matte()?.ok_or(INVALID)?;
         review.set_pattern_regeneration(true)?;
-        if !matches!(&review.scope.recipe, Recipe::Pattern(_, _, Some(saved)) if **saved == self.0) {
+        if !matches!(&review.scope.recipe, Recipe::Pattern(_, _, Some(saved)) if saved.original == self.0) {
             return Err("The selected pattern changed. Reopen Plugin Package to review it again.".into());
         }
         Ok(review)

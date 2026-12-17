@@ -121,7 +121,7 @@ pub(super) fn check_budget(doc: &Document, added: usize) -> Result<(), String> {
     let count = doc.layer_count().saturating_add(added);
     let pixels = doc.size.width as usize * doc.size.height as usize;
     if count > 512 || count.saturating_mul(pixels) > 268_435_456 {
-        return Err("Reduce the layer count or canvas size before previewing Curves.".into());
+        return Err("Reduce the layer count or canvas size before previewing the composite.".into());
     }
     Ok(())
 }
@@ -251,6 +251,35 @@ pub(super) fn render(job: &MatteJob, stop: impl Fn() -> bool) -> Result<Preview,
     Ok((layers, size, rgba, proposal))
 }
 
+pub(super) fn pattern_composite(
+    doc: &Document,
+    bounds: Rect,
+    profile: super::Profile,
+    display: Option<&craft_cms::Transform>,
+    stop: &impl Fn() -> bool,
+) -> Result<([usize; 2], Vec<u8>), String> {
+    check(stop)?;
+    let scratch = spill::read_error_generation();
+    doc.scratch_health()?;
+    let mut preview = Thumbnail::new(bounds);
+    photocraft_compose::try_render_bands(doc, bounds, 64, |band| {
+        for (dy, row) in band.px.chunks_exact(bounds.width() as usize).enumerate() {
+            check(stop)?;
+            for (x, &pixel) in row.iter().enumerate() {
+                preview.add(x, band.rect.y0 + dy as i32, pixel, 0.);
+            }
+        }
+        Ok::<_, String>(())
+    })
+    .map_err(|error| match error {
+        photocraft_compose::RenderBandsError::Sink(message) => message,
+        photocraft_compose::RenderBandsError::Allocation(_) => "Cannot allocate the pattern preview.".to_string(),
+    })?;
+    doc.scratch_health()?;
+    spill::check_since(scratch)?;
+    preview.image(display, stop, Some(profile))
+}
+
 // Alpha-weight straight color and average the independent mask (filter alpha
 // for raster results) over exactly the same full-resolution samples.
 struct Thumbnail {
@@ -279,6 +308,15 @@ impl Thumbnail {
     }
 
     fn finish(self, display: Option<&craft_cms::Transform>, stop: &impl Fn() -> bool) -> Result<([usize; 2], Vec<u8>), String> {
+        self.image(display, stop, None)
+    }
+
+    fn image(
+        self,
+        display: Option<&craft_cms::Transform>,
+        stop: &impl Fn() -> bool,
+        composite: Option<super::Profile>,
+    ) -> Result<([usize; 2], Vec<u8>), String> {
         let Self { view, step, cols, mut blocks, coverage } = self;
         let (w, h) = (view.width() as usize, view.height() as usize);
         let mut plane = Vec::with_capacity(blocks.len() * 4);
@@ -291,10 +329,19 @@ impl Thumbnail {
             }
             let count = (w - i % cols * step).min(step) * (h - i / cols * step).min(step);
             b[3] = total / count as f32;
-            let v = (255. * coverage[i] / count as f32).round() as u8;
-            plane.extend([v, v, v, 255]);
+            if composite.is_none() {
+                let v = (255. * coverage[i] / count as f32).round() as u8;
+                plane.extend([v, v, v, 255]);
+            }
         }
-        let mut rgba = super::super::native_optics::display_bytes(blocks.into_flattened(), display, stop)?;
+        let mut samples = blocks.into_flattened();
+        if composite == Some(super::Profile::LinearSrgb) {
+            super::pattern::encode(&mut samples);
+        }
+        let mut rgba = super::super::native_optics::display_bytes(samples, display, stop)?;
+        if composite.is_some() {
+            return Ok(([cols, h.div_ceil(step)], rgba));
+        }
         rgba.extend(plane);
         Ok(([cols, h.div_ceil(step) * 2], rgba))
     }
