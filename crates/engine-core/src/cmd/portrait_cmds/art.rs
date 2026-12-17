@@ -8,11 +8,7 @@ use craft_plugin_review::{
 use photocraft_doc::{DocId, Document, Knot, LayerId, NamedPath, Path, PathOp, Subpath};
 use photocraft_geom::Point;
 use serde_json::json;
-use std::{
-    fs::File,
-    io::{Read, Write},
-    path::Path as FilePath,
-};
+use std::{fs::File, io::Read, path::Path as FilePath};
 
 #[derive(Clone, PartialEq)]
 struct Stamp {
@@ -259,8 +255,7 @@ impl Preview {
         if encode(source.path(&s.active().ok_or("Document closed.")?.doc)?, stamp.canvas)? != bytes {
             return Err("Source changed. Preview again.".into());
         }
-        let mut output = File::create_new(file).map_err(|_| "Choose a new writable file. Existing files cannot be replaced.")?;
-        output.write_all(&bytes).and_then(|()| output.flush()).map_err(|_| "Write failed. The new file may be incomplete.".into())
+        Art::save_new(file, &bytes)
     }
     pub fn apply(self, s: &mut Session) -> crate::Result<serde_json::Value> {
         if self.destination().is_none() {
